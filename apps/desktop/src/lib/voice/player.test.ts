@@ -7,6 +7,7 @@ interface ScheduledSource {
   startTime: number;
   duration: number;
   sampleCount: number;
+  samples: Float32Array;
   stopped: boolean;
   onended: (() => void) | null;
 }
@@ -36,7 +37,8 @@ class FakeNode {
 interface FakeBuffer {
   length: number;
   duration: number;
-  copyToChannel: () => void;
+  samples: Float32Array;
+  copyToChannel: (source: Float32Array) => void;
 }
 
 interface FakeSource {
@@ -61,16 +63,23 @@ class FakeAudioContext {
 
   createGain = () => new FakeNode();
   createAnalyser = () => new FakeNode();
-  createBuffer = (_channels: number, length: number, sampleRate: number): FakeBuffer => ({
-    length,
-    duration: length / sampleRate,
-    copyToChannel: () => undefined,
-  });
+  createBuffer = (_channels: number, length: number, sampleRate: number): FakeBuffer => {
+    const samples = new Float32Array(length);
+    return {
+      length,
+      duration: length / sampleRate,
+      samples,
+      copyToChannel: (source: Float32Array) => {
+        samples.set(source);
+      },
+    };
+  };
   createBufferSource = (): FakeSource => {
     const entry: ScheduledSource = {
       startTime: 0,
       duration: 0,
       sampleCount: 0,
+      samples: new Float32Array(0),
       stopped: false,
       onended: null,
     };
@@ -87,6 +96,7 @@ class FakeAudioContext {
         entry.startTime = when;
         entry.duration = source.buffer?.duration ?? 0;
         entry.sampleCount = source.buffer?.length ?? 0;
+        entry.samples = source.buffer?.samples ?? new Float32Array(0);
         scheduled.push(entry);
       },
       stop: () => {
@@ -108,6 +118,13 @@ class FakeAudioContext {
 /** Encodes `ms` of 24 kHz mono silence as base64 PCM. */
 function pcmMs(ms: number): string {
   return encodePcm(new Float32Array(Math.round((SPEECH_SAMPLE_RATE * ms) / 1000)));
+}
+
+/** Encodes `ms` of 24 kHz mono audio with a constant sample amplitude. */
+function pcmTone(ms: number, amplitude: number): string {
+  const samples = new Float32Array(Math.round((SPEECH_SAMPLE_RATE * ms) / 1000));
+  samples.fill(amplitude);
+  return encodePcm(samples);
 }
 
 /** Ends every source that has finished by `currentTime`. */
@@ -269,6 +286,94 @@ describe("VoicePlayer", () => {
     player.endLine();
     expect(scheduled).toHaveLength(0);
     expect(idleCount).toBe(1);
+  });
+
+  it("pauses active playback, buffers incoming audio, and resumes from the paused point", () => {
+    const player = new VoicePlayer();
+    let idleCount = 0;
+    player.onIdle = () => {
+      idleCount += 1;
+    };
+
+    // 500 ms first chunk starts at t = 0.03s (12,000 samples).
+    player.enqueue(pcmTone(500, 0.25));
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]?.stopped).toBe(false);
+
+    // Pause halfway through the first chunk (at t = 0.28s -> 250 ms = 6,000 samples played).
+    currentTime = 0.28;
+    player.pause();
+    expect(scheduled[0]?.stopped).toBe(true);
+    expect(player.paused).toBe(true);
+    expect(player.speaking).toBe(true);
+    expect(idleCount).toBe(0);
+
+    // Incoming audio and line completion while paused must wait in the buffer.
+    player.enqueue(pcmTone(200, 0.5));
+    player.endLine();
+    expect(scheduled).toHaveLength(1);
+    expect(player.speaking).toBe(true);
+    expect(idleCount).toBe(0);
+
+    // Resuming plays the remaining 250 ms of chunk 1 followed by the 200 ms of chunk 2.
+    currentTime = 1.0;
+    player.resumePlayback();
+    expect(player.paused).toBe(false);
+    expect(scheduled).toHaveLength(2);
+    const resumed = scheduled[1];
+    expect(resumed?.startTime).toBeCloseTo(1.03, 5);
+    expect(resumed?.sampleCount).toBe(6000 + 4800);
+    expect(resumed?.samples[0]).toBeCloseTo(0.25, 2);
+    expect(resumed?.samples[5999]).toBeCloseTo(0.25, 2);
+    expect(resumed?.samples[6000]).toBeCloseTo(0.5, 2);
+    expect(resumed?.samples[10799]).toBeCloseTo(0.5, 2);
+
+    currentTime = 2.0;
+    endFinished();
+    expect(idleCount).toBe(1);
+    expect(player.speaking).toBe(false);
+  });
+
+  it("resumes a short remaining tail immediately even while still streaming", () => {
+    const player = new VoicePlayer();
+    player.enqueue(pcmTone(500, 0.25));
+    expect(scheduled).toHaveLength(1);
+
+    // Pause with only 50 ms left (well below PREBUFFER_SECONDS) and no endLine yet.
+    currentTime = 0.48;
+    player.pause();
+    expect(scheduled[0]?.stopped).toBe(true);
+
+    currentTime = 1.0;
+    player.resumePlayback();
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[1]?.sampleCount).toBe(1200);
+  });
+
+  it("discards paused and incoming audio when cancelled", () => {
+    const player = new VoicePlayer();
+    let idleCount = 0;
+    player.onIdle = () => {
+      idleCount += 1;
+    };
+
+    player.enqueue(pcmTone(500, 0.25));
+    currentTime = 0.2;
+    player.pause();
+    player.enqueue(pcmTone(200, 0.5));
+    expect(scheduled).toHaveLength(1);
+
+    player.cancel();
+    expect(player.paused).toBe(false);
+    expect(player.speaking).toBe(false);
+    expect(idleCount).toBe(1);
+
+    // Next line plays fresh without any discarded audio.
+    player.enqueue(pcmTone(500, 0.75));
+    player.endLine();
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[1]?.sampleCount).toBe(12_000);
+    expect(scheduled[1]?.samples[0]).toBeCloseTo(0.75, 2);
   });
 });
 
