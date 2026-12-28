@@ -1610,26 +1610,7 @@ impl Core {
         // A headless agent's process isn't needed until a follow-up resumes it.
         self.sessions.remove_headless(session_id);
         let outcome = self.commit(id, |tx| {
-            let mut session = store::require_session(tx, session_id)?;
-            if session.state.is_active() {
-                return Err(CoreError::invalid(
-                    "The session is still working. Interrupt it first, then end it.",
-                ));
-            }
-            if session.ended_at.is_none() {
-                session.ended_at = Some(self.now());
-                session.updated_at = self.now();
-                store::save_session_marks(tx, &session)?;
-                db::insert_event(
-                    tx,
-                    &self.event(
-                        id,
-                        Some(session.stream_id),
-                        None,
-                        EventPayload::SessionEnded { session_id },
-                    ),
-                )?;
-            }
+            let session = self.write_session_end(tx, id, session_id)?;
             Ok(ActionOutcome::SessionUpdated {
                 stream: db::require_stream(tx, session.stream_id)?,
                 session: Box::new(session),
@@ -1638,6 +1619,64 @@ impl Core {
         self.revoke_control_session(session_id);
         self.sessions.changed(session_id);
         Ok(outcome)
+    }
+
+    /// Ends an inactive session as one step of action `id` (closing its
+    /// stream), leaving that action's log to the action. One that started
+    /// working again in the meantime is left alone.
+    pub(crate) fn end_inactive_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<(), CoreError> {
+        let admission = self.sessions.follow_up_admission(session_id)?;
+        let _admission = admission.lock()?;
+        if store::require_session(&*self.lock()?, session_id)?
+            .state
+            .is_active()
+        {
+            return Ok(());
+        }
+        self.sessions.remove_headless(session_id);
+        {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let _session = self.write_session_end(&tx, id, session_id)?;
+            tx.commit()?;
+        }
+        self.revoke_control_session(session_id);
+        self.sessions.changed(session_id);
+        Ok(())
+    }
+
+    /// Marks an inactive session ended, once, with its event.
+    fn write_session_end(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<Session, CoreError> {
+        let mut session = store::require_session(tx, session_id)?;
+        if session.state.is_active() {
+            return Err(CoreError::invalid(
+                "The session is still working. Interrupt it first, then end it.",
+            ));
+        }
+        if session.ended_at.is_none() {
+            session.ended_at = Some(self.now());
+            session.updated_at = self.now();
+            store::save_session_marks(tx, &session)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(session.stream_id),
+                    None,
+                    EventPayload::SessionEnded { session_id },
+                ),
+            )?;
+        }
+        Ok(session)
     }
 
     /// Streams a session's live updates to `sink`: first what's being written

@@ -81,6 +81,9 @@ impl Core {
             return pass;
         }
         let mut errors = Vec::new();
+        if let Err(error) = self.end_sessions_closing_interrupted() {
+            errors.push(error.to_string());
+        }
         if let Err(error) = self.retire_deferred_worktrees() {
             errors.push(error.to_string());
         }

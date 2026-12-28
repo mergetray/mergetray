@@ -107,9 +107,11 @@ destructive and open-world hints describe tools to clients and grant no rights.
   including the screen size in points. Input dispatches `Action::SimulatorInput`
   (agents may target only their own stream), which runs AXe; the action log keeps
   typed text as its length only.
-- `resolve_stream` requests Done on the caller's stream. Pending input, other
-  active sessions and required open children can block it. It leaves the
-  session and workflow running. `set_stream_attention` exposes active/reopen,
+- `resolve_stream` requests Done on the caller's stream. The caller's own
+  pending input and required open children can block it. Closing stops the
+  stream's other sessions, workflow runs, previews and terminals
+  (`Core::stop_stream_processes`), but leaves the caller's session, and a
+  workflow run whose current step is the one closing the stream, running. `set_stream_attention` exposes active/reopen,
   snooze, done, and cancel/archive on any stream in scope with the same
   completion checks. Any close that finishes an Issue (no open work left, at
   least one Delivery under it resolved, no session in it working or waiting)

@@ -901,6 +901,43 @@ fn workflow_cancellation_stops_active_sessions_and_queued_runs() {
     assert!(h.core.workflow(id).unwrap().runs[0].steps.is_empty());
 }
 
+#[test]
+fn archiving_a_stream_cancels_the_workflow_run_working_in_it() {
+    use mergetray_core::workflows::WorkflowRunStatus;
+    let h = harness();
+    let fixture = h.register_clone("workflow-archive");
+    let stream = h.create("Target", Some(fixture.repository), None);
+    let id = scheduled(
+        &h,
+        fixture.repository,
+        vec![task_node("task", "hang".to_owned())],
+    );
+    let mut definition = h.core.workflow(id).unwrap().workflow.definition;
+    definition.target = WorkflowTarget::Stream { stream_id: stream };
+    h.edit_current(definition);
+    h.clock.advance_millis(5 * 60 * 1000);
+    let _pass = h.core.run_workflows();
+    let run = h.core.workflow(id).unwrap().runs.remove(0);
+    assert_eq!(run.stream_id, Some(stream));
+    let session_id = run.steps.last().unwrap().session_id.unwrap();
+    let _working = h.wait_for_state(session_id, mergetray_core::sessions::SessionState::Working);
+
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    wait_until("the run is cancelled", || {
+        let _pass = h.core.run_workflows();
+        h.core.workflow(id).unwrap().runs[0].status == WorkflowRunStatus::Cancelled
+    });
+    let _interrupted = h.wait_for_state(
+        session_id,
+        mergetray_core::sessions::SessionState::Interrupted,
+    );
+}
+
 fn manual_run(
     h: &Harness,
     id: WorkflowId,
