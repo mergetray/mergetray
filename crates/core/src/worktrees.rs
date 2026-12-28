@@ -908,9 +908,10 @@ impl Core {
         }
     }
 
-    /// Remember to retry retirement once when an agent resolved its own
-    /// stream while still working in the worktree (or retry immediately if
-    /// it finished between the initial retirement attempt and this call).
+    /// Remember to retry retirement once when a session was still winding
+    /// down in the worktree as its stream closed (the agent that resolved
+    /// it, or one closing stopped), or retry immediately if it finished
+    /// between the initial retirement attempt and this call.
     pub(crate) fn defer_retirement(&self, stream_id: StreamId, session_id: SessionId) {
         let working = self
             .lock()
@@ -943,6 +944,13 @@ impl Core {
                 }
             };
             if still_working {
+                continue;
+            }
+            // Another session closing stopped may still be winding down.
+            if let Some(next) = self.stopping_session(stream_id)? {
+                if let Ok(mut deferred) = self.deferred_retirements.lock() {
+                    let _previous = deferred.insert(stream_id, next.id);
+                }
                 continue;
             }
             if let Ok(mut deferred) = self.deferred_retirements.lock() {

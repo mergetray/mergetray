@@ -1142,6 +1142,7 @@ function NavItem({
     <button
       type="button"
       className={selected ? "nav-item nav-item-selected" : "nav-item"}
+      aria-current={selected ? "page" : undefined}
       title={title}
       onClick={onClick}
     >

@@ -263,9 +263,8 @@ const MOCK_VOICES = [
   "ash",
   "coral",
   "echo",
-  "fable",
-  "nova",
-  "onyx",
+  "cedar",
+  "marin",
   "sage",
   "shimmer",
   "verse",
@@ -6466,12 +6465,25 @@ function execute(action: Action, notify = true): ActionOutcome {
                 : `${String(openWork)} sub-streams are still open. Finish or cancel them first.`,
           });
         if (attention === "done") {
+          // Like the core: closing stops everything still running in the stream.
           execute({
             type: "stop_preview",
             streamId: stream.id,
             serverId: null,
             teardownCommand: null,
           });
+          for (const m of mockSessions) {
+            if (m.session.streamId !== stream.id || m.session.endedAt !== null) continue;
+            execute(
+              isActiveSession(m.session)
+                ? { type: "interrupt_session", sessionId: m.session.id }
+                : { type: "end_session", sessionId: m.session.id },
+            );
+          }
+          for (const terminal of terminals) {
+            if (terminal.session.streamId === stream.id && terminal.session.endedAt === null)
+              execute({ type: "close_terminal", terminalId: terminal.session.id });
+          }
         }
         stream.attention = attention;
         if (attention !== "done") stream.closure = null;

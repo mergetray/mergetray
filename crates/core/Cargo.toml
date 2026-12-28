@@ -54,7 +54,7 @@ base64 = "0.23.1"
 glob = "0.3.4"
 hmac = "0.13.0"
 jiff = "1.1.1"
-jsonschema = { version = "0.66.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 mergetray-protocols = { path = "../protocols" }
 mergetray-tools = { path = "../tools" }
 mergetray-types = { path = "../types" }

@@ -13,6 +13,7 @@
 
 mod agent_review;
 mod antigravity;
+mod archiving;
 mod automation_configuration;
 mod commits;
 mod completion;

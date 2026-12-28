@@ -1070,7 +1070,9 @@ fn removing_a_repository_refuses_while_archived_stream_has_running_terminal() {
     let h = harness();
     let fixture = h.register_clone("widgets");
     let stream = h.create("Terminal work", Some(fixture.repository), None);
+    archive(&h, stream);
 
+    // Archiving closes a stream's terminals; this one is opened after it.
     let ActionOutcome::TerminalOpened { terminal, .. } = h
         .dispatch(Action::OpenTerminal {
             stream_id: stream,
@@ -1081,7 +1083,6 @@ fn removing_a_repository_refuses_while_archived_stream_has_running_terminal() {
     else {
         panic!("expected TerminalOpened");
     };
-    archive(&h, stream);
 
     // Both keeping and purging archived streams must refuse while a terminal is still running.
     for remove_archived_streams in [false, true] {

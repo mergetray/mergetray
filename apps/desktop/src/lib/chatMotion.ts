@@ -16,6 +16,9 @@ const GLIDE = { duration: 420, easing: "cubic-bezier(.22,1,.36,1)" };
 /** Dots wait for the message they answer to land. */
 const REPLY_DELAY_MS = 160;
 
+/** Bubbles whose text can still be coming in: a chat reply typing on, a streaming reply, live words. */
+const STREAMING = ".chat-reply, .message-streaming, .message-live";
+
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** Resolves once a bubble popping in now, and the dots after it, have settled. */
@@ -175,29 +178,65 @@ export function createChatMotion(chat: HTMLElement, sessionId?: SessionId): Chat
     );
   };
 
+  /**
+   * Whether the last change was one of a reply growing, so that the scroll pinning it to the
+   * bottom is too. Following a streaming reply that way would glide every bubble above it a
+   * line at a time, many times a second, so the chat would jitter. Only a change to what's
+   * in the chat moves it.
+   */
+  let growing = false;
+  /**
+   * Whether only streaming bubbles changed height, or undefined if nothing in the chat changed.
+   * More than one can stream at once: a chat reply still typing on as the next one starts, or
+   * the person's live words after Dingus's reply.
+   */
+  const grewOnly = (
+    content: HTMLElement[],
+    footer: HTMLElement[],
+    next: typeof places,
+  ): boolean | undefined => {
+    if (next.size !== places.size) return false;
+    for (const element of footer) {
+      const before = places.get(element);
+      const now = next.get(element);
+      if (before?.top !== now?.top || before?.height !== now?.height) return false;
+    }
+    const last = content.findLast((element) => element.matches(".message"));
+    let grew = false;
+    for (const element of content) {
+      const before = places.get(element);
+      if (before === undefined) return false;
+      if (before.height === next.get(element)?.height) continue;
+      if (element !== last && !element.matches(STREAMING)) return false;
+      grew = true;
+    }
+    // Only scrolled or shifted: whatever moved it last moves it now.
+    return grew ? true : undefined;
+  };
+
   const measure = (animate: boolean) => {
     const { scroller, content, footer } = partsOf(chat);
     const { box } = place(chat);
     const nextSize = `${String(box.offsetWidth)}x${String(box.offsetHeight)}`;
     const nextScroll = scroller?.scrollTop ?? 0;
+    const next: typeof places = new Map();
+    for (const element of [...content, ...footer])
+      next.set(element, { top: place(element).top, height: element.offsetHeight });
+    growing = grewOnly(content, footer, next) ?? growing;
     // Resizing the chat moves everything with the pointer.
     const moves = animate && nextSize === size && !reducedMotion();
-    const next: typeof places = new Map();
     let carried = 0;
     for (const element of content) {
-      const { top } = place(element);
+      const top = next.get(element)?.top ?? 0;
       const before = places.get(element);
-      next.set(element, { top, height: 0 });
-      if (!moves) continue;
+      if (!moves || growing) continue;
       if (before !== undefined) carried = before.top - scrollTop - (top - nextScroll);
       else pop(element);
       glide(element, carried);
     }
     for (const element of footer) {
-      const { top } = place(element);
-      const height = element.offsetHeight;
+      const { top, height } = next.get(element) ?? { top: 0, height: 0 };
       const before = places.get(element);
-      next.set(element, { top, height });
       if (!moves) continue;
       if (before === undefined) pop(element);
       else {

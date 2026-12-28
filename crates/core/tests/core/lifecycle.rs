@@ -80,38 +80,26 @@ fn closing_records_its_reason_and_who_closed_it_and_reopening_clears_them() {
 }
 
 #[test]
-fn completion_is_refused_while_a_session_is_working_and_says_why() {
+fn closing_stops_a_working_session_instead_of_refusing() {
     let h = harness();
     let fixture = h.register_clone("widgets");
     let stream = h.create("Busy", Some(fixture.repository), None);
     let (session, _) = h.start_session(stream, "hang").unwrap();
     let _working = h.wait_for_state(session.id, SessionState::Working);
 
+    // The status still reports the working session: it keeps an Issue from
+    // becoming a build, though it no longer holds the stream open.
     assert_eq!(
         h.detail(stream).summary.status.completion,
         vec![CompletionBlocker::Executing {
             session_id: session.id
         }]
     );
-    let error = h.close(stream).unwrap_err();
-    assert!(error.to_string().contains("still working"), "{error}");
-    let cancel = h
-        .dispatch(Action::SetAttention {
-            stream_id: stream,
-            change: AttentionChange::Cancelled,
-        })
-        .unwrap_err();
-    assert!(cancel.to_string().contains("still working"), "{cancel}");
-    assert_eq!(h.lifecycle(stream), LifecycleState::Open);
-    let failed = h.core.action_log(1).unwrap().remove(0);
-    assert_eq!(failed.kind, "set_attention");
-    assert_eq!(failed.status, ActionStatus::Failed);
-
-    let _stopped = h
-        .dispatch(Action::InterruptSession {
-            session_id: session.id,
-        })
-        .unwrap();
+    let _done = h.close(stream).unwrap();
+    assert_eq!(h.lifecycle(stream), LifecycleState::Done);
+    let closed = h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(closed.kind, "set_attention");
+    assert_eq!(closed.status, ActionStatus::Succeeded);
     wait_until("session stops", || {
         !h.core
             .session_detail(session.id)
@@ -121,9 +109,6 @@ fn completion_is_refused_while_a_session_is_working_and_says_why() {
             .state
             .is_active()
     });
-    assert!(h.detail(stream).summary.status.completion.is_empty());
-    let _done = h.close(stream).unwrap();
-    assert_eq!(h.lifecycle(stream), LifecycleState::Done);
 }
 
 #[test]

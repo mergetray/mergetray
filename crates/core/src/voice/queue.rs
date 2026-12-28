@@ -14,9 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use super::provider::VoiceProvider;
 use super::{VoiceEvent, VoiceSink};
 
-/// How Dingus sounds.
-pub(crate) const STYLE: &str =
-    "Warm, natural, and relaxed, like a helpful colleague talking at an easy pace.";
+type SpeechSettings = Box<dyn Fn() -> Result<(String, u8), crate::error::CoreError> + Send + Sync>;
 
 /// How often a line whose audio is slow to come checks whether it was cancelled.
 const RECHECK: Duration = Duration::from_millis(50);
@@ -35,7 +33,7 @@ struct Line {
 struct Shared {
     provider: Arc<dyn VoiceProvider>,
     key: String,
-    voice: String,
+    settings: SpeechSettings,
     generation: AtomicU64,
     next_seq: AtomicU32,
 }
@@ -45,7 +43,6 @@ impl std::fmt::Debug for Shared {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Shared")
-            .field("voice", &self.voice)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -62,13 +59,13 @@ impl SpeechQueue {
     pub(crate) fn start(
         provider: Arc<dyn VoiceProvider>,
         key: String,
-        voice: String,
+        settings: SpeechSettings,
         sink: VoiceSink,
     ) -> Self {
         let shared = Arc::new(Shared {
             provider,
             key,
-            voice,
+            settings,
             generation: AtomicU64::new(0),
             next_seq: AtomicU32::new(0),
         });
@@ -111,18 +108,23 @@ impl SpeechQueue {
         let spawned = thread::Builder::new()
             .name("dingus-voice-line".to_owned())
             .spawn(move || {
-                let spoken = shared.provider.speak(
-                    &shared.key,
-                    &shared.voice,
-                    STYLE,
-                    &text,
-                    &mut |pcm: &[u8]| {
-                        shared.generation.load(Ordering::SeqCst) == generation
-                            && audio.send(Piece::Audio(pcm.to_vec())).is_ok()
-                    },
-                );
+                let cancelled = || shared.generation.load(Ordering::SeqCst) != generation;
+                let spoken = (shared.settings)()
+                    .map_err(|error| error.to_string())
+                    .and_then(|(voice, speed)| {
+                        shared.provider.speak(
+                            &shared.key,
+                            &voice,
+                            speed,
+                            &text,
+                            &cancelled,
+                            &mut |pcm| {
+                                !cancelled() && audio.send(Piece::Audio(pcm.to_vec())).is_ok()
+                            },
+                        )
+                    });
                 if let Err(detail) = spoken {
-                    tracing::warn!(seq, %detail, "Dingus couldn't say a line");
+                    tracing::warn!(seq, "Dingus couldn't say a line");
                     let _gone = audio.send(Piece::Failed(detail));
                 }
             });
@@ -242,8 +244,9 @@ mod tests {
             &self,
             _key: &str,
             _voice: &str,
-            _style: &str,
+            _speed_percent: u8,
             text: &str,
+            _cancelled: &dyn Fn() -> bool,
             audio: &mut dyn FnMut(&[u8]) -> bool,
         ) -> Result<(), String> {
             if text == "stuck" {
@@ -261,7 +264,7 @@ mod tests {
         let queue = SpeechQueue::start(
             Arc::new(Stalling(Mutex::new(stuck))),
             "key".to_owned(),
-            "ballad".to_owned(),
+            Box::new(|| Ok(("ballad".to_owned(), 100))),
             Arc::new(move |event| {
                 heard
                     .send(event)

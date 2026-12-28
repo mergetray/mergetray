@@ -302,8 +302,9 @@ fn position(bounds: &Bounds, above_page: f64) -> LogicalPosition<f64> {
 /// content view includes the title bar while the page sits below it: the
 /// difference between the two heights is the title bar.
 ///
-/// The main window draws its page under its title bar (`titleBarStyle:
-/// Overlay`), so it has none, and it gets a constant 0 rather than a
+/// The main window and undocked panel windows draw their page under their
+/// title bar (`titleBarStyle: Overlay`), so they have none, and they get a
+/// constant 0 rather than a
 /// measurement: the page's height and the window's are read at different
 /// moments, and during a live resize the difference between them would
 /// make the view jump.
@@ -321,7 +322,7 @@ fn above_page(window: &Window, bounds: &Bounds) -> Result<f64, ApiError> {
 
 /// Whether the window labelled `label` draws its page under its title bar.
 fn draws_under_title_bar(label: &str) -> bool {
-    label == MAIN_WINDOW
+    label == MAIN_WINDOW || crate::panel_window::is_panel_window(label)
 }
 
 /// The room in a content view `content_height` tall above a page
@@ -452,9 +453,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_main_window_draws_under_its_title_bar() {
+    fn the_main_and_panel_windows_draw_under_their_title_bars() {
         assert!(draws_under_title_bar("main"));
-        assert!(!draws_under_title_bar("panel-preview"));
+        assert!(draws_under_title_bar("panel-preview"));
+        assert!(!draws_under_title_bar("settings"));
     }
 
     #[test]

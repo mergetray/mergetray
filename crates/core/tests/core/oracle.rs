@@ -47,6 +47,7 @@ fn oracle_settings_persist_and_validate() {
             provider: Some("openai".to_owned()),
             model: Some("gpt-realtime".to_owned()),
             voice: Some("alloy".to_owned()),
+            speed_percent: 125,
         }),
     };
 
@@ -89,6 +90,24 @@ fn oracle_settings_persist_and_validate() {
                 Action::SetSettings {
                     settings: invalid_approval,
                 },
+            )
+            .is_err()
+        );
+
+        let mut legacy: OracleVoiceConfig =
+            serde_json::from_value(json!({"voice": "nova"})).unwrap();
+        assert_eq!(legacy.speed_percent, 100);
+        legacy.speed_percent = 151;
+        settings.oracle = Some(OracleConfig {
+            voice: Some(legacy),
+            ..oracle.clone()
+        });
+        assert!(
+            core.dispatch(
+                Actor::Human,
+                Action::SetSettings {
+                    settings: settings.clone()
+                }
             )
             .is_err()
         );

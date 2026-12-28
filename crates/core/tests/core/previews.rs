@@ -933,6 +933,60 @@ fn saved_servers_keep_starting_while_rediscovery_works() {
 }
 
 #[test]
+fn archiving_stops_the_setup_agent_and_its_servers_but_not_another_streams_preview() {
+    let h = harness();
+    let fixture = web_project(&h);
+    let servers = h.set_servers(fixture.repository, &[("Web app", &named_server(4611), "")]);
+    let other = h.create("Other", Some(fixture.repository), None);
+    let _started = h.start_server(other, servers[0].id);
+    let _url = wait_for_url(&h, other, servers[0].id);
+    let ActionOutcome::SessionStarted {
+        stream, session, ..
+    } = h
+        .dispatch(Action::RediscoverPreviewServers {
+            repository_id: fixture.repository,
+            provider: Some(SessionProvider::Codex),
+        })
+        .unwrap()
+    else {
+        panic!("expected a setup session");
+    };
+    let _token = hang_setup_and_token(&h, &session);
+    let _setup_server = h.start_server(stream.id, servers[0].id);
+
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream.id,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    wait_until("the setup agent stops", || {
+        !h.session(session.id).summary.session.state.is_active()
+    });
+    assert!(matches!(
+        h.server_state(stream.id, servers[0].id),
+        ServerState::Stopped { .. }
+    ));
+    assert_eq!(
+        h.previews(other).setup,
+        PreviewSetupState::Ready {
+            rediscovering: None
+        }
+    );
+    assert!(matches!(
+        h.server_state(other, servers[0].id),
+        ServerState::Running { .. }
+    ));
+    let _stopped = h
+        .dispatch(Action::StopPreview {
+            stream_id: other,
+            server_id: None,
+            teardown_command: None,
+        })
+        .unwrap();
+}
+
+#[test]
 fn rediscovery_that_cannot_start_leaves_no_stream_behind() {
     let h = harness();
     let fixture = h.register_clone("widgets");

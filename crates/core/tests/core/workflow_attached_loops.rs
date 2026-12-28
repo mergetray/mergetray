@@ -2028,10 +2028,10 @@ fn merge_mid_turn(h: &Harness, repo: RepositoryId, script: &str, state: SessionS
     let _interrupted = h.wait_for_state(fixer, SessionState::Interrupted);
 }
 
-/// A merge still ends Semi-automatic's run when the stream can't be archived
-/// yet. The refused archive is logged and the person archives it later.
+/// A session waiting for input doesn't hold a merged stream open: the merge
+/// ends Semi-automatic's run, archives the stream, and ends the session.
 #[test]
-fn semi_automatic_leaves_a_merged_stream_open_while_a_session_waits_for_input() {
+fn semi_automatic_archives_a_merged_stream_and_ends_a_session_waiting_for_input() {
     let h = harness();
     let fixture = h.register_clone("semi-merged-asking");
     let stream = h.create("Merged while asking", Some(fixture.repository), None);
@@ -2049,11 +2049,21 @@ fn semi_automatic_leaves_a_merged_stream_open_while_a_session_waits_for_input() 
         (merged.cursor.as_deref(), merged.state()),
         (Some("merged"), State::Finished)
     );
-    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Active);
-    let refused = h.log("set_attention");
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0].actor, ActorKind::Automation);
-    assert_eq!(refused[0].status, ActionStatus::Failed);
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Done);
+    let archived = h.log("set_attention");
+    assert_eq!(archived.len(), 1, "{archived:?}");
+    assert_eq!(archived[0].actor, ActorKind::Automation);
+    assert_eq!(archived[0].status, ActionStatus::Succeeded);
+    wait_until("the waiting session ends", || {
+        let _pass = h.core.run_workflows();
+        h.core
+            .session_detail(session.id)
+            .unwrap()
+            .summary
+            .session
+            .ended_at
+            .is_some()
+    });
     assert!(
         h.log("advance_stream_run")
             .iter()

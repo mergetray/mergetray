@@ -15,7 +15,6 @@ export function WorkflowPicker({
   const shown = canChooseWorkflow({
     repositoryId: stream.repositoryId,
     origin: stream.origin,
-    template: detail.streamWorkflow.suggestedTemplate,
     pullState: detail.pullRequest?.snapshot.state ?? null,
     hasRun: detail.attachedWorkflow.run !== null,
   });

@@ -8,6 +8,9 @@ import type { ActionOutcome } from "../../bindings/ActionOutcome";
 import type { SessionId } from "../../bindings/SessionId";
 import type { SessionProvider } from "../../bindings/SessionProvider";
 import type { VoiceEvent } from "../../bindings/VoiceEvent";
+import { isTypingTarget } from "../keyboardTargets";
+import { ATTACHED_FILES_PROMPT, promptText } from "../pendingMessages";
+import type { Chime } from "./chimes";
 import { decide } from "./interruption";
 import { VoicePlayer } from "./player";
 import {
@@ -48,6 +51,12 @@ export interface VoiceSnapshot {
   sending: string | null;
   /** Something optional that failed, in the service's words (the quick acknowledgement). */
   notice: string | null;
+  /** Files attached since the last turn, sent with the next one. */
+  files: readonly string[];
+  /** The mic is muted: nothing is captured, heard, or sent until it's live again. */
+  muted: boolean;
+  /** The voice bar has real (DOM) focus, so Space mutes and unmutes. The bar reports it. */
+  focused: boolean;
 }
 
 /** The conversation's session, as the panel sees it. */
@@ -64,9 +73,9 @@ export interface VoiceDependencies extends HearingDependencies {
   detachVoice(sessionId: SessionId, token: number): Promise<void>;
   cancelVoice(sessionId: SessionId): Promise<void>;
   dispatch(action: Action): Promise<ActionOutcome>;
-  /** Starts a new Dingus session with a spoken first message. `onStarted` gets it at once;
-   *  the promise settles when the chat has loaded. */
-  startSession(text: string, onStarted: (id: SessionId) => void): Promise<void>;
+  /** Starts a new Dingus session with a spoken first message and its files. `onStarted` gets
+   *  it at once; the promise settles when the chat has loaded. */
+  startSession(text: string, files: string[], onStarted: (id: SessionId) => void): Promise<void>;
   /** Whether an OpenAI key is saved. */
   hasKey(): Promise<boolean>;
   /** Opens the connection to the speech service ahead of the first reply. */
@@ -75,12 +84,26 @@ export interface VoiceDependencies extends HearingDependencies {
   prepareAck(words: string): Promise<void>;
   /** They went on talking: drop the early reaction. */
   cancelAck(): Promise<void>;
+  /** Readies the chimes; called from the click that starts voice. */
+  primeChimes(): void;
+  /** Plays the mic's "on" or "off" chime, resolving once it has finished (or was skipped). */
+  chime(which: Chime): Promise<void>;
 }
 
 /** No speech for this long ends the conversation, not counting while he works or talks. */
 export const IDLE_LIMIT_MS = 120_000;
+/** Listening waits this long past the end of the "on" chime, for output and mic latency
+ *  and the encoder's padding, so none of it is heard as speech. */
+export const CHIME_TAIL_MS = 250;
+/** Listening starts by this long after the mic opens, even if the chime never says it ended. */
+export const CHIME_LIMIT_MS = 3000;
 /** Typing pauses listening for this long after each key press. */
 const TYPING_PAUSE_MS = 1500;
+/** Listening stays paused this long after a pick or upload ends, so the closing click and
+ *  the room settling aren't heard. */
+const ATTACH_PAUSE_MS = 500;
+/** Listening waits this long after unmuting, so the key or click that unmuted isn't heard. */
+export const UNMUTE_PAUSE_MS = 500;
 /** Pressed on their own, these aren't typing. */
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn"]);
 /** How long after the core takes a turn the panel may still show him idle. */
@@ -101,6 +124,21 @@ const WORKLET_URL = "/voice-capture-worklet.js";
 interface CaptureFrame {
   rms: number;
   samples: Float32Array;
+}
+
+/**
+ * Space on its own, outside anything that types: the mute shortcut, while Dingus has focus.
+ * With a modifier it's someone else's (system dictation, for one).
+ */
+function muteKey(event: KeyboardEvent): boolean {
+  return (
+    event.key === " " &&
+    !event.shiftKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !isTypingTarget(event.target)
+  );
 }
 
 /** An error's own message: a backend error's, or the system's. */
@@ -137,7 +175,12 @@ export class VoiceConversation {
     words: "",
     sending: null,
     notice: null,
+    files: [],
+    muted: false,
+    focused: false,
   };
+  /** Picks and uploads under way: no turn starts meanwhile, and a turn waits for them. */
+  private readonly attachments = new Set<Promise<unknown>>();
   /** Whether the quick reaction was started early in this pause. */
   private ackStarted = false;
   /** A turn that ended, still sending its last moment of audio before it's committed. */
@@ -166,8 +209,12 @@ export class VoiceConversation {
   private lastLine = -1;
   private mutedThrough = -1;
   private pausedUntil = 0;
+  /** Listening waits for the "on" chime until then; kept apart so typing can't shorten it. */
+  private chimeUntil = 0;
   private lastSpeech = 0;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  /** The "on" chime played this run, so ending it plays "off". */
+  private chimedOn = false;
   /** Transcriptions go one at a time, in order. */
   private queue: Promise<void> = Promise.resolve();
   /** Bumped on every start and end, so late work from an old run does nothing. */
@@ -198,7 +245,7 @@ export class VoiceConversation {
 
   /** How loud the mic is right now, 0…1, for the ring. */
   micLevel(): number {
-    return this.active ? this.level : 0;
+    return this.active && !this.snapshot.muted ? this.level : 0;
   }
 
   /** Dingus's voice's frequency bands right now, 0…255 each, low to high; empty when silent. */
@@ -208,7 +255,7 @@ export class VoiceConversation {
 
   /** The mic's frequency bands right now, 0…255 each, low to high; empty while it's off. */
   micSpectrum(): Uint8Array {
-    if (!this.active || this.analyser === null) return new Uint8Array(0);
+    if (!this.active || this.snapshot.muted || this.analyser === null) return new Uint8Array(0);
     this.analyser.getByteFrequencyData(this.spectrum);
     return this.spectrum;
   }
@@ -220,7 +267,10 @@ export class VoiceConversation {
       next.problem === this.snapshot.problem &&
       next.words === this.snapshot.words &&
       next.sending === this.snapshot.sending &&
-      next.notice === this.snapshot.notice
+      next.notice === this.snapshot.notice &&
+      next.files === this.snapshot.files &&
+      next.muted === this.snapshot.muted &&
+      next.focused === this.snapshot.focused
     ) {
       return;
     }
@@ -259,6 +309,82 @@ export class VoiceConversation {
     return this.player?.speaking ?? false;
   }
 
+  /**
+   * Mutes or unmutes the mic, while voice is on. Muted, its track is off, so nothing is
+   * captured; what was being heard is dropped, and a turn that already ended still goes.
+   * No chime plays: a sound on unmuting would be heard as it starts listening again.
+   */
+  toggleMute(): void {
+    if (!this.active) return;
+    const muted = !this.snapshot.muted;
+    for (const track of this.stream?.getTracks() ?? []) track.enabled = !muted;
+    this.level = 0;
+    if (!muted) {
+      // Listening picks up once the unmuting key or click has sounded; the quiet before
+      // doesn't count toward the timeout.
+      const now = performance.now();
+      this.lastSpeech = now;
+      this.pausedUntil = Math.max(this.pausedUntil, now + UNMUTE_PAUSE_MS);
+      this.set({ muted });
+      return;
+    }
+    const ending = this.ending;
+    if (ending !== null) {
+      this.ending = null;
+      this.commit(ending.turn, ending.durationMs);
+    }
+    this.preroll = [];
+    const hearing = this.turn !== null;
+    if (this.detector.drop() || hearing) {
+      this.dropAck();
+      this.turn?.drop();
+      this.turn = null;
+      this.player?.duck(false);
+      this.set({ muted, phase: this.restingPhase(), words: "" });
+      return;
+    }
+    this.set({ muted });
+  }
+
+  /** Whether the voice bar has focus, so Space is his; only while voice is on. */
+  setFocused(focused: boolean): void {
+    if (this.active) this.set({ focused });
+  }
+
+  /** Sets the files that go with the next turn; only while voice is on. */
+  setFiles(next: string[] | ((current: string[]) => string[])): void {
+    if (!this.active) return;
+    const files = typeof next === "function" ? next([...this.snapshot.files]) : next;
+    this.set({ files: [...new Set(files)] });
+  }
+
+  /**
+   * Holds listening while files are picked or uploaded: the picker's clicks and keys
+   * aren't a turn, and a turn that ends meanwhile waits for them, so its files go with it.
+   * The mic stays on. Resolves (or rejects) as `work` does.
+   */
+  attaching<T>(work: Promise<T>): Promise<T> {
+    if (!this.active) return work;
+    const run = this.run;
+    const held: Promise<unknown> = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.attachments.add(held);
+    void held.then(() => {
+      this.attachments.delete(held);
+      if (run !== this.run) return;
+      this.lastSpeech = performance.now();
+      this.pausedUntil = Math.max(this.pausedUntil, performance.now() + ATTACH_PAUSE_MS);
+    });
+    return work;
+  }
+
+  /** Waits for picks and uploads under way, including any started meanwhile. */
+  private async attached(): Promise<void> {
+    while (this.attachments.size > 0) await Promise.all([...this.attachments]);
+  }
+
   /** Clears a problem shown after voice stopped. */
   dismiss(): void {
     this.set({ problem: null });
@@ -269,6 +395,7 @@ export class VoiceConversation {
     const run = ++this.run;
     this.level = 0;
     this.set({ phase: "starting", problem: null });
+    this.deps.primeChimes();
     // The player first, before anything waits, while this is still the click: WebKit only
     // lets audio start from one.
     const player = new VoicePlayer();
@@ -309,6 +436,8 @@ export class VoiceConversation {
       return;
     }
     this.stream = stream;
+    // Muted while the mic was opening, it opens muted.
+    for (const track of stream.getTracks()) track.enabled = !this.snapshot.muted;
     try {
       const context = new AudioContext();
       this.capture = context;
@@ -344,10 +473,22 @@ export class VoiceConversation {
     this.idleTimer = setInterval(() => {
       // Waiting for his answer isn't quiet time; an approval waiting for them is.
       const answering = this.busy() && this.session?.waitingForYou !== true;
-      if (answering || this.speaking()) this.lastSpeech = performance.now();
+      if (answering || this.speaking() || this.attachments.size > 0 || this.snapshot.muted) {
+        this.lastSpeech = performance.now();
+      }
       if (performance.now() - this.lastSpeech >= IDLE_LIMIT_MS) this.stop(null);
     }, 5000);
     window.addEventListener("keydown", this.onKey, true);
+    window.addEventListener("keyup", this.onKeyUp, true);
+    // The mic is live now. Echo cancellation should take the chime out, but it isn't
+    // relied on: listening starts after it has played out, however late it started.
+    this.chimedOn = true;
+    const opened = performance.now();
+    this.chimeUntil = opened + CHIME_LIMIT_MS;
+    void this.deps.chime("on").finally(() => {
+      if (run !== this.run) return;
+      this.chimeUntil = Math.min(performance.now() + CHIME_TAIL_MS, opened + CHIME_LIMIT_MS);
+    });
     this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
     await this.attach(this.session?.id ?? null);
   }
@@ -356,6 +497,7 @@ export class VoiceConversation {
   stop(problem: VoiceProblem | null = null): void {
     this.run++;
     window.removeEventListener("keydown", this.onKey, true);
+    window.removeEventListener("keyup", this.onKeyUp, true);
     if (this.idleTimer !== null) clearInterval(this.idleTimer);
     this.idleTimer = null;
     for (const track of this.stream?.getTracks() ?? []) track.stop();
@@ -365,6 +507,11 @@ export class VoiceConversation {
     this.analyser = null;
     this.player?.close();
     this.player = null;
+    // After his voice stops, so they don't overlap.
+    if (this.chimedOn) {
+      this.chimedOn = false;
+      void this.deps.chime("off");
+    }
     this.turn?.drop();
     this.turn = null;
     this.preroll = [];
@@ -382,7 +529,17 @@ export class VoiceConversation {
     this.ending?.turn.drop();
     this.ending = null;
     this.dropAck();
-    this.set({ phase: "off", problem, words: "", sending: null, notice: null });
+    this.attachments.clear();
+    this.set({
+      phase: "off",
+      problem,
+      words: "",
+      sending: null,
+      notice: null,
+      files: [],
+      muted: false,
+      focused: false,
+    });
   }
 
   /** Listens to what Dingus says in one session, or none. */
@@ -395,6 +552,7 @@ export class VoiceConversation {
     // Each listener numbers his lines from the start.
     this.lastLine = -1;
     this.mutedThrough = -1;
+    this.player?.cancel();
     if (previous !== null) {
       void this.deps.detachVoice(previous.sessionId, previous.token).catch(() => undefined);
     }
@@ -428,6 +586,8 @@ export class VoiceConversation {
         }
         return;
       case "line_done":
+        if (event.seq <= this.mutedThrough) return;
+        this.player?.endLine();
         return;
       case "error":
         // His reply still appears in the chat; only listening stops.
@@ -457,6 +617,13 @@ export class VoiceConversation {
       this.stop(null);
       return;
     }
+    if (this.snapshot.focused && muteKey(event)) {
+      // Not a scroll, nor a press of the focused button (see onKeyUp).
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) this.toggleMute();
+      return;
+    }
     if (MODIFIER_KEYS.has(event.key)) return;
     // Typing, not talking: drop what's being heard and pause for a moment.
     this.pausedUntil = performance.now() + TYPING_PAUSE_MS;
@@ -469,12 +636,21 @@ export class VoiceConversation {
     }
   };
 
+  /** Space toggles mute on key down; its key up would press a focused button. */
+  private onKeyUp = (event: KeyboardEvent) => {
+    if (!this.snapshot.focused || !muteKey(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
   private restingPhase(): VoicePhase {
     if (this.speaking()) return "speaking";
     return this.busy() ? "thinking" : "listening";
   }
 
   private onFrame(frame: CaptureFrame) {
+    // Muted, the track sends silence; none of it is heard.
+    if (this.snapshot.muted) return;
     const now = performance.now();
     const level = levelOf(frame.rms);
     this.level = level;
@@ -487,7 +663,9 @@ export class VoiceConversation {
         this.commit(ending.turn, ending.durationMs);
       }
     }
-    if (now < this.pausedUntil) return;
+    if (now < this.pausedUntil || now < this.chimeUntil) return;
+    // Picking files isn't talking; a turn already under way goes on.
+    if (this.turn === null && this.attachments.size > 0) return;
     if (this.turn === null) {
       this.preroll.push(frame.samples);
       if (this.preroll.length > PREROLL_FRAMES) this.preroll.shift();
@@ -588,6 +766,9 @@ export class VoiceConversation {
       return;
     }
     if (run !== this.run) return;
+    // A file being picked or uploaded goes with what they just said.
+    await this.attached();
+    if (run !== this.run) return;
     // Their words stay on screen as their message until the chat shows it.
     this.set({ words: "", sending: words.trim() === "" ? null : words });
     const session = this.session;
@@ -607,9 +788,13 @@ export class VoiceConversation {
       void this.deps.cancelAck().catch(() => undefined);
     }
     const hush = () => {
-      this.mutedThrough = this.lastLine;
-      this.player?.cancel();
-      if (session !== null) void this.deps.cancelVoice(session.id).catch(() => undefined);
+      this.hush(session);
+    };
+    /** The attached files, taken for this turn; shown with its words, as the chat will. */
+    const take = (shown: boolean): string[] => {
+      const files = this.takeFiles();
+      if (shown && files.length > 0) this.set({ sending: promptText(words, files) });
+      return files;
     };
     try {
       switch (decision.kind) {
@@ -630,11 +815,12 @@ export class VoiceConversation {
           this.set({ phase: "listening" });
           return;
         case "steer":
-        case "queue":
+        case "queue": {
           hush();
           // Queued, it shows in the queue rather than the chat.
           if (decision.kind === "queue") this.set({ sending: null });
           if (session === null) return;
+          const files = take(decision.kind === "steer");
           // The core queues a spoken steer he can't take for his next turn, which then
           // answers aloud.
           await this.send(run, () =>
@@ -642,16 +828,18 @@ export class VoiceConversation {
               type: "steer_session",
               sessionId: session.id,
               text: decision.text,
-              files: [],
+              files,
               spoken: true,
             }),
           );
           return;
-        case "follow_up":
+        }
+        case "follow_up": {
           hush();
+          const files = take(true);
           await this.send(run, () =>
             session === null
-              ? this.deps.startSession(decision.text, (id) => {
+              ? this.deps.startSession(decision.text, files, (id) => {
                   // At once, not when the chat shows, so his first line isn't missed.
                   if (run === this.run) void this.attach(id);
                 })
@@ -659,14 +847,79 @@ export class VoiceConversation {
                   type: "send_follow_up",
                   sessionId: session.id,
                   text: decision.text,
-                  files: [],
+                  files,
                   model: null,
                   effort: null,
                   spoken: true,
                 }),
           );
           return;
+        }
       }
+    } catch (error) {
+      if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
+    }
+  }
+
+  /** Stops what he's saying in `session`, for a new turn. */
+  private hush(session: VoiceSessionView | null) {
+    this.mutedThrough = this.lastLine;
+    this.player?.cancel();
+    if (session !== null) void this.deps.cancelVoice(session.id).catch(() => undefined);
+  }
+
+  /** The attached files, taken for the turn that sends them. */
+  private takeFiles(): string[] {
+    const files = [...this.snapshot.files];
+    this.set({ files: [] });
+    return files;
+  }
+
+  /**
+   * Sends the attached files now, with no words: for when they just want him to look. It
+   * goes as a spoken turn (the core's own words for files alone), so he answers aloud, and
+   * works while muted. It waits for transcriptions and uploads under way.
+   */
+  sendFiles(): void {
+    if (!this.active || this.snapshot.files.length === 0) return;
+    const run = this.run;
+    this.queue = this.queue.then(() => this.sendFilesNow(run)).catch(() => undefined);
+  }
+
+  private async sendFilesNow(run: number): Promise<void> {
+    await this.attached();
+    if (run !== this.run) return;
+    const files = this.takeFiles();
+    if (files.length === 0) return;
+    const session = this.session;
+    const text = ATTACHED_FILES_PROMPT;
+    void this.deps.cancelAck().catch(() => undefined);
+    this.hush(session);
+    this.set({ sending: promptText(text, files) });
+    try {
+      await this.send(run, () =>
+        session === null
+          ? this.deps.startSession(text, files, (id) => {
+              if (run === this.run) void this.attach(id);
+            })
+          : session.working
+            ? this.deps.dispatch({
+                type: "steer_session",
+                sessionId: session.id,
+                text,
+                files,
+                spoken: true,
+              })
+            : this.deps.dispatch({
+                type: "send_follow_up",
+                sessionId: session.id,
+                text,
+                files,
+                model: null,
+                effort: null,
+                spoken: true,
+              }),
+      );
     } catch (error) {
       if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
     }

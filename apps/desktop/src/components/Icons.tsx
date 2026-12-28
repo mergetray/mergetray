@@ -250,11 +250,10 @@ export const ArrowLeftIcon = (props: IconProps) => (
     <path d="M13 8H3M7 4L3 8l4 4" />
   </Icon>
 );
-/** Past chats: a left arrow in a circle. */
-export const ArrowLeftCircleIcon = (props: IconProps) => (
+/** Past chats: a clock with a counter-clockwise arrow. */
+export const HistoryIcon = (props: IconProps) => (
   <Icon {...props}>
-    <circle cx="8" cy="8" r="6" />
-    <path d="M11 8H5.5M7.5 5.5L5 8l2.5 2.5" />
+    <path d="M2.5 8a5.5 5.5 0 101.6-3.9L2.5 5.5M2.5 3v2.5H5M8 5v3l2 1.5" />
   </Icon>
 );
 export const ArrowRightIcon = (props: IconProps) => (
@@ -440,6 +439,31 @@ export const MicrophoneIcon = (props: IconProps) => (
   <Icon {...props}>
     <rect x="6" y="2" width="4" height="7" rx="2" />
     <path d="M3.5 7.5a4.5 4.5 0 009 0M8 12v2.5M5.5 14.5h5" />
+  </Icon>
+);
+
+/** A document with a folded corner. */
+export const FileIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M9.5 1.5H4.5a1 1 0 00-1 1v11a1 1 0 001 1h7a1 1 0 001-1v-9z" />
+    <path d="M9.5 1.5v3h3" />
+  </Icon>
+);
+
+/** A picture: a frame with a sun and a hill. */
+export const ImageIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+    <circle cx="5.5" cy="6" r="1.2" />
+    <path d="M14.5 11l-3.5-3.5-6.5 6" />
+  </Icon>
+);
+
+/** The microphone, slashed through: muted. */
+export const MicrophoneMutedIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <rect x="6" y="2" width="4" height="7" rx="2" />
+    <path d="M3.5 7.5a4.5 4.5 0 009 0M8 12v2.5M5.5 14.5h5M2.5 2l11 12" />
   </Icon>
 );
 

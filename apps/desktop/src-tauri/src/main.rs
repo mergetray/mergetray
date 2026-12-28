@@ -25,6 +25,7 @@ mod updater;
 mod updater_smoke;
 mod view_menu;
 mod voice;
+mod window_place;
 mod zoom;
 
 use std::path::PathBuf;
@@ -38,7 +39,6 @@ use mergetray_core::{ChangeNotifier, CoreDeps};
 use tauri::menu::{Menu, MenuItem, MenuItemKind};
 use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
-use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 /// Debug builds keep their own database and worktrees so development never
 /// touches real data.
@@ -225,16 +225,6 @@ fn init_process() {
     mergetray_core::tools::limits::raise_open_file_limit();
 }
 
-/// The window-state plugin saves on quit, but a dev rebuild kills the process
-/// without one, so also save whenever the window loses focus.
-fn save_window_on_blur(window: &tauri::Window, event: &tauri::WindowEvent) {
-    if matches!(event, tauri::WindowEvent::Focused(false))
-        && let Err(error) = window.app_handle().save_window_state(StateFlags::all())
-    {
-        tracing::warn!(%error, "could not save the window position");
-    }
-}
-
 /// The main window comes from `tauri.conf.json` but is built here, so it can
 /// answer the dock's request to undock a panel into a window of its own.
 fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -283,9 +273,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // main window opens. Rust-side only; the interface gets no permissions.
     app.handle().plugin(
         tauri_plugin_window_state::Builder::default()
+            .with_filename(window_place::STATE_FILE)
             .with_filter(|label| !panel_window::is_panel_window(label))
             .build(),
     )?;
+    let _previous = app.manage(window_place::WindowPlaceSaver::new(app.handle()));
     // Beside the window plugin's saved state.
     let config_dir = app.path().app_config_dir().ok();
     let _previous = app.manage(zoom::Zoom::load(config_dir.as_deref()));
@@ -423,7 +415,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
         // Registers `mergetray://` (CFBundleURLTypes, from tauri.conf.json).
         // macOS hands a link to the running app, or launches it with one.
         .plugin(tauri_plugin_deep_link::init())
-        .on_window_event(save_window_on_blur)
+        .on_window_event(window_place::on_window_event)
         .setup(setup)
         .on_menu_event(|handle, event| on_menu_event(handle, &event))
         .invoke_handler(tauri::generate_handler![
