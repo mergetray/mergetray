@@ -37,6 +37,7 @@ use crate::ids::{
 use crate::prompts::{AgentTask, AgentTaskKind};
 use crate::pulls::{PullRequestSnapshot, PullRequestState};
 use crate::service::Core;
+use crate::sessions::policy::SessionCommands;
 use crate::sessions::{ExecutionPolicy, Session, SessionLaunch, SessionProvider, SessionState};
 use crate::stream_workflow::{
     StreamWorkflowStage, Tracking, WorkflowStage, write_workflow_decision,
@@ -78,6 +79,11 @@ pub struct StreamStep {
     pub detail: Option<String>,
     pub started_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+    /// Its session couldn't run commands (`policy::commands`), so no checks
+    /// ran against what it changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub shell_free: bool,
 }
 
 /// The exact version a person turned on.
@@ -1096,6 +1102,7 @@ pub(crate) fn link_session(
     conn: &Connection,
     action: ActionId,
     session: &Session,
+    commands: &SessionCommands,
 ) -> Result<(), CoreError> {
     let run: Option<StreamRun> = conn
         .query_row(
@@ -1109,6 +1116,7 @@ pub(crate) fn link_session(
     {
         step.previous_turn_id = crate::sessions::store::latest_turn(conn, session.id)?;
         step.session_id = Some(session.id);
+        step.shell_free = matches!(commands, SessionCommands::Unavailable { .. });
         let now = step.started_at;
         return save(conn, &run, None, now);
     }
@@ -1218,8 +1226,7 @@ pub(crate) fn settle_for_session(
         && started
         && unfinished.is_none()
         && invalid_result.is_none()
-        && let Some(node) = run.active_node()?
-        && let Some(provider) = shell_free_fix_provider(conn, session_id, node)?
+        && let Some(provider) = shell_free_fix_provider(conn, session_id, &mut run)?
     {
         run.unchecked_fixes = Some(provider);
     }
@@ -1243,32 +1250,29 @@ pub(crate) fn settle_for_session(
     settle(conn, &mut run, None, now)
 }
 
-/// Shell-free automatic fix steps (Claude Code / Pi) can't run repository
-/// checks, so the run remembers to remind the person before the pull request.
+/// A shell-free fix step (its session couldn't run commands) didn't run the
+/// repository's checks, so the run remembers to remind the person before the
+/// pull request. The agent names the reminder.
 fn shell_free_fix_provider(
     conn: &Connection,
     session_id: SessionId,
-    node: &WorkflowNode,
+    run: &mut StreamRun,
 ) -> Result<Option<SessionProvider>, CoreError> {
-    if !matches!(
-        node.body,
-        NodeBody::AgentTask {
-            purpose: Some(AgentTaskKind::AddressComments),
-            ..
-        }
-    ) {
+    if !run.running_step().is_some_and(|step| step.shell_free)
+        || !run.active_node()?.is_some_and(|node| {
+            matches!(
+                node.body,
+                NodeBody::AgentTask {
+                    purpose: Some(AgentTaskKind::AddressComments),
+                    ..
+                }
+            )
+        })
+    {
         return Ok(None);
     }
     let session = crate::sessions::store::require_session(conn, session_id)?;
-    if session.execution_policy == ExecutionPolicy::WorktreeOnly
-        && matches!(
-            session.provider,
-            SessionProvider::ClaudeCode | SessionProvider::Pi
-        )
-    {
-        return Ok(Some(session.provider));
-    }
-    Ok(None)
+    Ok(Some(session.provider))
 }
 
 /// Ends the stream's run when the stream closes (Done, cancelled or
@@ -2905,7 +2909,7 @@ impl Core {
         )?;
         {
             let conn = self.lock()?;
-            link_session(&conn, id, session)?;
+            link_session(&conn, id, session, &self.session_commands(session))?;
             let _updated = conn.execute(
                 "UPDATE sessions SET task = ?2 WHERE id = ?1",
                 params![session.id, serde_json::to_string(&launch.task)?],

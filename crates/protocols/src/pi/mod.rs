@@ -46,6 +46,9 @@ pub struct LaunchOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub approval_level: Option<ApprovalLevel>,
     pub execution_policy: &'a ExecutionPolicy,
+    /// An automatic session's commands run in MergeTray's sandbox, through
+    /// the extension's `mergetray_run` tool.
+    pub sandboxed_commands: bool,
 }
 
 /// MergeTray's Pi extension, written to disk before each launch.
@@ -87,6 +90,13 @@ pub fn arguments(
     .collect();
     args.push(extension.display().to_string());
     if automatic {
+        // Pi's own `bash` stays off: it can't be confined. `mergetray_run`
+        // runs each command in MergeTray's sandbox instead.
+        let tools = if options.sandboxed_commands {
+            "read,grep,find,ls,edit,write,mergetray_run,mcp__mergetray__*"
+        } else {
+            "read,grep,find,ls,edit,write,mcp__mergetray__*"
+        };
         args.extend(
             [
                 "--offline",
@@ -96,7 +106,7 @@ pub fn arguments(
                 "-e",
                 "builtin:mcp",
                 "--tools",
-                "read,grep,find,ls,edit,write,mcp__mergetray__*",
+                tools,
             ]
             .map(str::to_owned),
         );
@@ -140,9 +150,14 @@ pub fn configure_env(
     env: &mut Vec<(&'static str, String)>,
     options: &LaunchOptions<'_>,
     mcp: Option<&Path>,
+    sandbox: Option<&[String]>,
 ) {
     if let Some(file) = mcp {
         env.push(("MERGETRAY_PI_MCP_FILE", file.display().to_string()));
+    }
+    // The program and arguments that run one command in the sandbox.
+    if let Some(prefix) = sandbox {
+        env.push(("MERGETRAY_PI_SANDBOX", Value::from(prefix).to_string()));
     }
     env.extend([
         (
@@ -778,6 +793,159 @@ if (failures.length > 0) {
   process.exit(1);
 }
 "#;
+
+    fn options(policy: &ExecutionPolicy, sandboxed_commands: bool) -> LaunchOptions<'_> {
+        LaunchOptions {
+            provider_thread_id: "c0ffee",
+            model: None,
+            reasoning_effort: None,
+            approval_level: None,
+            execution_policy: policy,
+            sandboxed_commands,
+        }
+    }
+
+    #[test]
+    fn automatic_pi_gets_the_sandboxed_command_tool_only_with_a_sandbox() {
+        let tools = |sandboxed| {
+            let args = arguments(
+                &options(&ExecutionPolicy::WorktreeOnly, sandboxed),
+                Path::new("/extension.ts"),
+                Path::new("/brief"),
+                false,
+            );
+            let at = args.iter().position(|arg| arg == "--tools").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(
+            tools(true),
+            "read,grep,find,ls,edit,write,mergetray_run,mcp__mergetray__*"
+        );
+        assert_eq!(
+            tools(false),
+            "read,grep,find,ls,edit,write,mcp__mergetray__*"
+        );
+
+        let prefix = ["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned()];
+        let mut env = Vec::new();
+        configure_env(
+            &mut env,
+            &options(&ExecutionPolicy::WorktreeOnly, true),
+            None,
+            Some(&prefix),
+        );
+        let sandbox = env
+            .iter()
+            .find(|(name, _)| *name == "MERGETRAY_PI_SANDBOX")
+            .map(|(_, value)| serde_json::from_str::<Value>(value).unwrap());
+        assert_eq!(sandbox, Some(json!(prefix)));
+        let mut env = Vec::new();
+        configure_env(
+            &mut env,
+            &options(&ExecutionPolicy::Ordinary, false),
+            None,
+            None,
+        );
+        assert!(env.iter().all(|(name, _)| *name != "MERGETRAY_PI_SANDBOX"));
+    }
+
+    const SANDBOXED_RUN_HARNESS: &str = r#"
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@earendil-works/pi-ai") {
+      return { url: "data:text/javascript,export const Type = { Object: () => ({}), String: () => ({}), Optional: () => ({}), Array: () => ({}), Number: () => ({}) };", shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { default: mergetray } = await import(pathToFileURL(process.argv[2]).href);
+const worktree = process.argv[3];
+const tools = new Map();
+let handler;
+mergetray({
+  registerMcpServer() {},
+  registerTool(tool) { tools.set(tool.name, tool); },
+  on(event, fn) { if (event === "tool_call") handler = fn; },
+});
+const ctx = { cwd: worktree, ui: { async confirm() { throw new Error("unexpected confirm"); } } };
+const blocked = async (toolName) =>
+  Boolean((await handler({ toolCallId: "tc", toolName, input: { command: "ls" } }, ctx))?.block);
+
+const failures = [];
+const run = tools.get("mergetray_run");
+if (process.env.MERGETRAY_PI_SANDBOX) {
+  if (!run) failures.push("mergetray_run isn't registered");
+  if (await blocked("mergetray_run")) failures.push("mergetray_run is blocked");
+  if (!(await blocked("bash"))) failures.push("bash isn't blocked");
+  const result = await run.execute("tc", { command: "pwd; echo out; echo err >&2; exit 3" }, undefined, undefined, ctx);
+  const text = result.content.map((part) => part.text).join("");
+  for (const expected of [worktree, "out", "err", "Exit code 3"]) {
+    if (!text.includes(expected)) failures.push(`missing ${expected} in ${JSON.stringify(text)}`);
+  }
+  const quick = await run.execute("tc", { command: "sleep 5", timeout: 1 }, undefined, undefined, ctx);
+  const timedOut = quick.content.map((part) => part.text).join("");
+  if (!timedOut.includes("timed out")) failures.push(`no timeout in ${JSON.stringify(timedOut)}`);
+  const timeoutArg = await run.execute("tc", { command: "echo \"$0\"", timeout: 9 }, undefined, undefined, ctx);
+  if (!timeoutArg.content.map((part) => part.text).join("").startsWith("9\n")) {
+    failures.push("the sandbox wasn't given the timeout");
+  }
+  // Something left in the background stops when its command ends.
+  await run.execute("tc", { command: "(sleep 1; touch leftover) >/dev/null 2>&1 &" }, undefined, undefined, ctx);
+  await new Promise((done) => setTimeout(done, 1500));
+  if (existsSync(join(worktree, "leftover"))) failures.push("a background process outlived its command");
+} else {
+  if (run) failures.push("mergetray_run registered without a sandbox");
+  if (!(await blocked("mergetray_run"))) failures.push("mergetray_run allowed without a sandbox");
+}
+if (failures.length > 0) {
+  console.error(failures.join("\n"));
+  process.exit(1);
+}
+"#;
+
+    #[test]
+    fn automatic_pi_runs_commands_through_the_sandbox_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let worktree = worktree.canonicalize().unwrap();
+        let extension_path = write_extension(root.path()).unwrap();
+        let harness = root.path().join("check-sandboxed-run.mjs");
+        std::fs::write(&harness, SANDBOXED_RUN_HARNESS).unwrap();
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let node = mergetray_tools::env::locate(None, "node", &path_env).unwrap();
+        // A shell stands in for the sandbox: the extension appends the
+        // timeout (`$1`) and the command (`$2`), which it runs as `$0` = the
+        // timeout.
+        for sandbox in [
+            r#"["/bin/sh","-c","exec /bin/sh -c \"$2\" \"$1\"","run"]"#,
+            "",
+        ] {
+            let output = mergetray_tools::process::Invocation::new(&node, &path_env)
+                .args([
+                    &harness.display().to_string(),
+                    &extension_path.display().to_string(),
+                    &worktree.display().to_string(),
+                ])
+                .env("MERGETRAY_PI_WORKTREE_ONLY", "1")
+                .env("MERGETRAY_PI_ASK_COMMANDS", "")
+                .env("MERGETRAY_PI_MCP_FILE", "")
+                .env("MERGETRAY_PI_SANDBOX", sandbox)
+                .output()
+                .unwrap();
+            assert!(
+                output.success,
+                "sandboxed run check ({sandbox:?}) failed:\nstdout: {}\nstderr: {}",
+                output.stdout, output.stderr
+            );
+        }
+    }
 
     #[test]
     fn automatic_pi_extension_confines_reads_and_searches_to_worktree() {

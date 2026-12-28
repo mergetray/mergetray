@@ -23,6 +23,7 @@ mod headless_pi;
 mod headless_provider;
 pub(crate) mod pi;
 pub(crate) mod runtime;
+pub(crate) mod sandbox;
 pub(crate) mod store;
 pub(crate) mod usage;
 mod worktree_diff;

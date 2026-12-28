@@ -338,6 +338,7 @@ fn prepare_private_folders(deps: &CoreDeps, owned: bool) {
         deps.chats_root.with_file_name("context-images"),
         deps.chats_root.with_file_name("stream-files"),
         deps.chats_root.with_file_name("pi"),
+        deps.chats_root.with_file_name("sandbox"),
         launch_dir.clone(),
     ];
     if let Some(dir) = &token_dir {

@@ -126,7 +126,9 @@ or store provider credentials; it runs your installed `git`, `gh`, `codex`,
   in trusted repositories
   (turning it off runs those steps in ACP `auto` mode instead). In automatic
   (`WorktreeOnly`) steps, Claude Code and Pi gate all read, search, and write
-  tools to symlink-free worktree paths via tool hooks (not an OS sandbox);
+  tools to symlink-free worktree paths via tool hooks (not an OS sandbox), and
+  run commands under MergeTray's `sandbox-exec` profile (worktree writes only,
+  no network, home folder unreadable apart from toolchains);
   Codex confines writes and network access with its `workspace-write` sandbox
   while still permitting same-UID host reads; and Google Antigravity has no
   MergeTray-enforced worktree sandbox. See [SECURITY.md](SECURITY.md) for the

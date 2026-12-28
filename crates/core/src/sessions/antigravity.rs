@@ -550,7 +550,11 @@ impl HeadlessProvider for Antigravity {
                 generation,
                 mcp.is_some(),
                 (!resume).then(|| {
-                    super::policy::brief_for_policy(&session.brief, &session.execution_policy)
+                    super::policy::brief_for_policy(
+                        &session.brief,
+                        &session.execution_policy,
+                        false,
+                    )
                 }),
                 (!resume)
                     .then(|| {

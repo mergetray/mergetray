@@ -36,6 +36,8 @@ pub struct LaunchOptions<'a> {
     pub approval_level: Option<ApprovalLevel>,
     pub execution_policy: &'a ExecutionPolicy,
     pub result_schema: Option<&'a Value>,
+    /// An automatic session's commands run in MergeTray's sandbox, so it gets `Bash`.
+    pub sandboxed_commands: bool,
 }
 
 /// Headless Claude does not ask whether to trust the working directory.
@@ -111,16 +113,27 @@ pub fn arguments(
     .map(str::to_owned)
     .collect();
     if automatic {
+        // Each of these tools asks MergeTray first: file tools are checked
+        // against the worktree, and commands run in its sandbox.
+        let mut tools = vec!["Read", "Glob", "Grep", "Edit", "Write"];
+        if options.sandboxed_commands {
+            tools.push("Bash");
+        }
+        let settings = json!({
+            "disableAllHooks": true,
+            "autoMemoryEnabled": false,
+            "permissions": { "ask": tools },
+        });
         args.extend(
             [
                 "--strict-mcp-config",
                 "--setting-sources",
                 "",
                 "--settings",
-                r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"permissions":{"ask":["Read","Glob","Grep","Edit","Write"]}}"#,
+                &settings.to_string(),
                 "--disable-slash-commands",
                 "--tools",
-                "Read,Glob,Grep,Edit,Write",
+                &tools.join(","),
             ]
             .map(str::to_owned),
         );
@@ -265,6 +278,7 @@ mod tests {
             approval_level: None,
             execution_policy: &ExecutionPolicy::WorktreeOnly,
             result_schema: None,
+            sandboxed_commands: false,
         };
         let trusted = arguments(
             &options,
@@ -304,6 +318,46 @@ mod tests {
                 .filter(|arg| arg.as_str() == "--strict-mcp-config")
                 .count(),
             1
+        );
+    }
+
+    fn tools_and_asks(args: &[String]) -> (String, Value) {
+        let flag = |name: &str| {
+            let at = args.iter().position(|arg| arg == name).unwrap();
+            args[at + 1].clone()
+        };
+        let settings: Value = serde_json::from_str(&flag("--settings")).unwrap();
+        (flag("--tools"), settings["permissions"]["ask"].clone())
+    }
+
+    #[test]
+    fn worktree_only_offers_bash_only_when_mergetray_sandboxes_it() {
+        let mut options = LaunchOptions {
+            provider_thread_id: "c0ffee",
+            model: None,
+            reasoning_effort: None,
+            approval_level: None,
+            execution_policy: &ExecutionPolicy::WorktreeOnly,
+            result_schema: None,
+            sandboxed_commands: true,
+        };
+        let sandboxed = arguments(&options, Launch::Start, None, None, false);
+        // Every command still comes to MergeTray, which runs it in the sandbox.
+        assert_eq!(
+            tools_and_asks(&sandboxed),
+            (
+                "Read,Glob,Grep,Edit,Write,Bash".to_owned(),
+                json!(["Read", "Glob", "Grep", "Edit", "Write", "Bash"])
+            )
+        );
+        options.sandboxed_commands = false;
+        let unsandboxed = arguments(&options, Launch::Resume, None, None, false);
+        assert_eq!(
+            tools_and_asks(&unsandboxed),
+            (
+                "Read,Glob,Grep,Edit,Write".to_owned(),
+                json!(["Read", "Glob", "Grep", "Edit", "Write"])
+            )
         );
     }
 }

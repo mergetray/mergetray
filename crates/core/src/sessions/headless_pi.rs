@@ -60,8 +60,14 @@ impl Core {
                 pi::automatic_config(pi::user_config_dir().as_deref(), cwd, &self.launch_dir())
             })
             .transpose()?;
+        let sandbox = self.command_sandbox(session, environment)?;
         let brief = self.launch_file(
-            super::policy::brief_for_policy(&session.brief, &session.execution_policy).as_bytes(),
+            super::policy::brief_for_policy(
+                &session.brief,
+                &session.execution_policy,
+                sandbox.is_some(),
+            )
+            .as_bytes(),
         )?;
         let generation = self.sessions.pi.next_generation();
         let scope = self.session_tool_scope(session)?;
@@ -82,6 +88,7 @@ impl Core {
             reasoning_effort: session.reasoning_effort.as_deref(),
             approval_level: session.approval_level,
             execution_policy: &session.execution_policy,
+            sandboxed_commands: sandbox.is_some(),
         };
         let args = pi::arguments(&launch_options, &extension, &brief, trusted);
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
@@ -91,7 +98,12 @@ impl Core {
             session.stream_id,
             &environment.branch,
         );
-        pi::configure_env(&mut env, &launch_options, mcp.as_deref());
+        pi::configure_env(
+            &mut env,
+            &launch_options,
+            mcp.as_deref(),
+            sandbox.as_ref().map(super::sandbox::Sandbox::prefix),
+        );
         if let Some(config) = &config {
             let automatic_sessions = self.pi_dir().join("automatic-sessions");
             crate::fs_security::ensure_private_dir(&automatic_sessions)?;

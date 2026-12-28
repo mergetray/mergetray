@@ -188,6 +188,8 @@ pub struct SessionDetail {
     pub task_result: Option<crate::sessions::TaskResult>,
     /// Harness-provided follow-up suggestion for the latest completed turn, when available.
     pub suggestion: Option<crate::sessions::SessionSuggestion>,
+    /// Whether the session's next turn can run commands, and if not, why.
+    pub commands: crate::sessions::policy::SessionCommands,
 }
 
 /// An environment with a quick health check (no subprocesses).
@@ -1175,8 +1177,10 @@ impl Core {
             });
         let items = session_store::items_for_session(&conn, session_id)?;
         let approvals = session_store::approvals_for_session(&conn, session_id)?;
+        let commands = self.session_commands(&session);
         let summary = summarize_session_from_loaded(&conn, session, &items, &turns, &approvals)?;
         Ok(SessionDetail {
+            commands,
             refill_resume_at: conn.query_row(
                 "SELECT resume_at FROM session_refill_resumes r WHERE session_id = ?1 AND attempted = 0
                  AND EXISTS(SELECT 1 FROM sessions s WHERE s.id = r.session_id AND s.state = 'failed' AND s.ended_at IS NULL)

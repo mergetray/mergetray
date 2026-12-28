@@ -32,9 +32,20 @@
  *    DECLINED reason. Pi then ends the call as an error result with no
  *    `durationMs`, which MergeTray records as declined. The question has no
  *    timeout: it waits for the person, or for MergeTray to stop Pi.
+ *
+ * 3. Sandboxed commands. Automatic steps can't use Pi's `bash`, which nothing
+ *    confines. When MergeTray passes a sandbox in `MERGETRAY_PI_SANDBOX` (a
+ *    JSON array: the program and arguments that run one shell command in it,
+ *    followed by its timeout in seconds and the command), the `mergetray_run`
+ *    tool runs each command that way instead. The sandbox stops everything a
+ *    command started once it ends; this extension also stops the command's
+ *    process group, and asks the sandbox to clean up when it stops a command.
+ *    Sandboxed commands can't make or move links, so one running alongside a
+ *    file tool can't change the path this extension checked.
  */
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 
@@ -42,6 +53,96 @@ import { dirname, isAbsolute, relative, resolve } from "node:path";
 const APPROVAL = "mergetray:approval";
 /** What the model reads when the person declines. */
 const DECLINED = "MergeTray: the person declined this request.";
+/** How long a sandboxed command may run by default, in seconds. */
+const RUN_TIMEOUT = 600;
+/** How much of a command's output the model gets back: the end, where errors are. */
+const RUN_OUTPUT = 50_000;
+/** How long a stopped command's sandbox gets to clean up, in milliseconds. */
+const RUN_STOP_GRACE = 2_000;
+
+/** The sandbox prefix MergeTray passed, if it passed one. */
+function sandboxPrefix(): string[] | undefined {
+  const value = process.env.MERGETRAY_PI_SANDBOX;
+  if (!value) return undefined;
+  const prefix: unknown = JSON.parse(value);
+  const strings = Array.isArray(prefix)
+    ? prefix.filter((arg): arg is string => typeof arg === "string")
+    : [];
+  if (!Array.isArray(prefix) || strings.length === 0 || strings.length !== prefix.length) {
+    throw new Error("MERGETRAY_PI_SANDBOX must be a non-empty array of strings.");
+  }
+  return strings;
+}
+
+/** Runs one shell command through the sandbox prefix, from the working folder. */
+function runSandboxed(
+  prefix: string[],
+  command: string,
+  cwd: string,
+  timeout: number,
+  signal: AbortSignal | undefined,
+): Promise<{ text: string; exitCode: number | null }> {
+  const [program = "", ...args] = prefix;
+  return new Promise((resolve) => {
+    let output = "";
+    let timedOut = false;
+    const child = spawn(program, [...args, String(timeout), command], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    });
+    // The command's whole process group, so nothing it started keeps running.
+    const signalGroup = (name: "SIGTERM" | "SIGKILL") => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, name);
+      } catch {
+        // The group is gone: everything in it has ended.
+      }
+    };
+    const kill = () => {
+      signalGroup("SIGKILL");
+    };
+    // SIGTERM first: the sandbox's shell then stops everything in the sandbox,
+    // including processes that left the group. SIGKILL if it doesn't end.
+    let killer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      signalGroup("SIGTERM");
+      killer ??= setTimeout(kill, RUN_STOP_GRACE);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeout * 1000);
+    signal?.addEventListener("abort", stop, { once: true });
+    // It has its own process group, so it would outlive Pi being stopped.
+    process.once("exit", kill);
+    const collect = (chunk: Buffer) => {
+      output = (output + chunk.toString("utf8")).slice(-RUN_OUTPUT);
+    };
+    child.stdout.on("data", collect);
+    child.stderr.on("data", collect);
+    const finish = (status: string, exitCode: number | null) => {
+      clearTimeout(timer);
+      clearTimeout(killer);
+      signal?.removeEventListener("abort", stop);
+      process.removeListener("exit", kill);
+      // Whatever the command left in its group, with its output redirected,
+      // stops with it.
+      kill();
+      const separator = output.endsWith("\n") || output === "" ? "" : "\n";
+      resolve({ text: `${output}${separator}${status}`, exitCode });
+    };
+    child.on("error", (error) => {
+      finish(`Couldn't start the command: ${error.message}`, null);
+    });
+    child.on("close", (code, killed) => {
+      if (timedOut) finish(`The command timed out after ${String(timeout)} seconds.`, code);
+      else if (signal?.aborted) finish("The command was stopped.", code);
+      else if (code === null) finish(`Ended by ${String(killed)}`, null);
+      else finish(`Exit code ${String(code)}`, code);
+    });
+  });
+}
 
 function outside(cwd: string, path: unknown): boolean {
   if (typeof path !== "string" || path === "") return true;
@@ -412,9 +513,42 @@ export default function mergetray(pi: ExtensionAPI) {
     },
   });
 
+  const sandbox = process.env.MERGETRAY_PI_WORKTREE_ONLY === "1" ? sandboxPrefix() : undefined;
+  if (sandbox) {
+    pi.registerTool({
+      name: "mergetray_run",
+      label: "Run a command",
+      description:
+        "Run a shell command from the worktree, in MergeTray's sandbox: it can write only " +
+        "inside the worktree (not .git) and $TMPDIR, can't use the network, and can't read " +
+        "most of the home folder. Use it for builds, tests, formatters, and linters. " +
+        "Returns the end of the combined output and the exit code.",
+      parameters: Type.Object({
+        command: Type.String(),
+        timeout: Type.Optional(
+          Type.Number({
+            description: `Seconds before it is stopped (default ${RUN_TIMEOUT}).`,
+          }),
+        ),
+      }),
+      async execute(_id, { command, timeout }, signal, _update, ctx) {
+        const { text, exitCode } = await runSandboxed(
+          sandbox,
+          command,
+          ctx.cwd,
+          timeout ?? RUN_TIMEOUT,
+          signal,
+        );
+        return { content: [{ type: "text", text }], details: { exitCode } };
+      },
+    });
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const input = event.input as Record<string, unknown>;
     if (process.env.MERGETRAY_PI_WORKTREE_ONLY === "1") {
+      // `mergetray_run` is registered only with a sandbox to run in.
+      if (event.toolName === "mergetray_run" && sandbox !== undefined) return undefined;
       const allowed =
         event.toolName === "edit" || event.toolName === "write"
           ? worktreeWrite(ctx.cwd, input.path)

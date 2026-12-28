@@ -1,6 +1,8 @@
 //! Observation policy v1 targets Codex 0.159.2 or later and explicitly reviewed HTTP MCP
 //! readers. Server annotations are a trust declaration, not remote enforcement.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use ts_rs::TS;
 
 pub use mergetray_types::sessions::{ExecutionPolicy, ObservationTool};
 
@@ -51,11 +53,54 @@ pub(crate) fn validate(
     Ok(())
 }
 
+/// Whether a session can run commands (build, test, format, lint), and if
+/// not, why. Decided from the session's policy, so the interface can say so
+/// before anyone sends it work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[ts(export)]
+pub enum SessionCommands {
+    Available,
+    Unavailable { reason: String },
+}
+
+/// Automatic Claude Code and Pi steps run their commands in MergeTray's
+/// sandbox (`sandbox.rs`): neither agent has one MergeTray can enforce.
+pub(crate) fn sandboxes_commands(policy: &ExecutionPolicy, provider: SessionProvider) -> bool {
+    *policy == ExecutionPolicy::WorktreeOnly
+        && matches!(provider, SessionProvider::ClaudeCode | SessionProvider::Pi)
+}
+
+/// What `policy` lets `provider` run, given whether this computer has the
+/// command sandbox.
+pub fn commands(
+    policy: &ExecutionPolicy,
+    provider: SessionProvider,
+    sandbox: bool,
+) -> SessionCommands {
+    match policy {
+        ExecutionPolicy::Observation { .. } => SessionCommands::Unavailable {
+            reason: "Observation sessions are read-only: they check, and never run commands or edit files.".to_owned(),
+        },
+        _ if sandboxes_commands(policy, provider) && !sandbox => SessionCommands::Unavailable {
+            reason: format!(
+                "Automatic {} steps can't run commands on this computer: MergeTray confines them with macOS sandbox-exec, which isn't available here.",
+                provider.name()
+            ),
+        },
+        ExecutionPolicy::Ordinary | ExecutionPolicy::WorktreeOnly => SessionCommands::Available,
+    }
+}
+
 pub fn description(policy: &ExecutionPolicy, provider: SessionProvider) -> String {
     match policy {
         ExecutionPolicy::Ordinary => crate::workflows::RUN_PERMISSIONS.to_owned(),
         ExecutionPolicy::WorktreeOnly if provider == SessionProvider::Antigravity => "Automatic: runs in a trusted repository with Full access (`--dangerously-skip-permissions`) when Allow Full access in automatic steps is enabled (the default) or configured on the step, and in Antigravity Auto mode otherwise. MergeTray can't limit its commands to the worktree.".to_owned(),
-        ExecutionPolicy::WorktreeOnly => "Automatic: guarded worktree edits and MergeTray tools. Requests for more access are declined.".to_owned(),
+        ExecutionPolicy::WorktreeOnly => "Automatic: guarded worktree edits, commands that write only in the worktree with no network, and MergeTray tools. Requests for more access are declined.".to_owned(),
         ExecutionPolicy::Observation { tools } => format!(
             "Observation: read-only filesystem, no escalation or MergeTray writes; selected HTTP MCP readers: {}. Server behavior and authentication are not guaranteed.",
             tools
@@ -207,9 +252,18 @@ pub(super) fn worktree_read(
     has_normal || allow_root
 }
 
-pub(crate) fn brief_for_policy(brief: &str, _policy: &ExecutionPolicy) -> String {
-    brief.to_owned()
+/// The brief an agent launches with. A session whose commands run in
+/// MergeTray's sandbox learns where its limits are, so a check that fails on
+/// them is reported rather than worked around.
+pub(crate) fn brief_for_policy(brief: &str, _policy: &ExecutionPolicy, sandboxed: bool) -> String {
+    if sandboxed {
+        format!("{brief}\n\n{SANDBOX_BRIEF}")
+    } else {
+        brief.to_owned()
+    }
 }
+
+pub(crate) const SANDBOX_BRIEF: &str = "Your commands run in MergeTray's sandbox. They can write only inside this worktree (not `.git`) and `$TMPDIR`, can't use the network, and can't read most of the home folder. Run the repository's checks (build, tests, formatter, linter) before you finish. If one needs the network or files outside the worktree, say so instead of working around it.";
 
 /// Turns off tools that can act outside the sandbox on newer Codex builds.
 pub(crate) fn disable_unsandboxed_features(config: &mut serde_json::Map<String, Value>) {
@@ -578,6 +632,64 @@ impl crate::Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_that_edit_code_can_run_commands() {
+        for provider in [
+            SessionProvider::Codex,
+            SessionProvider::ClaudeCode,
+            SessionProvider::Pi,
+            SessionProvider::Antigravity,
+        ] {
+            for sandbox in [true, false] {
+                assert_eq!(
+                    commands(&ExecutionPolicy::Ordinary, provider, sandbox),
+                    SessionCommands::Available,
+                    "{provider:?}"
+                );
+            }
+            assert_eq!(
+                commands(&ExecutionPolicy::WorktreeOnly, provider, true),
+                SessionCommands::Available,
+                "{provider:?}"
+            );
+        }
+        // Codex and Antigravity don't need MergeTray's sandbox.
+        for provider in [SessionProvider::Codex, SessionProvider::Antigravity] {
+            assert!(!sandboxes_commands(
+                &ExecutionPolicy::WorktreeOnly,
+                provider
+            ));
+            assert_eq!(
+                commands(&ExecutionPolicy::WorktreeOnly, provider, false),
+                SessionCommands::Available
+            );
+        }
+        for provider in [SessionProvider::ClaudeCode, SessionProvider::Pi] {
+            assert!(sandboxes_commands(&ExecutionPolicy::WorktreeOnly, provider));
+            assert!(!sandboxes_commands(&ExecutionPolicy::Ordinary, provider));
+        }
+    }
+
+    #[test]
+    fn sessions_say_when_they_cannot_run_commands() {
+        for provider in [SessionProvider::ClaudeCode, SessionProvider::Pi] {
+            let SessionCommands::Unavailable { reason } =
+                commands(&ExecutionPolicy::WorktreeOnly, provider, false)
+            else {
+                panic!("{provider:?} ran commands without a sandbox");
+            };
+            assert!(reason.contains(provider.name()), "{reason}");
+        }
+        // Observation is read-only on purpose: it checks, it never edits.
+        let observation = ExecutionPolicy::Observation { tools: Vec::new() };
+        let SessionCommands::Unavailable { reason } =
+            commands(&observation, SessionProvider::Codex, true)
+        else {
+            panic!("observation ran commands");
+        };
+        assert!(reason.contains("read-only"), "{reason}");
+    }
 
     #[test]
     fn automatic_writes_cannot_follow_links_or_touch_git_metadata() {

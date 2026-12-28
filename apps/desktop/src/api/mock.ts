@@ -9099,6 +9099,15 @@ export const mockBackend: Backend = {
         ),
         refillResumeAt: refillResumes.get(sessionId) ?? null,
         summary: sessionSummary(m),
+        // As on a Mac, where every session but an observation can run commands.
+        commands:
+          m.session.executionPolicy.kind === "observation"
+            ? {
+                kind: "unavailable" as const,
+                reason:
+                  "Observation sessions are read-only: they check, and never run commands or edit files.",
+              }
+            : { kind: "available" as const },
         items: [...m.items],
         taskResult: m.taskResult,
         // None in the website's demo: the hint changes the composer's height.
@@ -9328,6 +9337,7 @@ export const mockBackend: Backend = {
         tailscale: "/usr/local/bin/tailscale",
         xcrun: "/usr/bin/xcrun",
         axe: null,
+        sandboxExec: "/usr/bin/sandbox-exec",
         pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
         pathSource: "fallback" as const,
         pathNote: "Browser preview: no real tools are used.",

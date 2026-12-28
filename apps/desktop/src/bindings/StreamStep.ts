@@ -20,4 +20,9 @@ port: string | null,
 /**
  * What a check found still open, to tell whether a round made progress.
  */
-findings: Array<ReviewCommentId>, detail: string | null, startedAt: Timestamp, finishedAt: Timestamp | null, };
+findings: Array<ReviewCommentId>, detail: string | null, startedAt: Timestamp, finishedAt: Timestamp | null, 
+/**
+ * Its session couldn't run commands (`policy::commands`), so no checks
+ * ran against what it changed.
+ */
+shellFree?: boolean, };

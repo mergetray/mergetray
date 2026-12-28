@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::headless_provider::HeadlessProvider;
 use super::processes::Processes;
 use super::runtime::{SessionRuntime, lock};
+use super::sandbox::{self, Sandbox};
 use super::store;
 use super::usage::{self, TokenCounts, UsageTarget};
 use super::{
@@ -28,7 +29,7 @@ use crate::events::EventPayload;
 use crate::ids::{ApprovalId, SessionId};
 use crate::service::Core;
 
-fn claude_launch_options(session: &Session) -> claude::LaunchOptions<'_> {
+fn claude_launch_options(session: &Session, sandboxed_commands: bool) -> claude::LaunchOptions<'_> {
     claude::LaunchOptions {
         provider_thread_id: &session.provider_thread_id,
         model: session.model.as_deref(),
@@ -39,10 +40,27 @@ fn claude_launch_options(session: &Session) -> claude::LaunchOptions<'_> {
             .task
             .as_ref()
             .and_then(crate::prompts::AgentTask::result_schema),
+        sandboxed_commands,
     }
 }
 
 impl Core {
+    /// The brief file a new conversation starts with. A resume keeps the
+    /// brief Claude Code started with.
+    fn claude_brief(
+        &self,
+        session: &Session,
+        launch: Launch,
+        sandboxed: bool,
+    ) -> Result<Option<tempfile::TempPath>, CoreError> {
+        if launch != Launch::Start {
+            return Ok(None);
+        }
+        let brief =
+            super::policy::brief_for_policy(&session.brief, &session.execution_policy, sandboxed);
+        Ok(Some(self.launch_file(brief.as_bytes())?))
+    }
+
     /// Starts the session's process in its worktree.
     fn spawn_claude(
         &self,
@@ -54,10 +72,8 @@ impl Core {
         let exe = self.deps.tools.claude()?;
         self.sessions.claude.remove(session.id);
         self.revoke_control_session(session.id);
-        let brief_text = super::policy::brief_for_policy(&session.brief, &session.execution_policy);
-        let brief = (launch == Launch::Start)
-            .then(|| self.launch_file(brief_text.as_bytes()))
-            .transpose()?;
+        let sandbox = self.command_sandbox(session, environment)?.map(Arc::new);
+        let brief = self.claude_brief(session, launch, sandbox.is_some())?;
         let generation = self.sessions.claude.next_generation();
         let scope = self.session_tool_scope(session)?;
         let mcp = self.control_server(
@@ -74,7 +90,7 @@ impl Core {
             })
             .transpose()
             .inspect_err(|_| self.revoke_control_session(session.id))?;
-        let launch_options = claude_launch_options(session);
+        let launch_options = claude_launch_options(session, sandbox.is_some());
         let args = claude::arguments(
             &launch_options,
             launch,
@@ -110,7 +126,7 @@ impl Core {
             if let Incoming::Closed { reason } = &incoming {
                 let _sent = usage_ready.try_send(Err(ClaudeError::Closed(reason.clone())));
             }
-            runtime.on_claude(process, incoming, &normalizer);
+            runtime.on_claude(process, incoming, &normalizer, sandbox.as_deref());
         });
         let mut env = crate::tools::env::child_env(
             &self.deps.tools.path_env,
@@ -227,6 +243,7 @@ impl SessionRuntime {
         process: &ClaudeProcess,
         incoming: Incoming,
         normalizer: &Mutex<Normalizer>,
+        sandbox: Option<&Sandbox>,
     ) {
         let session_id = process.session_id;
         if matches!(incoming, Incoming::Message(_)) && !self.claude.accepts_output(process) {
@@ -236,7 +253,7 @@ impl SessionRuntime {
             Incoming::Message(message)
                 if message.get("type").and_then(Value::as_str) == Some("control_request") =>
             {
-                self.claude_request(process, &message)
+                self.claude_request(process, &message, sandbox)
             }
             Incoming::Message(message)
                 if message.get("type").and_then(Value::as_str)
@@ -263,9 +280,20 @@ impl SessionRuntime {
         &self,
         session: &Session,
         request: &Value,
+        sandbox: Option<&Sandbox>,
     ) -> Result<Value, CoreError> {
         let allowed = match request.get("tool_name").and_then(Value::as_str) {
+            Some("Bash") => {
+                if let Some(allowed) =
+                    sandbox.and_then(|sandbox| sandbox::claude_bash(sandbox, request))
+                {
+                    return Ok(allowed);
+                }
+                false
+            }
             Some("Edit" | "Write" | "Read" | "Glob" | "Grep") => {
+                // Commands can't make links (`sandbox::NO_LINKS`), so none
+                // can change this path between the check and Claude Code's open.
                 let conn = self
                     .writable()?
                     .ok_or_else(|| CoreError::invalid("Session storage is unavailable."))?;
@@ -290,7 +318,12 @@ impl SessionRuntime {
         }
     }
 
-    fn claude_request(&self, process: &ClaudeProcess, message: &Value) -> Result<(), CoreError> {
+    fn claude_request(
+        &self,
+        process: &ClaudeProcess,
+        message: &Value,
+        sandbox: Option<&Sandbox>,
+    ) -> Result<(), CoreError> {
         let request_id = message
             .get("request_id")
             .ok_or_else(|| CoreError::invalid("Claude Code omitted the request id."))?;
@@ -318,7 +351,7 @@ impl SessionRuntime {
             return Ok(());
         };
         if session.execution_policy == super::ExecutionPolicy::WorktreeOnly {
-            let response = self.automatic_claude_permission(&session, request)?;
+            let response = self.automatic_claude_permission(&session, request, sandbox)?;
             process.respond(request_id, &response)?;
             return Ok(());
         }

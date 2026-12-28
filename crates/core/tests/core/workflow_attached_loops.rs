@@ -986,6 +986,12 @@ fn semi_automatic_fixing_with(
     id
 }
 
+/// A computer without the command sandbox, where automatic Claude Code and
+/// Pi steps can't run commands.
+fn shell_free_harness() -> Harness {
+    harness_with_tools(|tools| tools.sandbox_exec = None)
+}
+
 /// Waits for the automatic fix at `node` on a shell-free agent to start
 /// working, returning it.
 fn shell_free_fixer(work: &Loop, node: &str) -> SessionId {
@@ -1020,7 +1026,7 @@ fn shell_free_fix(work: &Loop, gate: &Path, node: &str, text: &str, found: Revie
     reason = "walks the full local-fix and PR-fix loop across both shell-free providers"
 )]
 fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
-    let h = harness();
+    let h = shell_free_harness();
     let fixture = h.register_clone("shell-free-fix");
     let repo = fixture.repository;
     for provider in [SessionProvider::ClaudeCode, SessionProvider::Pi] {
@@ -1143,8 +1149,50 @@ fn shell_free_automatic_fixes_continue_and_remind_at_the_pull_request() {
 }
 
 #[test]
+fn sandboxed_automatic_fixes_ran_their_checks_so_nothing_reminds() {
+    // Only whether the sandbox exists matters here; the fixes run no commands.
+    let h = harness_with_tools(|tools| {
+        tools.sandbox_exec = Some("/usr/bin/sandbox-exec".into());
+    });
+    let fixture = h.register_clone("sandboxed-fix");
+    let repo = fixture.repository;
+    for provider in [SessionProvider::ClaudeCode, SessionProvider::Pi] {
+        let stream = h.create(provider.name(), Some(repo), None);
+        let path = PathBuf::from(h.environment(stream).path);
+        let gate = h
+            .worktrees
+            .path()
+            .join(format!("{provider:?}-sandboxed-gate"));
+        let workflow = semi_automatic_fixing_with(&h, repo, stream, provider, &gate);
+        attach(&h, stream, workflow).unwrap();
+        let work = Loop {
+            h: &h,
+            stream,
+            path: path.join("code.ts"),
+        };
+        build(&h, stream);
+        let builder = work.agent("build");
+        work.change("one\ntwo\nthree\n");
+        work.finish(builder);
+        let first = work.agent("review");
+        let found = work.find(first, 2, Severity::Blocking);
+        work.finish_review(first);
+        shell_free_fix(&work, &gate, "fix", "one\nfixed\nthree\n", found);
+        let _second = work.agent("review");
+        let fixed = run(&h, stream);
+        let fix = fixed
+            .steps
+            .iter()
+            .find(|step| step.node_id == "fix")
+            .unwrap();
+        assert_eq!(fix.status, Step::Succeeded);
+        assert_eq!(fixed.unchecked_fixes, None, "{provider:?}");
+    }
+}
+
+#[test]
 fn switching_workflows_keeps_the_reminder_about_unchecked_fixes() {
-    let h = harness();
+    let h = shell_free_harness();
     let fixture = h.register_clone("shell-free-switch");
     let repo = fixture.repository;
     let stream = h.create("Take over", Some(repo), None);
@@ -1183,7 +1231,7 @@ fn switching_workflows_keeps_the_reminder_about_unchecked_fixes() {
 
 #[test]
 fn a_review_loop_that_stops_after_shell_free_fixes_reminds_about_checks() {
-    let h = harness();
+    let h = shell_free_harness();
     let fixture = h.register_clone("shell-free-stop");
     let repo = fixture.repository;
     let gate = h.worktrees.path().join("stop-gate");

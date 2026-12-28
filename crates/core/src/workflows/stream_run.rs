@@ -894,6 +894,7 @@ impl StreamRun {
             detail: None,
             started_at: now,
             finished_at: Some(now),
+            shell_free: false,
         });
     }
 
@@ -943,6 +944,7 @@ impl StreamRun {
             detail: None,
             started_at: now,
             finished_at: None,
+            shell_free: false,
         });
     }
 

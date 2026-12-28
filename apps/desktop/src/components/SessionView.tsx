@@ -78,7 +78,7 @@ import { SessionFailureNotice } from "./SessionFailureNotice";
 import { SessionComposer } from "./SessionComposer";
 import { SessionFiles } from "./SessionFiles";
 import { useCopy } from "./useCopy";
-import { readSessionDraft, useSessionDraft } from "./useSessionDraft";
+import { moveSessionDraft, readSessionDraft, useSessionDraft } from "./useSessionDraft";
 import { ChevronIcon, CopyIcon } from "./Icons";
 import { windowOf } from "../lib/realms";
 
@@ -375,11 +375,14 @@ export function SessionView({
   chat = false,
   liveWords = null,
   sendingWords = null,
+  onNewSession,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
   reviewCode: StreamCode | null | undefined;
   onShowComment: (id: string) => void;
+  /** Opens the stream's new session, for work this session can't do. */
+  onNewSession?: (() => void) | undefined;
   targetTurn?: { turnId?: string } | undefined;
   /** Opens the stream's Code tab, at a file when given. */
   onShowInCode?: ((path?: string) => void) | undefined;
@@ -414,6 +417,7 @@ export function SessionView({
         chat={chat}
         liveWords={liveWords}
         sendingWords={sendingWords}
+        onNewSession={onNewSession}
       />
     </ImageSession>
   );
@@ -433,11 +437,13 @@ function SessionContent({
   chat,
   liveWords,
   sendingWords,
+  onNewSession,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
   reviewCode: StreamCode | null | undefined;
   onShowComment: (id: string) => void;
+  onNewSession: (() => void) | undefined;
   targetTurn: { turnId?: string } | undefined;
   onShowInCode: ((path?: string) => void) | undefined;
   hideOptions: boolean;
@@ -883,6 +889,23 @@ function SessionContent({
               <p>Ended {relativeTime(session.endedAt)}. Sending a follow-up reopens it.</p>
             </Notice>
           )}
+          {detail.data.commands.kind === "unavailable" && (
+            <Notice
+              action={
+                onNewSession && {
+                  label: "New session",
+                  size: "compact",
+                  onClick: () => {
+                    // What was typed here goes along, to an agent that can run it.
+                    moveSessionDraft(sessionId, `new:${session.streamId}`, session.provider);
+                    onNewSession();
+                  },
+                }
+              }
+            >
+              <p>Can't run commands. {detail.data.commands.reason}</p>
+            </Notice>
+          )}
 
           <TaskProvenance task={session.task} />
           {session.executionPolicy.kind === "observation" && (
@@ -1143,6 +1166,7 @@ function SessionContent({
           hideHint={hideHint}
           autoFocus={autoFocus}
           onFollowLatest={followLatest}
+          runsCommands={detail.data.commands.kind === "available"}
         />
       </div>
     </div>
@@ -1191,6 +1215,7 @@ const SessionComposerSection = memo(function SessionComposerSection({
   hideHint,
   autoFocus,
   onFollowLatest,
+  runsCommands,
 }: {
   sessionId: SessionId;
   session: Session;
@@ -1210,6 +1235,7 @@ const SessionComposerSection = memo(function SessionComposerSection({
   hideHint: boolean;
   autoFocus: boolean;
   onFollowLatest: () => void;
+  runsCommands: boolean;
 }) {
   const dispatch = useDispatch();
   const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
@@ -1386,7 +1412,9 @@ const SessionComposerSection = memo(function SessionComposerSection({
             <span className="composer-permissions">
               {session.approvalLevel === "antigravity_full_access"
                 ? "Automatic · Full access"
-                : "Automatic · Worktree only"}
+                : runsCommands
+                  ? "Automatic · Worktree only"
+                  : "Automatic · Worktree only · No commands"}
             </span>
           ) : observation ? (
             <span className="composer-permissions">Observation only</span>

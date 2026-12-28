@@ -122,10 +122,15 @@ fn main() {
             });
             let inline_mcp = std::env::var_os("MERGETRAY_PI_MCP").is_some();
             let agent_dir = std::env::var("PI_CODING_AGENT_DIR").ok();
+            // The extension's sandboxed-command prefix, as MergeTray passed it.
+            let sandbox = std::env::var("MERGETRAY_PI_SANDBOX")
+                .ok()
+                .and_then(|prefix| serde_json::from_str::<Value>(&prefix).ok());
             let _written = writeln!(
                 launches,
                 "{}",
-                json!({ "args": args, "mcp": mcp, "inlineMcp": inline_mcp, "agentDir": agent_dir })
+                json!({ "args": args, "mcp": mcp, "inlineMcp": inline_mcp, "agentDir": agent_dir,
+                    "sandbox": sandbox })
             );
         }
         let history = dir.join(format!("{id}.history"));

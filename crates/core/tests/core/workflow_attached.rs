@@ -1311,7 +1311,8 @@ fn saving_an_enabled_workflow_updates_new_streams_and_gates_agent_edits() {
 fn automatic_steps_use_the_selected_provider_and_never_queue_approvals() {
     use mergetray_core::sessions::{ExecutionPolicy, SessionItem, SessionProvider};
 
-    let h = harness();
+    // Without the command sandbox, an automatic Claude Code step has no Bash.
+    let h = harness_with_tools(|tools| tools.sandbox_exec = None);
     let fixture = h.register_clone("attached-providers");
     let repo = fixture.repository;
     let _outcome = h

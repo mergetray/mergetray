@@ -275,7 +275,8 @@ impl Normalizer {
         // A failed or blocked change changed nothing.
         let unchanged = matches!(status, ItemStatus::Failed | ItemStatus::Declined);
         match tool.name.as_str() {
-            "bash" => {
+            // `mergetray_run` is MergeTray's sandboxed stand-in for `bash`.
+            "bash" | "mergetray_run" => {
                 let (output, output_truncated) = tail(&result_text(result), OUTPUT_LIMIT);
                 SessionItem::Command {
                     command: text(input, "/command").unwrap_or_default().to_owned(),
@@ -284,6 +285,7 @@ impl Normalizer {
                     status,
                     exit_code: result
                         .pointer("/structuredContent/exit_code")
+                        .or_else(|| result.pointer("/details/exitCode"))
                         .and_then(Value::as_i64)
                         .and_then(|code| i32::try_from(code).ok()),
                     output,
@@ -370,5 +372,41 @@ impl Normalizer {
         self.aborted = false;
         self.message = None;
         observations
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn sandboxed_commands_read_like_commands_with_their_exit_code() {
+        let mut normalizer = Normalizer::new("/work");
+        let _started = normalizer.observe(&json!({ "type": "tool_execution_start",
+            "toolCallId": "t1", "toolName": "mergetray_run", "args": { "command": "cargo test" } }));
+        let ended = normalizer.observe(&json!({ "type": "tool_execution_end",
+            "toolCallId": "t1", "toolName": "mergetray_run", "durationMs": 5, "isError": false,
+            "result": { "content": [{ "type": "text", "text": "failed\nExit code 101" }],
+                "details": { "exitCode": 101 } } }));
+        let [
+            Observation::Item {
+                item:
+                    SessionItem::Command {
+                        command,
+                        exit_code,
+                        output,
+                        ..
+                    },
+                ..
+            },
+        ] = ended.as_slice()
+        else {
+            panic!("expected a command: {ended:?}");
+        };
+        assert_eq!(command, "cargo test");
+        assert_eq!(*exit_code, Some(101));
+        assert!(output.contains("Exit code 101"), "{output}");
     }
 }
