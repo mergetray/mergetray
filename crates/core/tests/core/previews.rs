@@ -1059,3 +1059,143 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
             if teardown_command == "saved-down" && detail == "it broke"
     ));
 }
+
+/// The terminal serving a running server, so a restart shows as a new one.
+fn serving_terminal(
+    h: &Harness,
+    stream: StreamId,
+    server: ServerId,
+) -> Option<mergetray_core::ids::TerminalId> {
+    match h.server_state(stream, server) {
+        ServerState::Running { terminal_id, .. } | ServerState::Starting { terminal_id } => {
+            Some(terminal_id)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn restarting_the_preview_runs_the_streams_server_again() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Restart", Some(fixture.repository), None);
+    let web = h.set_servers(fixture.repository, &[("Web", &named_server(4121), "")])[0].id;
+    // Nothing to restart yet.
+    let error = h
+        .dispatch(Action::RestartPreview {
+            stream_id: stream,
+            server_id: None,
+        })
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("No server is running"),
+        "{error}"
+    );
+
+    let _started = h.start_server(stream, web);
+    let _url = wait_for_url(&h, stream, web);
+    let before = serving_terminal(&h, stream, web).unwrap();
+    let _restarted = h
+        .dispatch(Action::RestartPreview {
+            stream_id: stream,
+            server_id: None,
+        })
+        .unwrap();
+    let url = wait_for_url(&h, stream, web);
+    assert!(url.ends_with("/Web"), "{url}");
+    let after = serving_terminal(&h, stream, web).unwrap();
+    assert_ne!(before, after);
+    assert!(h.logged_kinds().contains(&"restart_preview".to_owned()));
+
+    // MergeTray restarts it itself when a design-system agent finishes.
+    let _automatic = h
+        .core
+        .dispatch(
+            Actor::Automation,
+            Action::RestartPreview {
+                stream_id: stream,
+                server_id: Some(web),
+            },
+        )
+        .unwrap();
+    let _url = wait_for_url(&h, stream, web);
+    assert_ne!(serving_terminal(&h, stream, web).unwrap(), after);
+}
+
+#[test]
+fn an_agent_restarts_only_its_own_streams_preview_and_hears_the_new_address() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Mine", Some(fixture.repository), None);
+    let other = h.create("Theirs", Some(fixture.repository), None);
+    let web = h.set_servers(fixture.repository, &[("Web", &named_server(4122), "")])[0].id;
+    let _started = h.start_server(stream, web);
+    let _url = wait_for_url(&h, stream, web);
+    let before = serving_terminal(&h, stream, web).unwrap();
+
+    let (session, _) = h.start_session(stream, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let token = external_actions::read_thread_token(&sessions::thread_start_params(&session));
+    let socket = h.worktrees.path().join("signals.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let restarted = body(&tool(&socket, &token, "restart_preview", &json!({})));
+    assert_eq!(restarted["servers"][0]["serverId"], json!(web));
+    assert_eq!(restarted["servers"][0]["state"], "running");
+    assert!(
+        restarted["servers"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/Web"),
+        "{restarted}"
+    );
+    assert_ne!(serving_terminal(&h, stream, web).unwrap(), before);
+    let record = h.log("restart_preview").pop().unwrap();
+    assert_eq!(record.actor, ActorKind::Agent);
+
+    // Another stream's preview is out of its reach.
+    assert!(
+        h.core
+            .dispatch(
+                Actor::Agent {
+                    session_id: session.id
+                },
+                Action::RestartPreview {
+                    stream_id: other,
+                    server_id: None
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn the_preview_restarts_when_a_design_system_agent_finishes() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Design", Some(fixture.repository), None);
+    let web = h.set_servers(fixture.repository, &[("Web", &named_server(4123), "")])[0].id;
+    let _started = h.start_server(stream, web);
+    let _url = wait_for_url(&h, stream, web);
+    let before = serving_terminal(&h, stream, web).unwrap();
+
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::DetectDesignSystem {
+            stream_id: stream,
+            provider: Some(SessionProvider::Codex),
+        })
+        .unwrap()
+    else {
+        panic!("expected a session");
+    };
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let _pass = h.core.run_workflows();
+    let _url = wait_for_url(&h, stream, web);
+    assert_ne!(serving_terminal(&h, stream, web).unwrap(), before);
+    let record = h.log("restart_preview").pop().unwrap();
+    assert_eq!(record.actor, ActorKind::Automation);
+    // Once: a later pass leaves it running.
+    let restarted = serving_terminal(&h, stream, web).unwrap();
+    let _pass = h.core.run_workflows();
+    assert_eq!(serving_terminal(&h, stream, web).unwrap(), restarted);
+}

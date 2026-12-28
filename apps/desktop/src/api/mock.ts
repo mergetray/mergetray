@@ -5069,6 +5069,26 @@ function execute(action: Action, notify = true): ActionOutcome {
           environmentCreated,
         };
       }
+      case "restart_preview":
+        fail({ kind: "invalid", message: "Browser preview: there's no server to restart." });
+      // falls through: fail throws
+      case "create_design_system":
+      case "detect_design_system": {
+        const stream = findStream(action.streamId);
+        const repository = repositoryOf(stream.id);
+        if (!repository)
+          fail({ kind: "invalid", message: "Detecting a design system needs a repository." });
+        return execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider ?? settings.defaultAgent ?? "codex",
+          streamId: stream.id,
+          prompt: `Detect the design system in ${repositoryLabel(repository)}`,
+          files: [],
+          model: null,
+          effort: null,
+        });
+      }
       case "set_up_preview": {
         const stream = findStream(action.streamId);
         const repository = repositoryOf(stream.id);

@@ -256,6 +256,34 @@ it("tracks frame navigation and reloads the current page without remounting it",
   }
 });
 
+it("marks the browser frame loaded once its page loads, and not before", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const detail = await mockBackend.streamDetail(stream.stream.id);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() => {
+      root.render(
+        <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />,
+      );
+    });
+    const frame = host.querySelector("iframe");
+    if (!frame) throw new Error("Expected the preview frame");
+    // Until then, styles.css shows the app's surface behind it, not white.
+    expect(frame.dataset["loaded"]).toBeUndefined();
+    act(() => {
+      frame.dispatchEvent(new Event("load"));
+    });
+    expect(frame.dataset["loaded"]).toBe("true");
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+  }
+});
+
 it("always shows the page on the canvas", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   let location = `${origin}/`;

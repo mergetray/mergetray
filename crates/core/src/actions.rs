@@ -680,6 +680,13 @@ pub enum Action {
         #[serde(default)]
         teardown_command: Option<String>,
     },
+    /// Stop and start again the servers this stream runs, or one of them, so
+    /// a dev server that missed new files (such as new routes) serves them.
+    RestartPreview {
+        stream_id: StreamId,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
+    },
     /// Tap, swipe, type, or press a button in the simulator a stream's server
     /// runs in.
     SimulatorInput {
@@ -699,6 +706,24 @@ pub enum Action {
     /// Start an agent session that works out how to serve the stream's
     /// repository as a web page for the Design tab, and saves it.
     SetUpPreview {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+    },
+    /// Start an agent session that finds the components the stream's
+    /// repository already has and describes them in `.mergetray/`, so the
+    /// Design canvas can list and show them.
+    DetectDesignSystem {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+    },
+    /// Start an agent session that writes a starter set of components for the
+    /// stream's repository, for a repository without any, and describes them in
+    /// `.mergetray/` like `DetectDesignSystem`.
+    CreateDesignSystem {
         stream_id: StreamId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
@@ -1516,8 +1541,11 @@ impl Action {
             | Self::CloseTerminal { .. }
             | Self::StartPreview { .. }
             | Self::StopPreview { .. }
+            | Self::RestartPreview { .. }
             | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
+            | Self::DetectDesignSystem { .. }
+            | Self::CreateDesignSystem { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }

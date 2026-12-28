@@ -1196,6 +1196,47 @@ impl Core {
     }
 
     /// Reads current code from the stream's recorded environment. No fetch or writes.
+    /// Whether the stream has changes to `file` (from the repository's root)
+    /// in `environment`: since the branch left its base, committed or not, or
+    /// new. What Code's Branch view shows.
+    pub(crate) fn changed_in_stream(
+        &self,
+        environment: &Environment,
+        file: &str,
+    ) -> Result<bool, CoreError> {
+        let git = self.git()?;
+        let path = Path::new(&environment.path);
+        let reader = Reader {
+            git: self.git()?,
+            worktree: path,
+        };
+        let Some(head) = git.resolve_commit(path, "HEAD")? else {
+            return Ok(true);
+        };
+        let base = reader.base_commit(environment, &head)?;
+        let differs = reader.paths(&[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &base,
+            "--",
+            file,
+        ])?;
+        if !differs.is_empty() {
+            return Ok(true);
+        }
+        let new = reader.paths(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            file,
+        ])?;
+        Ok(!new.is_empty())
+    }
+
     pub fn stream_code(
         &self,
         stream_id: StreamId,

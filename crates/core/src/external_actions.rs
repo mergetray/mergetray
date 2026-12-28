@@ -146,6 +146,10 @@ enum SessionRequest {
         learned: String,
         next_step: Option<String>,
     },
+    RestartPreview {
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
+    },
 }
 
 /// The session tools that look at and drive the stream's simulator.
@@ -482,6 +486,9 @@ impl Core {
             SessionRequest::ListChildStreams { parent_stream_id } => {
                 self.list_child_streams_tool(root_id, scope, parent_stream_id)
             }
+            SessionRequest::RestartPreview { server_id } => {
+                self.restart_preview_tool(session_id, root_id, server_id)
+            }
             SessionRequest::SaveWorkflowMemory {
                 did,
                 takeaway,
@@ -500,6 +507,54 @@ impl Core {
                 )?;
                 Ok(json!({ "saved": true }))
             }
+        }
+    }
+
+    /// `restart_preview`: restarts the stream's servers, then waits until each
+    /// prints its address (or two minutes pass) and says where they are.
+    fn restart_preview_tool(
+        &self,
+        session_id: SessionId,
+        root_id: StreamId,
+        server_id: Option<crate::ids::ServerId>,
+    ) -> Result<Value, CoreError> {
+        use crate::previews::{PreviewTarget, ServerState};
+        let _outcome = self.dispatch(
+            Actor::Agent { session_id },
+            Action::RestartPreview {
+                stream_id: root_id,
+                server_id,
+            },
+        )?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let servers: Vec<_> = self
+                .stream_previews(root_id)?
+                .servers
+                .into_iter()
+                .filter(|preview| server_id.is_none_or(|id| preview.server.id == id))
+                .filter(|preview| !matches!(preview.state, ServerState::Stopped { .. }))
+                .collect();
+            let starting = servers
+                .iter()
+                .any(|preview| matches!(preview.state, ServerState::Starting { .. }));
+            if !starting || std::time::Instant::now() >= deadline {
+                let said: Vec<Value> = servers
+                    .into_iter()
+                    .map(|preview| {
+                        let (state, url, simulator) = match preview.state {
+                            ServerState::Running { target: PreviewTarget::Url { url }, .. } => ("running", Some(url), None),
+                            ServerState::Running { target: PreviewTarget::Simulator { udid }, .. } => ("running", None, Some(udid)),
+                            ServerState::Starting { .. } => ("starting", None, None),
+                            ServerState::CleanupRequired { .. } => ("cleanup_required", None, None),
+                            ServerState::Stopped { .. } => ("stopped", None, None),
+                        };
+                        json!({ "serverId": preview.server.id, "name": preview.server.name, "state": state, "url": url, "simulator": simulator })
+                    })
+                    .collect();
+                return Ok(json!({ "servers": said }));
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 

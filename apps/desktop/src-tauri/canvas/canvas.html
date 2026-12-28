@@ -17,11 +17,18 @@
         --text: #1d1d1f;
         --quiet: #5c5c62;
         --on: #2f7df6;
+        /* The app's standard button (Button's outline variant, styles.css), in the canvas. */
+        --button-surface: #ffffff;
+        --button-line: #d4d4cf;
+        --button-hover: #efefec;
+        /* And its primary one (Button's solid variant). */
+        --primary: #1d1d1f;
+        --primary-text: #ffffff;
         font: 13px/1.4 system-ui, sans-serif;
         color: var(--text);
       }
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root:not([data-scheme="light"]) {
           --ground: #1a1a1c;
           --dot: #2c2c30;
           --panel: #27272a;
@@ -31,9 +38,49 @@
           --line: #3c3c41;
           --text: #ececef;
           --quiet: #a8a8b0;
+          --button-surface: #141416;
+          --button-line: #36363c;
+          --button-hover: #222226;
+          --primary: #ececef;
+          --primary-text: #1b1b1d;
         }
       }
+      /* A component shown in light or dark (the bar's scheme button), whatever the Mac's setting. */
+      :root[data-scheme="light"] { color-scheme: light; }
+      :root[data-scheme="dark"] {
+        color-scheme: dark;
+        --ground: #1a1a1c;
+        --dot: #2c2c30;
+        --panel: #27272a;
+        --thumb: #3f3f45;
+        --component: #b892ff;
+        --edited: #f26c47;
+        --line: #3c3c41;
+        --text: #ececef;
+        --quiet: #a8a8b0;
+        --button-surface: #141416;
+        --button-line: #36363c;
+        --button-hover: #222226;
+        --primary: #ececef;
+        --primary-text: #1b1b1d;
+      }
       * { box-sizing: border-box; }
+      /* A button as the app draws its standard one (Button, outline): the
+         same size, line, surface and hover. Ids raise it over the canvas's
+         plainer button styles. */
+      :is(#space, #layers, #properties, body) .button {
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; height: 28px; min-height: 28px;
+        padding: 0 10px; border: 1px solid var(--button-line); border-radius: 8px; background: var(--button-surface);
+        color: var(--text); font-size: 13px; font-weight: 500; line-height: 1;
+      }
+      :is(#space, #layers, #properties, body) .button:hover { background: var(--button-hover); }
+      :is(#space, #layers, #properties, body) .button:disabled { opacity: 0.5; }
+      /* The primary one, as the app's solid button: its color, and a little lighter on hover. */
+      :is(#space, #layers, #properties, body) .button.primary,
+      :is(#space, #layers, #properties, body) .button.primary:hover {
+        border-color: var(--primary); background: var(--primary); color: var(--primary-text);
+      }
+      :is(#space, #layers, #properties, body) .button.primary:hover:not(:disabled) { opacity: 0.88; }
       [hidden] { display: none !important; }
       html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; }
       body { -webkit-user-select: none; user-select: none; }
@@ -50,16 +97,23 @@
       #loupe.in { cursor: zoom-in; }
       #loupe.out { cursor: zoom-out; }
       #frame { position: absolute; top: 0; left: 0; transform-origin: 0 0; background: #fff; }
+      /* Before the page in it first paints (opening, reloading, a component):
+         the canvas's surface, not white, so nothing flashes in dark mode. Once
+         it's there, white again under a page without a background of its own. */
+      #frame.waiting { background: var(--panel); }
       #frame.glide { transition: transform 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
       #frame::after {
         content: ""; position: absolute; inset: 0; pointer-events: none;
         outline: calc(1px / var(--zoom)) solid var(--line);
       }
-      /* Responsive: the page is the canvas, so it has no edge of its own and no zoom. */
-      .locked #frame:not(.active)::after { outline: 0; }
+      /* Responsive: the page is the canvas, so it has no edge of its own and no zoom.
+         Navigate draws nothing on it either: the page is a page, as in a browser. */
+      .locked #frame::after { outline: 0; }
       .locked #zoom { display: none; }
-      #frame.active::after { outline: calc(3px / var(--zoom)) solid var(--on); }
       iframe { display: block; width: 100%; height: 100%; border: 0; }
+      /* An empty frame is a light document. Matching it keeps it see-through
+         in a dark canvas, instead of an opaque white over the backdrop. */
+      #page { color-scheme: light; }
       #shield { position: absolute; inset: 0; }
       #frame.active #shield, #frame.using #shield { display: none; }
       /* Inspect's outlines, over the page and clipped to it. They lie outside
@@ -111,23 +165,24 @@
       #extent-name { min-width: 62px; text-align: left; }
       /* A narrow tab keeps the icon and drops the name. */
       @media (max-width: 560px) { #extent-name { display: none; } }
-      #devices { position: relative; display: flex; padding: 2px; border-radius: 8px; background: var(--ground); }
+      #devices, #scheme { position: relative; display: flex; padding: 2px; border-radius: 8px; background: var(--ground); }
+      #scheme { display: none; }
       /* The part that slides under the one that's on. */
-      #devices::before {
+      #devices::before, #scheme::before {
         content: ""; position: absolute; top: 2px; bottom: 2px; left: 2px; width: 30px;
         border-radius: 6px; background: var(--thumb); box-shadow: 0 1px 3px rgb(0 0 0 / 0.2);
         transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
       }
       #devices:has([value="tablet"]:checked)::before { transform: translateX(30px); }
       #devices:has([value="mobile"]:checked)::before { transform: translateX(60px); }
-      #devices label {
+      #devices label, #scheme label {
         position: relative; display: grid; place-items: center; width: 30px; height: 24px;
         border-radius: 6px; color: var(--quiet); cursor: default;
       }
-      #devices label:hover, #devices label:has(:checked) { color: var(--text); }
-      #devices label:has(:focus-visible) { outline: 2px solid var(--on); }
-      #devices input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: default; }
-      #bar #devices svg { width: 15px; height: 15px; }
+      #devices label:hover, #devices label:has(:checked), #scheme label:hover, #scheme label:has(:checked) { color: var(--text); }
+      #devices label:has(:focus-visible), #scheme label:has(:focus-visible) { outline: 2px solid var(--on); }
+      #devices input, #scheme input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: default; }
+      #bar #devices svg, #bar #scheme svg { width: 15px; height: 15px; }
       #bar.full #extent svg[data-extent="viewport"], #bar:not(.full) #extent svg[data-extent="full"] { display: none; }
       button {
         font: inherit; color: inherit; background: transparent; border: 0; border-radius: 6px;
@@ -161,15 +216,30 @@
         width: 16px; height: 16px; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
       }
       #tool { display: flex; align-items: center; gap: 5px; }
+      #toolbox { display: grid; place-items: center; padding: 3px 5px; }
+      /* A component in dark or light, dark on the left: the part that's on slides, like the devices. */
+      .component #scheme { display: flex; }
+      #scheme:has([value="light"]:checked)::before { transform: translateX(30px); }
+      /* A stand-in component in a frame of its own: no devices, no page sizes. */
+      .component #extent, .component #devices, .component #size { display: none; }
+      #frame-name {
+        position: absolute; left: 0; bottom: 100%; display: flex; align-items: center; gap: calc(4px / var(--zoom));
+        margin-bottom: calc(6px / var(--zoom)); font-size: calc(12px / var(--zoom)); font-weight: 500; color: var(--component); white-space: nowrap;
+      }
+      #frame-name[hidden] { display: none; }
+      #frame-name svg { width: calc(12px / var(--zoom)); height: calc(12px / var(--zoom)); fill: currentColor; }
       #bar #tool { background: var(--on); color: #fff; }
       #tool svg[data-tool]:not(.on) { display: none; }
       .choices { width: 160px; }
       .choices button { align-items: center; justify-content: flex-start; gap: 8px; }
       .choices span { flex: 1; }
       .choices button:not([aria-checked="true"]) .tick { visibility: hidden; }
+      #zooms [role="menuitemcheckbox"] { justify-content: flex-start; gap: 8px; }
+      #zooms [role="menuitemcheckbox"] span { flex: 1; }
+      #zooms [role="menuitemcheckbox"]:not([aria-checked="true"]) .tick { visibility: hidden; }
       /* Beside the page while an element is selected: the layers, and its properties. */
       .side {
-        --row: 28px; --step: 14px; --ease: cubic-bezier(0.2, 0.9, 0.25, 1);
+        --row: 32px; --step: 14px; --ease: cubic-bezier(0.2, 0.9, 0.25, 1);
         position: fixed; z-index: 1; left: 12px; top: 12px; bottom: 12px;
         width: min(var(--wide, 272px), calc(50vw - 18px)); display: flex; flex-direction: column; overflow: hidden;
         background: color-mix(in srgb, var(--panel) 86%, transparent);
@@ -210,22 +280,218 @@
         mask-image: linear-gradient(transparent, #000 10px calc(100% - 22px), transparent);
       }
       #tree::-webkit-scrollbar { display: none; }
+      /* Three sections, each folding the same way: Screens, Design system, Layers. */
+      .part { flex: none; display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
+      .part.grow { flex: 1; border-bottom: 0; }
+      .side header .part-toggle {
+        flex: 1; display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: auto; height: 26px;
+        margin-left: -8px; padding: 0 8px; font-size: 13px; font-weight: 600; color: var(--text); letter-spacing: -0.005em;
+      }
+      .side header .part-toggle:hover { background: transparent; }
+      .part-toggle svg { width: 10px; height: 10px; color: var(--quiet); transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1); }
+      .part-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+      /* One rhythm for the whole sidebar: 32px rows, end to end, in Screens,
+         the design system and Layers alike. */
+      #pages, #system-list { display: grid; gap: 0; padding: 0 8px 10px; }
+      #system-list { max-height: 40vh; overflow: auto; scrollbar-width: none; }
+      #pages[hidden], #system-list[hidden], #tree[hidden] { display: none; }
+      #system-list h3 {
+        margin: 8px 0 2px; padding: 0 12px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.05em;
+        text-transform: uppercase; color: var(--quiet);
+      }
+      /* Components are purple wherever they're named, as in design tools: a main
+         component is four diamonds, an instance one (ICONS.component, in Layers). */
+      #system-list .main-component { width: 14px; height: 14px; fill: var(--component); stroke: none; }
+      #pages button, #system-list button {
+        display: flex; align-items: center; gap: 8px; width: 100%; height: var(--row); min-height: 0; padding: 0 12px 0 22px; text-align: left;
+      }
+      #pages button:hover, #system-list button:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+      #pages button[aria-current="true"], #system-list button[aria-current="true"] { background: color-mix(in srgb, var(--on) 16%, transparent); }
+      #pages button { display: grid; align-content: center; gap: 1px; height: auto; min-height: var(--row); padding-top: 4px; padding-bottom: 4px; }
+      #pages button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #pages button .detail { font-size: 11px; color: var(--quiet); font-variant-numeric: tabular-nums; }
+      #pages .none { margin: 0; padding: 4px 12px 0 22px; font-size: 12px; color: var(--quiet); }
+      #no-layers, #no-properties { margin: 12px 16px; font-size: 12px; color: var(--quiet); }
+      #no-properties[hidden] { display: none; }
+      /* With nothing selected, the page on the canvas: as the Props section is. */
+      #screen { flex: none; padding-top: 12px; border-bottom: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
+      #screen .value { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+      #screen .path { font: 11px ui-monospace, Menlo, monospace; }
+      #screen .source {
+        justify-self: start; width: auto; height: auto; min-height: 0; padding: 0; border-radius: 3px; text-align: left;
+        font: 11px ui-monospace, Menlo, monospace; color: var(--on); background: none; overflow-wrap: anywhere;
+      }
+      #screen .source:hover { background: none; text-decoration: underline; text-underline-offset: 2px; }
+      /* The open component's props, above its element's properties. */
+      #props { flex: none; gap: 8px; padding-top: 12px; border-bottom: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
+      :is(#props, #screen) .props-title { margin: 0; font-size: 12.5px; font-weight: 600; }
+      #props .props-title { display: flex; align-items: center; justify-content: space-between; min-height: 24px; }
+      #props .props-title + .props-title, #props .prop-defs + .props-title { margin-top: 6px; }
+      /* Its props as the repo defines them, one row each; adding one comes later. */
+      #props .props-add, #props .props-reset {
+        display: grid; place-items: center; width: 24px; height: 24px; min-height: 0; padding: 0; border-radius: 6px; color: var(--quiet);
+      }
+      #props .props-add[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+      #props .props-add:not([aria-disabled="true"]):hover, #props .props-reset:hover { color: var(--text); background: var(--field-hover); }
+      #props .props-reset { width: auto; padding: 0 6px; font-size: 11px; font-weight: 500; }
+      #props .prop-defs { display: grid; gap: 4px; }
+      #props .prop-def {
+        display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: 7px;
+        background: var(--field); font-size: 12px; white-space: nowrap; overflow: hidden;
+      }
+      #props .prop-def svg { flex: none; width: 14px; height: 14px; color: var(--quiet); }
+      #props .prop-def b { font-weight: 500; }
+      #props .prop-def span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--quiet); }
+      /* Previewing: each prop's value, chosen as suits it. The example shows it. */
+      #props .prop-controls { display: grid; gap: 8px; }
+      #props .prop-control { display: grid; grid-template-columns: 68px minmax(0, 1fr); align-items: center; gap: 8px; }
+      #props .prop-control > .name { font-size: 11.5px; color: var(--quiet); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #props .seg {
+        position: relative; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); padding: 2px;
+        border-radius: 7px; background: var(--field);
+      }
+      #props .seg .thumb {
+        position: absolute; top: 2px; bottom: 2px; left: 2px; width: calc((100% - 4px) / var(--n)); border-radius: 5px;
+        background: var(--thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 0.18), 0 0 0 0.5px rgb(0 0 0 / 0.06);
+        transform: translateX(calc(var(--i) * 100%)); transition: transform 240ms var(--ease);
+      }
+      #props .seg button {
+        position: relative; z-index: 1; height: 24px; min-height: 0; padding: 0 4px; border-radius: 5px; font-size: 11.5px;
+        color: var(--quiet); background: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color 140ms;
+      }
+      #props .seg button:hover { color: var(--text); background: none; }
+      #props .seg button[aria-checked="true"] { color: var(--text); font-weight: 500; }
+      #props .prop-menu {
+        display: flex; align-items: center; gap: 6px; width: 100%; height: 28px; min-height: 0; padding: 0 8px 0 10px; border-radius: 7px;
+        background: var(--field); font-size: 12px; text-align: left;
+      }
+      #props .prop-menu:hover, #props .prop-menu[aria-expanded="true"] { background: var(--field-hover); }
+      #props .prop-menu span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #props .prop-menu svg { flex: none; width: 12px; height: 12px; color: var(--quiet); }
+      #props .switch {
+        position: relative; justify-self: start; width: 30px; height: 18px; min-height: 0; padding: 0; border-radius: 9px;
+        background: var(--field-hover); transition: background 160ms;
+      }
+      #props .switch::after {
+        content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+        background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / 0.3); transition: transform 200ms var(--ease);
+      }
+      #props .switch[aria-checked="true"] { background: var(--on); }
+      #props .switch[aria-checked="true"]::after { transform: translateX(12px); }
+      #props .switch:hover { background: color-mix(in srgb, var(--text) 18%, transparent); }
+      #props .switch[aria-checked="true"]:hover { background: color-mix(in srgb, var(--on) 88%, #000); }
+      #props .props-file { margin: 0; font: 11px ui-monospace, Menlo, monospace; color: var(--quiet); overflow-wrap: anywhere; }
+      #prop-choices { min-width: 150px; max-height: 280px; overflow: auto; }
+      @media (prefers-reduced-motion: reduce) { #props .seg .thumb, #props .switch, #props .switch::after { transition: none; } }
+      #system-list .none { margin: 0; padding: 4px 12px 0 12px; font-size: 12px; color: var(--quiet); }
+      /* On the panel's grid: text from its 16px edge (the sections' chevrons), the drawing centered. */
+      #system-list .undetected { display: grid; justify-items: stretch; gap: 6px; padding: 4px 8px 20px; text-align: left; }
+      #system-list .undetected .component-art { justify-self: center; }
+      /* The component icon as line art, like the app's other empty states: four
+         blocks of an exploded diagram that pull apart on hover, and breathe while
+         an agent looks. */
+      @property --spread { syntax: "<number>"; inherits: true; initial-value: 15; }
+      #system-list .component-art { width: 160px; height: 108px; overflow: visible; --spread: 14; transition: --spread 420ms cubic-bezier(0.2, 0.9, 0.25, 1); }
+      #system-list .component-art .piece { transform: translate(calc(var(--dx) * var(--spread) * 1px), calc(var(--dy) * var(--spread) * 1px - (var(--spread) - 14) * 0.8px)); }
+      #system-list .component-art .face { fill: var(--panel); stroke: var(--text); stroke-width: 1.15; stroke-linejoin: round; transition: stroke 200ms; }
+      #system-list .component-art .front { stroke-width: 1.5; }
+      #system-list .component-art .guide { stroke: var(--quiet); stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.4; }
+      #system-list .undetected:hover .component-art { --spread: 20; }
+      #system-list .undetected:hover .component-art .face { stroke: var(--component); }
+      #system-list .undetected.running .component-art { animation: looking 1.8s ease-in-out infinite; }
+      #system-list .undetected.running .component-art .face { stroke: var(--component); }
+      @keyframes looking { 50% { --spread: 19; } }
+      @media (prefers-reduced-motion: reduce) { #system-list .component-art { transition: none; animation: none !important; } }
+      /* While an agent writes the design system: a header saying what it's doing,
+         over the list as it fills in. The tiles keep lifting in turn the whole
+         time it works; one settles, lit, as each component lands. */
+      #system-list .progress-head { display: grid; grid-template-rows: 1fr; transition: grid-template-rows 340ms var(--ease), opacity 220ms; }
+      #system-list .progress-head.settled { grid-template-rows: 0fr; opacity: 0; }
+      #system-list .progress-body { min-height: 0; overflow: hidden; display: grid; justify-items: center; gap: 2px; padding: 0 12px 10px; text-align: center; }
+      #system-list .progress-art .component-art { width: 112px; height: 76px; }
+      #system-list .progress-title { display: flex; align-items: baseline; justify-content: center; gap: 6px; margin-top: 2px; font-size: 12.5px; font-weight: 600; }
+      #system-list .progress-count { font-size: 12px; font-weight: 500; color: var(--quiet); font-variant-numeric: tabular-nums; }
+      #system-list .progress-line { position: relative; width: 100%; height: 18px; overflow: hidden; font-size: 12px; color: var(--quiet); }
+      #system-list .progress-line span { position: absolute; inset: 0; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      #system-list .progress-line .in { animation: line-in 240ms var(--ease) both; }
+      #system-list .progress-line .out { animation: line-out 180ms ease-in both; }
+      @keyframes line-in { from { opacity: 0; transform: translateY(9px); } }
+      @keyframes line-out { to { opacity: 0; transform: translateY(-9px); } }
+      #system-list .progress-still { display: none; align-items: center; gap: 6px; font-size: 11.5px; color: var(--quiet); }
+      #system-list .progress-still::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--component); }
+      #system-list .progress-head .failed { margin: 2px 0 0; font-size: 12px; line-height: 1.45; color: var(--edited); }
+      #system-list .progress-actions { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+      #system-list .progress-session {
+        width: auto; height: auto; min-height: 0; padding: 2px 4px; font-size: 12px; color: var(--quiet); background: none;
+        text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--quiet) 45%, transparent); text-underline-offset: 2px;
+      }
+      #system-list .progress-session:hover { color: var(--text); background: none; }
+      #system-list .component-art .lit { fill: color-mix(in srgb, var(--component) 22%, var(--panel)); stroke: var(--component); stroke-width: 1.5; stroke-linejoin: round; opacity: 0; transition: opacity 320ms ease-out; }
+      #system-list .component-art .tile.on .lit { opacity: 1; }
+      #system-list .component-art.working .tile { animation: lift 2.4s cubic-bezier(0.45, 0, 0.35, 1) infinite; }
+      #system-list .component-art.working .piece:nth-of-type(2) .tile { animation-delay: 0.3s; }
+      #system-list .component-art.working .piece:nth-of-type(3) .tile { animation-delay: 0.6s; }
+      #system-list .component-art.working .piece:nth-of-type(4) .tile { animation-delay: 0.9s; }
+      #system-list .progress-head.waiting .component-art.working .tile { animation-duration: 4.8s; }
+      #system-list .component-art .tile.settle { animation: settle 440ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+      @keyframes lift { 0%, 44%, 100% { transform: none; } 20% { transform: translateY(-5px); } }
+      @keyframes settle { from { transform: translateY(-8px); } }
+      /* The list as it fills: live rows as ever; warming up until the page's
+         server shows one; a quiet, shimmering place for the rest. */
+      #system-list .row-warming, #system-list .row-place {
+        position: relative; display: flex; align-items: center; gap: 8px; height: var(--row); padding: 0 12px 0 22px;
+        border-radius: 6px; color: var(--quiet); overflow: hidden;
+      }
+      #system-list .row-warming .main-component { opacity: 0.45; }
+      #system-list .row-warming small { margin-left: auto; font-size: 11px; color: var(--quiet); opacity: 0.8; }
+      #system-list .row-place { opacity: 0.6; }
+      #system-list .row-place .chip { flex: none; width: 12px; height: 12px; margin: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--text) 10%, transparent); }
+      #system-list .row-place .bar { height: 8px; width: 46%; border-radius: 4px; background: color-mix(in srgb, var(--text) 10%, transparent); }
+      #system-list .row-place::after {
+        content: ""; position: absolute; inset: 0; pointer-events: none;
+        background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 8%, transparent), transparent);
+        transform: translateX(-100%); animation: shimmer 1.8s ease-in-out infinite;
+      }
+      @keyframes shimmer { to { transform: translateX(100%); } }
+      #system-list .arrive { animation: arrive 280ms var(--ease) both; }
+      @keyframes arrive { from { opacity: 0; transform: translateY(4px); } }
+      @media (prefers-reduced-motion: reduce) {
+        #system-list .progress-head, #system-list .component-art .lit { transition: none; }
+        #system-list .component-art .tile, #system-list .arrive, #system-list .progress-line span { animation: none !important; }
+        #system-list .row-place::after { display: none; }
+        #system-list .progress-still:not([hidden]) { display: flex; }
+      }
+      #system-list .undetected h4 { margin: 0; font-size: 12.5px; font-weight: 600; }
+      #system-list .undetected p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--quiet); }
+      #system-list .undetected .failed { color: var(--edited); }
+      #system-list .undetected hr { width: 100%; height: 0; margin: 4px 0; border: 0; border-top: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
+      #system-list .undetected .points {
+        display: grid; margin: 0; padding: 0; list-style: none;
+        font-size: 12px; line-height: 1.45; color: var(--quiet);
+        /* Even lines, so no short one is left at the end. */
+        text-wrap: balance;
+      }
+      /* Each dot under the sections' chevrons, its text in line with their names. */
+      #system-list .undetected .points li { position: relative; padding-left: 16px; }
+      #system-list .undetected .points li::before {
+        content: ""; position: absolute; left: 2.5px; top: 6px; width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+      }
+      /* A rule between points, spaced as the rules around them are. */
+      #system-list .undetected .points li + li {
+        margin-top: 10px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+      }
+      #system-list .undetected .points li + li::before { top: 16px; }
+      #system-list .undetected .button { justify-self: stretch; width: 100%; margin-top: 4px; }
+      #system-list .undetected hr + .button { margin-top: 0; }
+      #no-layers[hidden], #rows[hidden] { display: none; }
       #rows { position: relative; min-width: 100%; margin-top: 8px; }
       .row {
-        position: absolute; top: 0; left: 8px; right: 8px; height: var(--row); border-radius: 7px;
-        display: flex; align-items: center; gap: 7px; padding-right: 10px; white-space: nowrap;
+        position: absolute; top: 0; left: 8px; right: 8px; height: var(--row); border-radius: 6px;
+        display: flex; align-items: center; gap: 8px; padding-right: 4px; white-space: nowrap;
         transition: transform 260ms var(--ease);
       }
       .row .in { flex: none; width: calc(var(--depth) * var(--step) + 4px); }
-      /* A thin line down from the middle of each open arrow around this row:
-         4px of space, the 7px gap, and half the arrow's 14px, less half a line. */
-      .row::after {
-        content: ""; position: absolute; top: 0; bottom: 0; left: 17.5px; pointer-events: none;
-        width: calc(var(--depth) * var(--step));
-        background: repeating-linear-gradient(to right,
-          color-mix(in srgb, var(--text) 11%, transparent) 0 1px, transparent 1px var(--step));
-      }
-      .row .turn { display: grid; place-items: center; align-self: stretch; width: 14px; margin-right: -4px; color: var(--quiet); opacity: 0.75; }
+      .row .turn { display: grid; place-items: center; align-self: stretch; width: 14px; margin-right: -2px; color: var(--quiet); opacity: 0.75; }
       .row .turn svg { width: 9px; height: 9px; stroke-width: 1.5; transition: transform 220ms var(--ease); }
       .row .turn:hover { opacity: 1; color: var(--text); }
       .row[aria-expanded="true"] .turn svg { transform: rotate(90deg); }
@@ -237,27 +503,41 @@
       .row.unseen > :not(.dot) { opacity: 0.45; }
       /* What's changed: solid on the element itself, lighter on all it's in. */
       .row .dot {
-        position: sticky; right: 9px; flex: none; width: 7px; height: 7px; margin: 0 9px 0 auto; border-radius: 50%;
+        position: sticky; right: 9px; flex: none; width: 7px; height: 7px; margin: 0 5px 0 auto; border-radius: 50%;
         background: var(--edited); opacity: 0; transform: scale(0.2);
         transition: opacity 200ms, transform 320ms cubic-bezier(0.3, 1.6, 0.5, 1);
       }
       .row .dot[data-edit="within"] { opacity: 0.38; transform: scale(0.86); }
       .row .dot[data-edit="own"] { opacity: 1; transform: none; }
-      .row::before {
-        content: ""; position: absolute; inset: 1px 0; border-radius: 7px; pointer-events: none;
-        box-shadow: inset 0 0 0 1.5px var(--on); opacity: 0; transition: opacity 120ms;
+      /* Lock and hide, at the right end: on hover, and always when on. */
+      .row .acts { flex: none; display: flex; align-items: center; }
+      .row .acts button {
+        display: none; place-items: center; width: 24px; height: 24px; min-height: 0; padding: 0;
+        color: var(--quiet); border-radius: 5px;
       }
-      .row.over::before { opacity: 0.85; }
+      .row:is(:hover, :focus-within) .acts button, .row .acts button.pinned { display: grid; }
+      .row .acts button:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+      /* Pointed at, here or on the page: a light fill. */
+      .row::before {
+        content: ""; position: absolute; inset: 0; border-radius: 6px; pointer-events: none;
+        background: color-mix(in srgb, var(--text) 6%, transparent); opacity: 0; transition: opacity 120ms;
+      }
+      .row:is(.over, :hover):not([aria-selected="true"])::before { opacity: 1; }
       .row[aria-selected="true"] .kind { color: var(--on); }
+      .row[aria-selected="true"][data-kind="component"] .kind { color: var(--component); }
       .row[aria-selected="true"] b { font-weight: 600; }
       /* Under the rows: the selected one, and what's inside it. They slide. */
       #pill, #kin {
         position: absolute; top: 0; left: 8px; right: 8px; height: var(--row);
         transition: transform 300ms var(--ease), height 260ms var(--ease), opacity 160ms;
       }
-      #pill { border-radius: 7px; background: color-mix(in srgb, var(--on) 20%, transparent); }
+      /* The selected row, over one block that holds everything inside it. A
+         component's are purple, as components are wherever they're named. */
+      #rows { --picked: var(--on); }
+      #rows[data-picked="component"] { --picked: var(--component); }
+      #pill { border-radius: 6px; background: color-mix(in srgb, var(--picked) 22%, transparent); }
       #pill.within { opacity: 0.5; }
-      #kin { border-radius: 7px; background: color-mix(in srgb, var(--on) 7%, transparent); }
+      #kin { border-radius: 6px; background: color-mix(in srgb, var(--picked) 12%, transparent); }
       #tree:focus-visible #pill { box-shadow: inset 0 0 0 1.5px var(--on); }
       #bar.glide { transition: left 420ms cubic-bezier(0.2, 0.9, 0.25, 1); }
       #frame.glide.slow { transition-duration: 420ms; }
@@ -270,6 +550,9 @@
     </style>
     <link rel="stylesheet" href="/properties.css" />
     <script src="/edits.js"></script>
+    <script src="/pages.js"></script>
+    <script src="/panels.js"></script>
+    <script src="/system.js"></script>
     <script src="/properties.js"></script>
   </head>
   <body>
@@ -277,6 +560,7 @@
       <div id="frame">
         <iframe id="page" name="mergetray-canvas" title="Page"></iframe>
         <div id="shield"></div>
+        <div id="frame-name" hidden></div>
       </div>
       <div id="marks">
         <div id="bands"></div>
@@ -322,25 +606,61 @@
         <span id="percent">100%</span>
         <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
       </button>
+      <button type="button" id="toolbox" title="Tools: show or hide the panels" aria-label="Tools" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" /></svg>
+      </button>
+      <div id="scheme" role="radiogroup" aria-label="Component color mode">
+        <label title="Dark">
+          <input type="radio" name="scheme" value="dark" aria-label="Dark" />
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></svg>
+        </label>
+        <label title="Light">
+          <input type="radio" name="scheme" value="light" aria-label="Light" />
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg>
+        </label>
+      </div>
     </div>
-    <aside id="layers" class="side away" aria-label="Layers">
+    <aside id="layers" class="side" aria-label="Layers">
+      <section class="part" aria-label="Screens">
+        <header>
+          <button type="button" class="part-toggle" id="pages-toggle" aria-expanded="true" aria-controls="pages">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Screens
+          </button>
+        </header>
+        <div id="pages"></div>
+      </section>
+      <section class="part" id="system" aria-label="Design system">
+        <header>
+          <button type="button" class="part-toggle" id="system-toggle" aria-expanded="false" aria-controls="system-list">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Design system
+          </button>
+        </header>
+        <div id="system-list" hidden></div>
+      </section>
       <header>
-        <h2>Layers</h2>
+        <button type="button" class="part-toggle" id="layers-toggle" aria-expanded="true" aria-controls="tree">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Layers
+        </button>
         <button type="button" id="collapse" title="Collapse layers" aria-label="Collapse layers"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h6M2.5 8h6M2.5 12h6M11 3.5l1.75 2 1.75-2M11 12.5l1.75-2 1.75 2" /></svg></button>
         <button type="button" id="shut" title="Clear the selection (Esc)" aria-label="Clear the selection"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7M11.5 4.5l-7 7" /></svg></button>
       </header>
+      <p id="no-layers">Select an element to see its layers.</p>
       <div id="tree" role="tree" aria-label="Layers" tabindex="0"><div id="rows"><div id="kin"></div><div id="pill"></div></div></div>
       <div class="edge" role="separator" aria-orientation="vertical" aria-label="Layers width" tabindex="0" title="Drag to resize, double-click to reset"></div>
     </aside>
-    <aside id="properties" class="side away" aria-label="Properties">
+    <aside id="properties" class="side" aria-label="Properties">
       <header>
         <h2 id="what"></h2>
         <button type="button" id="undo-all" title="Put back everything changed on this element" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H7" /></svg>Reset</button>
       </header>
+      <section id="screen" class="fields" aria-label="Screen" hidden></section>
+      <p id="no-properties" hidden>Click any element to edit it</p>
+      <section id="props" class="fields" aria-label="Props" hidden></section>
       <div id="sections"></div>
       <p id="unwritten" role="status" hidden></p>
       <div class="edge" role="separator" aria-orientation="vertical" aria-label="Properties width" tabindex="0" title="Drag to resize, double-click to reset"></div>
     </aside>
+    <template id="component-art"><svg class="component-art" viewBox="0 0 160 108" aria-hidden="true"><g transform="translate(80 56)"><line class="guide" x1="0" y1="0" x2="0.00" y2="-34.00" /><line class="guide" x1="0" y1="0" x2="-58.89" y2="0.00" /><line class="guide" x1="0" y1="0" x2="58.89" y2="0.00" /><line class="guide" x1="0" y1="0" x2="0.00" y2="34.00" /><g class="piece" style="--dx: 0.000; --dy: -1"><g class="tile"><polygon class="face" points="-19.05,-4.50 0.00,6.50 0.00,11.00 -19.05,0.00" /><polygon class="face" points="0.00,6.50 19.05,-4.50 19.05,0.00 0.00,11.00" /><polygon class="face front" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /><polygon class="lit" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /></g></g><g class="piece" style="--dx: -1.732; --dy: 0"><g class="tile"><polygon class="face" points="-19.05,-4.50 0.00,6.50 0.00,11.00 -19.05,0.00" /><polygon class="face" points="0.00,6.50 19.05,-4.50 19.05,0.00 0.00,11.00" /><polygon class="face front" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /><polygon class="lit" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /></g></g><g class="piece" style="--dx: 1.732; --dy: 0"><g class="tile"><polygon class="face" points="-19.05,-4.50 0.00,6.50 0.00,11.00 -19.05,0.00" /><polygon class="face" points="0.00,6.50 19.05,-4.50 19.05,0.00 0.00,11.00" /><polygon class="face front" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /><polygon class="lit" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /></g></g><g class="piece" style="--dx: 0.000; --dy: 1"><g class="tile"><polygon class="face" points="-19.05,-4.50 0.00,6.50 0.00,11.00 -19.05,0.00" /><polygon class="face" points="0.00,6.50 19.05,-4.50 19.05,0.00 0.00,11.00" /><polygon class="face front" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /><polygon class="lit" points="0.00,-15.50 19.05,-4.50 0.00,6.50 -19.05,-4.50" /></g></g></g></svg></template>
     <datalist id="fonts"></datalist>
     <div id="picker" class="menu" role="dialog" aria-label="Color" hidden>
       <div id="plane" role="application" aria-label="Shade: arrow keys change it" tabindex="0"><span class="dot"></span></div>
@@ -378,6 +698,7 @@
         <span>Navigate</span> <kbd>N</kbd>
       </button>
     </div>
+    <div id="prop-choices" class="menu choices" role="menu" hidden></div>
     <div id="zooms" class="menu" role="group" aria-label="Zoom" hidden>
       <input id="amount" aria-label="Zoom amount" autocomplete="off" spellcheck="false" />
       <hr />
@@ -388,6 +709,11 @@
       <button type="button" data-zoom="0.5">Zoom to 50%</button>
       <button type="button" data-zoom="1">Zoom to 100% <kbd>⌘0</kbd></button>
       <button type="button" data-zoom="2">Zoom to 200%</button>
+      <hr />
+      <button type="button" role="menuitemcheckbox" data-zoom="follow" aria-checked="false" title="Zoom to each element you select with Inspect">
+        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
+        <span>Zoom to selection</span>
+      </button>
     </div>
     <p id="note" role="status" hidden>This page didn't load on the canvas. It may not allow being embedded.</p>
     <script>
@@ -429,6 +755,53 @@
           ],
         };
         const RESPONSIVE = "Responsive"; // as big as the canvas, at 100%
+        // The repo's design system, as the page's dev server describes it at
+        // /mergetray/library.json (the repo's .mergetray/): null while it's
+        // being read, and empty for a repo without one.
+        let library = null;
+        let libraryFor = ""; // the site it was read from
+        let libraryFailed = false; // the server didn't answer; ask again when the page loads
+        let systemChosen = false; // the person has folded or opened Design system themselves
+        // What MergeTray found in the stream's checkout (see sniffRepo): undefined
+        // while it looks, null where it couldn't, and for which stream.
+        let sniffed;
+        let sniffedFor = "";
+        let detectAsk = "describe"; // what the running agent does
+        // Detecting the design system: null, "starting" while the app starts the
+        // agent, or "running" while it works. What went wrong, if it didn't start.
+        let detecting = null;
+        let detectFailed = "";
+        // While it runs: what the core says of it (design_progress), and the
+        // header and rows drawn for it, kept from one draw to the next so
+        // their motion carries on.
+        let progress = null;
+        let progressTimer = 0;
+        let progressTicks = 0;
+        let progressDonePolls = 0; // polls since the agent was done (system.js)
+        let progressHead = null;
+        let progressDone = -1; // components landed when last drawn
+        let progressEnding = false;
+        let progressResumedFor = "";
+        const progressNodes = new Map();
+        const progressSeen = new Set();
+        const COMPONENT_FRAME = [640, 400];
+        const entryOf = (name) => library?.find((each) => each.name === name) ?? null;
+        // Whether the side panels show (panels.js).
+        const panels = createPanels();
+        // The app's screens this canvas has shown, for Screens (pages.js).
+        const pages = createPages({ canvas: location.origin });
+        const { routeOf, visit } = pages;
+        // The component shown in place of the page, and whether it's shown in
+        // dark mode: the Mac's setting until the bar's scheme button says otherwise.
+        let component = null;
+        let dark = matchMedia("(prefers-color-scheme: dark)").matches;
+        /** Shows the open component, and the canvas around it, in light or dark; the page, as the Mac has it. */
+        function drawScheme() {
+          if (component) document.documentElement.dataset.scheme = dark ? "dark" : "light";
+          else delete document.documentElement.dataset.scheme;
+          $("scheme").querySelector(`[value="${dark ? "dark" : "light"}"]`).checked = true;
+          if (component) ask({ type: "scheme", dark });
+        }
         const MARGIN = 12;
         const MORPH = 520; // ms
         const $ = (id) => document.getElementById(id);
@@ -472,10 +845,11 @@
         } catch {
           // Unreadable: each device starts at its first size.
         }
-        // Desktop starts as big as the canvas, until another size is picked.
-        // A whole page has no screen to fill, so there it needs a width.
-        const responsive = () =>
-          state.viewport === "desktop" && !state.full && !SIZES.desktop.some(([name]) => name === picked.desktop);
+        // Desktop starts Responsive, as wide as the room between the panels,
+        // until another size is picked. As one screen, it's locked there at
+        // 100%; as a whole page, it's a page like any other, to zoom and move.
+        const fills = () => !component && state.viewport === "desktop" && !SIZES.desktop.some(([name]) => name === picked.desktop);
+        const responsive = () => fills() && !state.full;
         const middle = () => [(innerWidth / 2 - view.x) / view.zoom, (innerHeight / 2 - view.y) / view.zoom];
         // Where the canvas was left, until it's moved from there.
         let left = /^[\d.]+(,-?[\d.]+){2}$/.test(asked.get("at") ?? "") ? { at: asked.get("at").split(",").map(Number) } : null;
@@ -484,12 +858,18 @@
           const sizes = SIZES[state.viewport];
           return sizes.find(([name]) => name === picked[state.viewport]) ?? sizes[0];
         };
+        // Responsive: a viewport as wide as the room between the panels (panels.js).
+        const responsiveBox = () => responsiveFrame({ width: innerWidth, height: innerHeight, ...asides(), gutter: MARGIN });
         const size = () => {
-          if (responsive()) return [innerWidth, innerHeight];
+          if (component) return COMPONENT_FRAME;
+          if (fills()) return [responsiveBox().width, wholePage() ? Math.max(innerHeight, height) : innerHeight];
           const [, width, screen] = preset();
-          return [width, state.full ? Math.max(screen, height) : screen];
+          return [width, wholePage() ? Math.max(screen, height) : screen];
         };
-        const tellFull = () => toPage({ type: "full", height: state.full ? preset()[2] : 0 });
+        // Showing the whole page. Never a component: its frame is its own size,
+        // and a page pinned to a screen's height would center it out of sight.
+        const wholePage = () => state.full && !component;
+        const tellFull = () => toPage({ type: "full", height: pinnedHeight({ full: state.full, component, screen: fills() ? innerHeight : preset()[2] }) });
         // The frame on its way to another size. Its real size moves too, not
         // only its scale, so the page flows through its layouts on the way.
         let morphing = null;
@@ -556,7 +936,7 @@
           page.tabIndex = tool === "navigate" ? 0 : -1;
           drawMarks();
           lookSoon();
-          bar.classList.toggle("full", state.full);
+          bar.classList.toggle("full", wholePage());
           $("devices").querySelector(`[value="${state.viewport}"]`).checked = true;
           drawSizes();
           $("extent-name").textContent = state.full ? "Full frame" : "Viewport";
@@ -576,22 +956,22 @@
         }
         /** The size select: what the device comes in, or only its widths for a whole page. */
         function drawSizes() {
-          const fills = responsive();
+          const filling = fills();
           const [name, width, screen] = preset();
-          $("size-name").textContent = fills ? RESPONSIVE : state.full ? String(width) : `${width} × ${screen}`;
-          $("size").title = fills ? "Fills the canvas at 100%" : state.full ? `${name} width` : name;
-          const now = `${state.viewport} ${state.full} ${fills || name}`;
+          $("size-name").textContent = filling ? RESPONSIVE : state.full ? String(width) : `${width} × ${screen}`;
+          $("size").title = filling ? "Fills the room between the panels at 100%" : state.full ? `${name} width` : name;
+          const now = `${state.viewport} ${state.full} ${filling || name}`;
           if ($("sizes").dataset.shows === now) return;
           $("sizes").dataset.shows = now;
           const items = SIZES[state.viewport].map(([each, wide, tall]) => [each, state.full ? [wide] : [wide, tall]]);
-          if (state.viewport === "desktop" && !state.full) items.unshift([RESPONSIVE, []]);
+          if (state.viewport === "desktop") items.unshift([RESPONSIVE, []]);
           $("sizes").replaceChildren(
             ...items.flatMap(([each, sides]) => {
               const item = $("extents").querySelector("button").cloneNode(true);
               item.removeAttribute("title");
               delete item.dataset.extent;
               item.dataset.size = each;
-              item.setAttribute("aria-checked", String(each === (fills ? RESPONSIVE : name)));
+              item.setAttribute("aria-checked", String(each === (filling ? RESPONSIVE : name)));
               item.querySelector(".icon").remove();
               item.querySelector("span").textContent = each;
               // A size of its own making, so it's apart from the fixed ones.
@@ -605,10 +985,17 @@
           );
         }
         function place(glide = false) {
-          // Responsive is locked to the canvas: nothing moves or zooms it.
+          // Responsive is locked between the panels, at 100%: nothing moves or zooms it.
           if (responsive()) {
             fitted = true;
-            Object.assign(view, { x: 0, y: 0, zoom: 1 });
+            const { x, y } = responsiveBox();
+            Object.assign(view, { x, y, zoom: 1 });
+          }
+          // Responsive's size follows the room, as a panel opens, closes or widens.
+          if (fills() && !morphing) {
+            const [width, tall] = size();
+            frame.style.width = `${width}px`;
+            frame.style.height = `${tall}px`;
           }
           if (!morphing) {
             frame.classList.toggle("glide", glide);
@@ -630,7 +1017,7 @@
         const asides = () => {
           if (layers.classList.contains("away")) return { left: 0, right: 0 };
           const left = layers.offsetWidth + MARGIN;
-          const right = properties.offsetWidth + MARGIN;
+          const right = properties.classList.contains("away") ? 0 : properties.offsetWidth + MARGIN;
           if (innerWidth - left - right >= 320) return { left, right };
           return { left: innerWidth - left >= 320 ? left : 0, right: 0 };
         };
@@ -645,14 +1032,14 @@
           place();
         }
         function fit(glide = true) {
-          const [width, tall] = size();
-          const { left, right } = asides();
-          const room = innerWidth - left - right;
           fitted = true;
           if (responsive()) return place(glide);
-          view.zoom = Math.max(0.02, Math.min(1, (room - (left ? 64 : 96)) / width, (innerHeight - 128) / tall));
-          view.x = left + (room - width * view.zoom) / 2;
-          view.y = (innerHeight - tall * view.zoom) / 2;
+          // A whole Responsive page: at 100%, its edges at the panels', its top at the window's.
+          if (fills()) {
+            Object.assign(view, { x: responsiveBox().x, y: 0, zoom: 1 });
+            return place(glide);
+          }
+          Object.assign(view, fittedFrame({ width: innerWidth, height: innerHeight, ...asides(), frame: size() }));
           place(glide);
         }
         function zoomAt(x, y, zoom, glide = false) {
@@ -676,6 +1063,12 @@
           if (next === "navigate" && tool !== "navigate") before = tool;
           tool = next;
           usePage(false);
+          // Outlines and selection are Inspect's: leaving it clears them, and
+          // coming to it with a component open selects its root again.
+          if (!keepsSelection(tool)) {
+            inspect("over", null);
+            if (shown) inspect("selected", null);
+          } else if (!shown && selectsOnLoad({ tool, component })) selectComponent();
           draw();
           pointed();
           showLayers();
@@ -687,10 +1080,10 @@
         }
         function resized() {
           // The page measures itself again at the new size.
-          if (!state.full) height = 0;
+          if (!wholePage()) height = 0;
           tellFull();
           draw();
-          if (state.full) {
+          if (wholePage() && !fills()) {
             // Fitting a whole page would make it tiny. Keep the scale and its top.
             const { left, right } = asides();
             view.x = left + (innerWidth - left - right - size()[0] * view.zoom) / 2;
@@ -707,7 +1100,7 @@
           });
         }
         function setSize(name) {
-          if (name === (responsive() ? RESPONSIVE : preset()[0])) return;
+          if (name === (fills() ? RESPONSIVE : preset()[0])) return;
           picked[state.viewport] = name;
           morph(resized);
         }
@@ -718,7 +1111,7 @@
         // go of Shift doesn't hand what's left of that scroll to the canvas.
         let pageScrolled = -Infinity;
         function scrollsPage(event) {
-          if (state.full || (!event.shiftKey && event.timeStamp - pageScrolled > 150)) return false;
+          if (wholePage() || (!event.shiftKey && event.timeStamp - pageScrolled > 150)) return false;
           pageScrolled = event.timeStamp;
           return true;
         }
@@ -727,14 +1120,13 @@
           (event) => {
             // The desktop app's web view also sends what the page scrolled, or
             // had no room for, here. The page moves for that, not the canvas.
-            const zooms = event.ctrlKey || event.metaKey;
-            if (event.target === page && !zooms) return;
+            const { deltaY, deltaMode, ctrlKey, metaKey } = event;
+            const next = wheelZoom({ deltaY, deltaMode, ctrlKey, metaKey, zoom: view.zoom });
+            if (event.target === page && next === null) return;
             event.preventDefault();
             const unit = event.deltaMode === 1 ? 16 : 1;
-            if (zooms) {
-              const speed = event.ctrlKey ? 0.01 : 0.003;
-              zoomAt(event.clientX, event.clientY, view.zoom * Math.exp(-event.deltaY * unit * speed));
-            } else if (responsive() || scrollsPage(event)) {
+            if (next !== null) zoomAt(event.clientX, event.clientY, next);
+            else if (responsive() || scrollsPage(event)) {
               // With Shift, a mouse's wheel says it scrolls sideways.
               const sideways = event.shiftKey && !event.deltaY;
               ask({
@@ -979,7 +1371,7 @@
 
         /* The layers: the page's elements as a tree. The helper sends a row for
            each one that's showing; a row's place is its number times its height. */
-        const ROW = 28;
+        const ROW = 32; // --row, in the styles
         const STEP = 14;
         const calm = matchMedia("(prefers-reduced-motion: reduce)");
         const ICONS = {
@@ -994,6 +1386,19 @@
           embed: "M5.500 5 2.500 8l3 3M10.500 5l3 3-3 3",
           component: "M8 2 14 8 8 14 2 8z",
         };
+        // A main component, as design tools draw it: four diamonds in a diamond.
+        // Row actions: locked or not, showing or hidden.
+        const VIEW_ICONS = {
+          locked: {
+            false: "M5.250 7V5.250a2.750 2.750 0 0 1 5.400-.75M4.500 7h7a1 1 0 0 1 1 1v4.500a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z",
+            true: "M5.250 7V5.250a2.750 2.750 0 0 1 5.500 0V7M4.500 7h7a1 1 0 0 1 1 1v4.500a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z",
+          },
+          hidden: {
+            false: "M1.750 8S4 3.750 8 3.750 14.250 8 14.250 8 12 12.250 8 12.250 1.750 8 1.750 8zM8 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+            true: "M2.500 2.500l11 11M6.600 4c.45-.15.9-.25 1.400-.25 4 0 6.250 4.250 6.250 4.250a11 11 0 0 1-1.600 2.100M4.400 5.100A11 11 0 0 0 1.750 8S4 12.250 8 12.250c1.100 0 2.050-.3 2.900-.8M6.700 6.700a2 2 0 0 0 2.600 2.600",
+          },
+        };
+        const MAIN_COMPONENT = "M8 .75 10.6 3.35 8 5.95 5.4 3.35zM12.65 5.4 15.25 8 12.65 10.6 10.05 8zM8 10.05 10.6 12.65 8 15.25 5.4 12.65zM3.35 5.4 5.95 8 3.35 10.6.75 8z";
         let shown = null; // the rows, or null with nothing selected
         let drawn = new Map(); // what's in the list, by element id
         let chosen = null; // the selected element's id, once the list has gone to it
@@ -1019,7 +1424,16 @@
           kind.className = "kind";
           const dot = document.createElement("span");
           dot.className = "dot";
-          row.append(space, turn, kind, name, label, dot);
+          const acts = document.createElement("span");
+          acts.className = "acts";
+          for (const view of ["locked", "hidden"]) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.tabIndex = -1;
+            button.dataset.view = view;
+            acts.append(button);
+          }
+          row.append(space, turn, kind, name, label, dot, acts);
           return row;
         }
         /** Puts the rows near the visible part in the list. New ones fan out of the row they're in. */
@@ -1054,6 +1468,15 @@
             dot.title = { own: "Changed", within: "Something inside is changed" }[each.edit] ?? "";
             if (each.edit) row.setAttribute("aria-description", dot.title);
             else row.removeAttribute("aria-description");
+            for (const action of layerActions(each)) {
+              const button = row.querySelector(`.acts [data-view="${action.view}"]`);
+              if (button.dataset.on === String(action.on)) continue;
+              button.dataset.on = String(action.on);
+              button.classList.toggle("pinned", action.pinned);
+              button.title = action.label;
+              button.setAttribute("aria-label", action.label);
+              button.replaceChildren(picture(VIEW_ICONS[action.view][action.on]));
+            }
             if (old) continue;
             rows.append(row);
             if (!fan || calm.matches) continue;
@@ -1091,6 +1514,7 @@
           let end = at + 1;
           while (end < shown.length && shown[end].depth > shown[at].depth) end++;
           $("pill").classList.toggle("within", marks.selected.id !== marks.selected.row);
+          rows.dataset.picked = shown[at].kind;
           $("pill").style.transform = `translateY(${at * ROW}px)`;
           $("kin").style.transform = `translateY(${at * ROW}px)`;
           $("kin").style.height = `${(end - at) * ROW}px`;
@@ -1111,48 +1535,80 @@
           drawRows();
           lightRow();
         }
-        /** The layers are there while something is selected, and the page makes room. */
+        /** The layers are there with Inspect, the properties while something is
+         * selected or a component is open, and the page makes room. */
         function showLayers() {
-          const away = !shown || tool === "navigate";
-          if (layers.classList.contains("away") === away) return;
+          const away = !panels.shown();
+          const propertiesAway = away;
+          $("toolbox").setAttribute("aria-pressed", String(!away));
+          $("no-properties").hidden = Boolean(shown) || Boolean(component);
+          drawScreen();
+          if (!shown && !component) {
+            // Open with nothing selected: the panel by its name.
+            $("what").replaceChildren("Properties");
+            $("sections").hidden = true;
+            $("undo-all").hidden = true;
+          }
+          const folded = $("layers-toggle").getAttribute("aria-expanded") !== "true";
+          $("no-layers").hidden = Boolean(shown) || folded;
+          rows.hidden = !shown;
+          tree.hidden = folded;
+          if (layers.classList.contains("away") === away && properties.classList.contains("away") === propertiesAway) return;
           layers.classList.toggle("away", away);
-          properties.classList.toggle("away", away);
-          if (away) inspector.closePicker();
+          properties.classList.toggle("away", propertiesAway);
+          if (propertiesAway) inspector.closePicker();
           bar.classList.add("glide");
           setTimeout(() => bar.classList.remove("glide"), 450);
           dock();
+          // Responsive takes the room the panels leave, the page reflowing on the way.
+          if (fills()) return morph(() => (fitted ? fit() : place()));
           // Showing a selected element may have moved it off the edges.
-          if (!fitted || responsive()) return;
+          if (!fitted) return;
           frame.classList.add("slow");
           setTimeout(() => frame.classList.remove("slow"), 450);
           fit();
         }
         /** Moves the canvas, only as far as it takes, to show what was selected. */
         /** Fills the room between the panels with what's selected. */
-        function fitSelection() {
+        function fitSelection({ padding = 40, most = 4 } = {}) {
           if (!marks.selected || responsive()) return;
           const zoomIn = () => {
             const box = marks.selected;
             if (!box || responsive()) return;
-            const [width, tall] = size();
-            // Only the part the frame shows: one screen of a page cuts off the rest.
-            const from = { x: Math.max(0, box.x), y: Math.max(0, box.y) };
-            const wide = Math.min(width, box.x + box.width) - from.x;
-            const high = Math.min(tall, box.y + box.height) - from.y;
-            if (wide <= 0 || high <= 0) return;
-            const { left, right } = asides();
-            const room = innerWidth - left - right;
-            const [top, bottom] = [56, 88]; // its name above, the toolbar below
-            const deep = innerHeight - top - bottom;
+            // Its name above, the toolbar below (panels.js has the maths).
+            const next = selectionView({ box, frame: size(), window: [innerWidth, innerHeight], ...asides(), top: 56, bottom: 88, padding, most });
+            if (!next) return;
             fitted = false;
-            view.zoom = Math.max(0.02, Math.min(4, (room - 80) / wide, deep / high));
-            view.x = left + room / 2 - (from.x + wide / 2) * view.zoom;
-            view.y = top + deep / 2 - (from.y + high / 2) * view.zoom;
+            Object.assign(view, next);
             place(true);
           };
-          if (state.full) return zoomIn();
+          if (wholePage()) return zoomIn();
           ask({ type: "bring" }); // it may be scrolled out of sight
           setTimeout(zoomIn, 80);
+        }
+        /* Zoom to selection (the zoom menu): each new selection with Inspect
+           glides there, roomier and not as close as Fit selection. In between,
+           the canvas moves freely; only another selection moves it again. */
+        const FOLLOW = "canvas-zoom-to-selection";
+        let followsSelection = false;
+        try {
+          followsSelection = localStorage.getItem(FOLLOW) === "1";
+        } catch {
+          // Storage is off; it starts off.
+        }
+        // Not for what the canvas selects itself, as a component's root as it opens.
+        let quietUntil = 0;
+        const following = () =>
+          followsSelection && tool === "inspect" && !responsive() && performance.now() > quietUntil;
+        const followSelection = () => fitSelection({ padding: 64, most: 2 });
+        function setFollow(on) {
+          followsSelection = on;
+          try {
+            localStorage.setItem(FOLLOW, on ? "1" : "0");
+          } catch {
+            // Storage is off; it lasts until the canvas reloads.
+          }
+          $("zooms").querySelector('[data-zoom="follow"]').setAttribute("aria-checked", String(on));
         }
         function reveal(box) {
           if (!box || tool === "navigate" || responsive()) return;
@@ -1230,10 +1686,17 @@
           drawRows();
           lookSoon();
         });
+        // A row's action doesn't take the keyboard from the tree.
+        tree.addEventListener("mousedown", (event) => event.target.closest(".acts button") && event.preventDefault());
         tree.addEventListener("click", (event) => {
           const id = Number(event.target.closest(".row")?.dataset.id);
           const row = shown?.find((each) => each.id === id);
           if (!row) return;
+          const act = event.target.closest(".acts button");
+          if (act) {
+            const view = act.dataset.view;
+            return ask({ type: "view", id, view, on: row[view] !== true });
+          }
           if (row.kids && event.target.closest(".turn"))
             ask({ type: "toggle", id, open: !row.open, all: event.altKey });
           else inspectRow("selected", id);
@@ -1251,7 +1714,7 @@
             drawMarks();
           },
         });
-        const code = createCode({ ask, headers: HEADERS, stream: () => state.stream, page: () => state.page, frame: () => pageOrigin });
+        const code = createCode({ ask, headers: HEADERS, stream: () => state.stream, page: () => (component ? "" : state.page), frame: () => pageOrigin });
         $("collapse").addEventListener("click", () => ask({ type: "collapse" }));
         $("shut").addEventListener("click", () => inspect("selected", null));
         /** The arrow keys walk the tree: up and down, into what's open and back out. */
@@ -1564,6 +2027,7 @@
           const middle = (zoom) => zoomAt(innerWidth / 2, innerHeight / 2, zoom, true);
           if (to === "fit") fit();
           else if (to === "selection") fitSelection();
+          else if (to === "follow") setFollow(!followsSelection);
           else if (to === "in") middle(view.zoom * 1.25);
           else if (to === "out") middle(view.zoom / 1.25);
           else if (Number(to) > 0) middle(Number(to));
@@ -1582,6 +2046,752 @@
         const zooms = menu($("zoom"), $("zooms"), (item) => zoomTo(item.dataset.zoom));
         $("zoom").addEventListener("click", showAmount);
         $("zooms").querySelector('[data-zoom="selection"]').disabled = true;
+        setFollow(followsSelection);
+
+        /* The design system: above the layers, a component to show in a frame
+           of its own in place of the page, and its props beside it. */
+        function drawSystem() {
+          const list = $("system-list");
+          const entry = (key, value, label, current) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.dataset[key] = value;
+            button.setAttribute("aria-current", String(current));
+            button.textContent = label;
+            return button;
+          };
+          const mainComponent = () => {
+            const icon = picture(MAIN_COMPONENT);
+            icon.setAttribute("class", "main-component");
+            return icon;
+          };
+          // Each screen by its name, its path in the tooltip; under the name only
+          // where names are the same (pages.js says which).
+          const now = routeOf(state.page);
+          $("pages").replaceChildren(
+            ...(pages.list().length
+              ? pages.named(state.page).map(({ route, name, path, detail }) => {
+                  const item = entry("route", route, "", !component && route === now);
+                  item.title = path;
+                  item.setAttribute("aria-label", `${name}, ${path}`);
+                  item.append(Object.assign(document.createElement("span"), { className: "name", textContent: name }));
+                  if (detail) item.append(Object.assign(document.createElement("span"), { className: "detail", textContent: detail }));
+                  return item;
+                })
+              : [Object.assign(document.createElement("p"), { className: "none", textContent: "No screens yet" })]),
+          );
+          const none = (text) => Object.assign(document.createElement("p"), { className: "none", textContent: text });
+          // No .mergetray/ yet, though the repo may well have components: an agent can describe them.
+          // No .mergetray/ yet. What MergeTray found in the repo itself (no
+          // agent) says what to offer: bring its components in, or create some.
+          const undetected = () => {
+            const running = detecting === "running";
+            const box = Object.assign(document.createElement("div"), { className: running ? "undetected running" : "undetected" });
+            const art = $("component-art").content.firstElementChild.cloneNode(true);
+            const offer = sniffed === undefined ? null : designOffer(sniffed);
+            const creating = detectAsk === "create";
+            const words = running
+              ? [
+                  creating ? "Creating your design system…" : "Building component library…",
+                  creating
+                    ? "An agent is writing a starter set and adding it to .mergetray/. It'll show here when it's done, and its changes are in Code."
+                    : "An agent is adding them to .mergetray/. They'll show here when it's done, and its changes are in Code.",
+                ]
+              : offer
+                ? [offer.title, offer.line]
+                : ["Looking at this repo…", ""];
+            const title = Object.assign(document.createElement("h4"), { textContent: words[0] });
+            box.append(art, title);
+            if (words[1]) box.append(Object.assign(document.createElement("p"), { textContent: words[1] }));
+            // What building the library gives, as points under the line.
+            if (!running && offer?.points) {
+              const points = Object.assign(document.createElement("ul"), { className: "points" });
+              points.append(...offer.points.map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+              // Rules above and below the points, between them and the rest.
+              box.append(document.createElement("hr"), points, document.createElement("hr"));
+            }
+            if (!running && offer) {
+              const button = Object.assign(document.createElement("button"), {
+                type: "button",
+                className: "button primary",
+                textContent: detecting === "starting" ? "Starting…" : offer.button,
+                disabled: detecting === "starting" || !state.stream,
+              });
+              button.addEventListener("click", () => detectDesignSystem(offer.ask));
+              box.append(button);
+            }
+            if (detectFailed) box.append(Object.assign(document.createElement("p"), { className: "failed", textContent: detectFailed }));
+            return box;
+          };
+          if (detecting === "running") {
+            drawProgress(list, entry, mainComponent);
+            $("system-toggle").setAttribute("aria-expanded", String(!list.hidden));
+            return;
+          }
+          // The same order as while it filled in (system.js).
+          const ordered = designOrder(library ?? []);
+          const folders = [...new Set(ordered.map((each) => each.folder))];
+          list.replaceChildren(
+            ...(library === null
+              ? [none("Reading the design system…")]
+              : library.length === 0
+                ? libraryFailed
+                  ? [none("The page's server didn't answer.")]
+                  : [undetected()]
+                : folders.flatMap((folder) => [
+                    Object.assign(document.createElement("h3"), { textContent: folder }),
+                    ...ordered
+                      .filter((each) => each.folder === folder)
+                      .map(({ name }) => {
+                        const item = entry("component", name, name, component === name);
+                        item.prepend(mainComponent());
+                        return item;
+                      }),
+                  ])),
+          );
+          $("system-toggle").setAttribute("aria-expanded", String(!list.hidden));
+        }
+        function showSystem(open) {
+          $("system-list").hidden = !open;
+          drawSystem();
+        }
+        /** Reads the design system from the page's dev server, once per site. */
+        async function readLibrary(again = false, quietly = false) {
+          const route = routeOf(state.page);
+          const site = route ? new URL(route).origin : "";
+          if (!site || (site === libraryFor && !again)) return;
+          libraryFor = site;
+          if (!quietly) {
+            library = null;
+            libraryFailed = false;
+            drawSystem();
+          }
+          let found = [];
+          let failed = false;
+          try {
+            const answer = await fetch(`/library?page=${encodeURIComponent(route)}`, { headers: HEADERS });
+            if (answer.ok) found = (await answer.json()).components ?? [];
+            else failed = answer.status !== 404;
+          } catch {
+            failed = true;
+          }
+          if (libraryFor !== site) return; // another site since
+          library = Array.isArray(found) ? found : [];
+          libraryFailed = failed;
+          // Nothing described yet: Design system opens, so Find components is in view.
+          if (!systemChosen && !library.length && !failed) $("system-list").hidden = false;
+          if (!library.length && !failed) sniffRepo();
+          drawSystem();
+        }
+        /** What the checkout has for a design system, from MergeTray's own look (no agent). */
+        async function sniffRepo() {
+          const asking = state.stream;
+          if (!asking || sniffedFor === asking) return;
+          sniffedFor = asking;
+          sniffed = undefined;
+          let found = null;
+          try {
+            const answer = await fetch("/design-system", {
+              method: "POST",
+              headers: HEADERS,
+              body: JSON.stringify({ streamId: asking, ask: "sniff" }),
+            });
+            if (answer.ok) found = await answer.json();
+          } catch {
+            // Offers a starter set, as for a repo with nothing found.
+          }
+          if (sniffedFor !== asking) return;
+          sniffed = found;
+          drawSystem();
+        }
+        /** Starts the agent the offer is for: "describe" what's there, or "create" a starter set. */
+        async function detectDesignSystem(ask = "describe") {
+          detecting = "starting";
+          detectAsk = ask;
+          detectFailed = "";
+          drawSystem();
+          try {
+            const answer = await fetch("/design-system", {
+              method: "POST",
+              headers: HEADERS,
+              body: JSON.stringify({ streamId: state.stream, ask }),
+            });
+            if (!answer.ok) throw new Error((await answer.text()) || "The agent didn't start.");
+            detecting = "running";
+            followProgress(true);
+          } catch (error) {
+            detecting = null;
+            detectFailed = error instanceof Error ? error.message : String(error);
+          }
+          drawSystem();
+        }
+        /** Asks the core how the design-system agent is getting on, every second while it works. */
+        function followProgress(fresh) {
+          clearInterval(progressTimer);
+          if (fresh) {
+            progress = null;
+            progressDone = -1;
+            progressEnding = false;
+            progressTicks = 0;
+            progressDonePolls = 0;
+          }
+          pollProgress();
+          progressTimer = setInterval(pollProgress, 1000);
+        }
+        async function askProgress(streamId) {
+          const answer = await fetch("/design-system", {
+            method: "POST",
+            headers: HEADERS,
+            body: JSON.stringify({ streamId, ask: "progress" }),
+          });
+          if (!answer.ok) throw new Error(await answer.text());
+          return answer.json();
+        }
+        async function pollProgress() {
+          const asking = state.stream;
+          try {
+            const heard = await askProgress(asking);
+            if (asking !== state.stream || detecting !== "running") return;
+            if (heard) progress = heard;
+          } catch {
+            return; // asks again next second
+          }
+          // What the page's server lists: what's live. Every few seconds,
+          // and every time once the agent is done.
+          progressTicks += 1;
+          if (progress?.state === "done") progressDonePolls += 1;
+          if (progressTicks % 3 === 1 || progress?.state === "done") readLibrary(true, true);
+          if (progress?.state === "failed") clearInterval(progressTimer);
+          drawSystem();
+        }
+        /** Picks up an agent already at work, as when the canvas opens mid-run. */
+        async function resumeProgress() {
+          const asking = state.stream;
+          if (!asking || progressResumedFor === asking || detecting) return;
+          progressResumedFor = asking;
+          try {
+            const heard = await askProgress(asking);
+            if (!heard || !["working", "waiting", "restarting"].includes(heard.state) || detecting) return;
+            detectAsk = heard.creating ? "create" : "describe";
+            detecting = "running";
+            followProgress(true);
+          } catch {
+            // Nothing to pick up.
+          }
+        }
+        function openDesignSession() {
+          if (!progress?.sessionId) return;
+          fetch("/design-system", {
+            method: "POST",
+            headers: HEADERS,
+            body: JSON.stringify({ streamId: state.stream, ask: "open", sessionId: progress.sessionId }),
+          }).catch(() => {});
+        }
+        /** Puts `nodes` in `parent` in order, moving only what has to move, so what stays keeps its motion. */
+        function arrange(parent, nodes) {
+          let at = parent.firstChild;
+          for (const node of nodes) {
+            if (node === at) {
+              at = at.nextSibling;
+              continue;
+            }
+            parent.insertBefore(node, at);
+          }
+          while (at) {
+            const next = at.nextSibling;
+            at.remove();
+            at = next;
+          }
+        }
+        /** One line of what the agent is doing, sliding in over the last. */
+        function swapLine(box, text) {
+          const current = box.querySelector("span:not(.out)");
+          if (current?.textContent === text) return;
+          const next = Object.assign(document.createElement("span"), { textContent: text, title: text });
+          if (current && !calm.matches) {
+            current.classList.add("out");
+            setTimeout(() => current.remove(), 200);
+            next.classList.add("in");
+          } else current?.remove();
+          box.append(next);
+        }
+        function progressHeader() {
+          if (progressHead) return progressHead;
+          const head = Object.assign(document.createElement("div"), { className: "progress-head" });
+          const body = Object.assign(document.createElement("div"), { className: "progress-body" });
+          const art = Object.assign(document.createElement("div"), { className: "progress-art" });
+          art.append($("component-art").content.firstElementChild.cloneNode(true));
+          const title = Object.assign(document.createElement("div"), { className: "progress-title" });
+          title.append(
+            Object.assign(document.createElement("span"), { className: "progress-what" }),
+            Object.assign(document.createElement("span"), { className: "progress-count" }),
+          );
+          const line = Object.assign(document.createElement("div"), { className: "progress-line" });
+          line.setAttribute("aria-live", "polite");
+          const still = Object.assign(document.createElement("div"), { className: "progress-still", textContent: "Working…" });
+          const failed = Object.assign(document.createElement("p"), { className: "failed", hidden: true });
+          const actions = Object.assign(document.createElement("div"), { className: "progress-actions" });
+          const retry = Object.assign(document.createElement("button"), { type: "button", className: "button progress-retry", textContent: "Retry", hidden: true });
+          retry.addEventListener("click", () => detectDesignSystem(detectAsk));
+          // Stopped waiting for the page's server: ask it again for a while,
+          // as after fixing library.ts or once the server has caught up.
+          const recheck = Object.assign(document.createElement("button"), { type: "button", className: "button progress-recheck", textContent: "Check again", hidden: true });
+          recheck.addEventListener("click", () => {
+            progressDonePolls = 0;
+            readLibrary(true, true);
+            followProgress(false);
+          });
+          const session = Object.assign(document.createElement("button"), { type: "button", className: "progress-session", textContent: "View session" });
+          session.addEventListener("click", openDesignSession);
+          actions.append(retry, recheck, session);
+          body.append(art, title, line, still, failed, actions);
+          head.append(body);
+          progressHead = head;
+          return head;
+        }
+        function drawProgressHeader(head, shown) {
+          head.querySelector(".progress-what").textContent = shown.title;
+          head.querySelector(".progress-count").textContent = shown.counter;
+          head.classList.toggle("waiting", progress?.state === "waiting");
+          const line = head.querySelector(".progress-line");
+          line.hidden = Boolean(shown.error);
+          if (!shown.error) swapLine(line, shown.line);
+          head.querySelector(".progress-still").hidden = !shown.working;
+          const failed = head.querySelector(".failed");
+          failed.hidden = !shown.error;
+          failed.textContent = shown.error;
+          head.querySelector(".progress-retry").hidden = !shown.error;
+          head.querySelector(".progress-recheck").hidden = !shown.stalled;
+          head.querySelector(".progress-session").hidden = !progress?.sessionId;
+          // The tiles: lifting in turn while it works, lit for what's done,
+          // and one settling as each component lands.
+          const art = head.querySelector(".component-art");
+          art.classList.toggle("working", shown.working && !shown.finished);
+          const tiles = [...art.querySelectorAll(".tile")];
+          tiles.forEach((tile, index) => tile.classList.toggle("on", index < shown.lit));
+          if (progressDone >= 0 && shown.done > progressDone && !calm.matches) {
+            const tile = tiles[(shown.done - 1) % tiles.length];
+            tile.classList.remove("settle");
+            void tile.getBoundingClientRect(); // so it settles again
+            tile.classList.add("settle");
+            tile.addEventListener("animationend", () => tile.classList.remove("settle"), { once: true });
+          }
+          progressDone = shown.done;
+        }
+        /** The design system while an agent writes it: the header over the list as it fills in. */
+        function drawProgress(list, entry, mainComponent) {
+          const shown = designProgressView({ progress, library, sniff: sniffed, donePolls: progressDonePolls });
+          // Done, and the page's server still doesn't list some of what it
+          // wrote: stop asking, and leave those rows as not served.
+          if (shown.stalled) clearInterval(progressTimer);
+          const head = progressHeader();
+          drawProgressHeader(head, shown);
+          const used = new Set();
+          const keyed = (key, make) => {
+            used.add(key);
+            let node = progressNodes.get(key);
+            if (!node) {
+              node = make();
+              progressNodes.set(key, node);
+            }
+            return node;
+          };
+          const arriving = (node, name) => {
+            if (name && !progressSeen.has(name)) {
+              progressSeen.add(name);
+              if (progressDone > 0 || shown.done > 0) node.classList.add("arrive");
+            }
+            return node;
+          };
+          // Every row in the order the final list has, under its folder: each
+          // one quiet until its component lands, then warming up, then live.
+          const nodes = [head];
+          let folder = null;
+          shown.rows.forEach((row, index) => {
+            if (row.folder && row.folder !== folder) {
+              nodes.push(keyed(`folder:${row.folder}`, () => Object.assign(document.createElement("h3"), { textContent: row.folder })));
+            }
+            folder = row.folder;
+            if (row.state === "live") {
+              const item = keyed(`live:${row.name}`, () => {
+                const made = entry("component", row.name, row.name, false);
+                made.prepend(mainComponent());
+                return arriving(made, row.name);
+              });
+              item.setAttribute("aria-current", String(component === row.name));
+              nodes.push(item);
+            } else if (row.state === "warming" || row.state === "unserved") {
+              const unserved = row.state === "unserved";
+              nodes.push(
+                keyed(`${row.state}:${row.name}`, () => {
+                  const made = Object.assign(document.createElement("div"), {
+                    className: "row-warming",
+                    title: unserved
+                      ? "Written, but the page's server doesn't list it."
+                      : "Written. It shows here once the page's server has it.",
+                  });
+                  made.setAttribute("aria-disabled", "true");
+                  made.append(mainComponent(), Object.assign(document.createElement("span"), { textContent: row.name }));
+                  made.append(
+                    Object.assign(document.createElement("small"), { textContent: unserved ? "Not served yet" : "Warming up" }),
+                  );
+                  return arriving(made, row.name);
+                }),
+              );
+            } else {
+              nodes.push(
+                keyed(`place:${row.name || index}`, () => {
+                  const made = Object.assign(document.createElement("div"), { className: "row-place" });
+                  made.setAttribute("aria-label", row.name ? `${row.name}, still to come` : "Still to come");
+                  made.append(Object.assign(document.createElement("span"), { className: "chip" }));
+                  made.append(
+                    row.name
+                      ? Object.assign(document.createElement("span"), { textContent: row.name })
+                      : Object.assign(document.createElement("span"), { className: "bar" }),
+                  );
+                  return made;
+                }),
+              );
+            }
+          });
+          for (const key of progressNodes.keys()) if (!used.has(key)) progressNodes.delete(key);
+          arrange(list, nodes);
+          // Done, and everything it wrote is live: the header settles and folds
+          // away, leaving the list as it is.
+          if (shown.finished && !progressEnding) {
+            progressEnding = true;
+            clearInterval(progressTimer);
+            const pause = calm.matches ? 0 : 500;
+            setTimeout(() => head.classList.add("settled"), pause);
+            setTimeout(endProgress, calm.matches ? 0 : pause + 360);
+          }
+        }
+        function endProgress() {
+          detecting = null;
+          progress = null;
+          progressEnding = false;
+          progressHead = null;
+          progressDone = -1;
+          progressNodes.clear();
+          drawSystem();
+        }
+        /** Where the open component's first example is shown on its own, on the page's site. */
+        function componentAddress() {
+          const entry = entryOf(component);
+          const route = routeOf(state.page);
+          if (!entry || !route) return "";
+          // The props chosen to preview, which the example page applies (system.js).
+          const query = propsQuery(entry.props, propValues);
+          return `${new URL(route).origin}/mergetray/${entry.slug}/${entry.examples?.[0]?.slug ?? ""}${query ? `?${query}` : ""}`;
+        }
+        /* The Screen section: with nothing selected, the page on the canvas, by
+           its name in Screens, its route, and the file it comes from (the
+           core's page_source). That file links to Code when the stream has
+           changed it; Code shows only the stream's changes. */
+        let screenSource = { key: "", source: undefined, at: 0 };
+        const SOURCE_FRESH = 10000; // ms: whether the stream changed it is asked again after this
+        async function askScreenSource(key, path) {
+          screenSource.at = performance.now();
+          let found = null;
+          try {
+            const answer = await fetch("/design-system", {
+              method: "POST",
+              headers: HEADERS,
+              body: JSON.stringify({ streamId: state.stream, ask: "source", route: path }),
+            });
+            if (answer.ok) found = await answer.json();
+          } catch {
+            // Without an answer, there's no Source row.
+          }
+          if (screenSource.key !== key) return;
+          screenSource.source = found;
+          drawScreen();
+        }
+        function openSourceInCode(file) {
+          fetch("/design-system", {
+            method: "POST",
+            headers: HEADERS,
+            body: JSON.stringify({ streamId: state.stream, ask: "open", file }),
+          }).catch(() => {});
+        }
+        function drawScreen() {
+          const box = $("screen");
+          const screen = !shown && !component ? pages.screen(state.page) : null;
+          // Back from a selection, the stream may have changed the file since.
+          const appearing = box.hidden && screen;
+          box.hidden = !screen;
+          if (!screen) return box.replaceChildren();
+          const key = `${state.stream} ${screen.path}`;
+          if (state.stream && (appearing || screenSource.key !== key || performance.now() - screenSource.at > SOURCE_FRESH)) {
+            if (screenSource.key !== key) screenSource = { key, source: undefined, at: 0 };
+            askScreenSource(key, screen.path);
+          }
+          const make = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? "" });
+          const row = (label, value) => {
+            const control = make("div", "control");
+            control.append(make("span", "name", label), value);
+            return control;
+          };
+          const rows = [
+            make("h3", "props-title", "Screen"),
+            row("Title", make("p", "value", screen.name)),
+            row("Route", make("p", "value path", screen.path)),
+          ];
+          const source = screenSource.key === key ? screenSource.source : null;
+          if (source) {
+            const value = source.changed
+              ? Object.assign(make("button", "source", source.file), { type: "button", title: "Open in Code" })
+              : Object.assign(make("p", "value path", source.file), {
+                  title: "Not changed in this stream, so it isn't in Code",
+                });
+            if (source.changed) value.addEventListener("click", () => openSourceInCode(source.file));
+            rows.push(row("Source", value));
+          }
+          box.replaceChildren(...rows);
+        }
+        /* The open component's props: as the repo defines them, and chosen to
+           preview. A change reloads its frame asking for them (componentAddress);
+           the example page applies them (the agent's brief). */
+        let propValues = {};
+        let propTyping = 0;
+        const PROP_ICONS = {
+          select: "M8 2.5 13.5 8 8 13.5 2.5 8z",
+          boolean: "M5.5 4.5h5a3.5 3.5 0 0 1 0 7h-5a3.5 3.5 0 0 1 0-7zM10.5 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z",
+          text: "M4 4.5h8M8 4.5v7.5",
+        };
+        function setProp(name, value, later = false) {
+          propValues = { ...propValues, [name]: value };
+          clearTimeout(propTyping);
+          if (later) {
+            propTyping = setTimeout(open, 300);
+            return;
+          }
+          drawProps();
+          open();
+        }
+        function closePropChoices() {
+          const list = $("prop-choices");
+          if (list.hidden) return;
+          list.hidden = true;
+          document.querySelector('#props .prop-menu[aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+        }
+        function openPropChoices(button, name, prop) {
+          const list = $("prop-choices");
+          if (!list.hidden && button.getAttribute("aria-expanded") === "true") return closePropChoices();
+          closePropChoices();
+          const value = propValues[name] ?? prop.default;
+          list.setAttribute("aria-label", name);
+          list.replaceChildren(
+            ...(prop.options ?? []).map((option) => {
+              const item = Object.assign(document.createElement("button"), { type: "button" });
+              item.setAttribute("role", "menuitemradio");
+              item.setAttribute("aria-checked", String(option === value));
+              item.append(picture("M3.5 8.5 6.5 11.5 12.5 4.5"), Object.assign(document.createElement("span"), { textContent: option }));
+              item.firstChild.setAttribute("class", "tick");
+              item.addEventListener("click", () => {
+                closePropChoices();
+                setProp(name, option);
+                button.focus();
+              });
+              return item;
+            }),
+          );
+          list.hidden = false;
+          button.setAttribute("aria-expanded", "true");
+          const at = button.getBoundingClientRect();
+          list.style.minWidth = `${at.width}px`;
+          const { offsetWidth: wide, offsetHeight: tall } = list;
+          list.style.left = `${Math.max(MARGIN, Math.min(at.left, innerWidth - wide - MARGIN))}px`;
+          list.style.top = `${at.bottom + tall + 6 > innerHeight ? at.top - tall - 6 : at.bottom + 6}px`;
+          (list.querySelector('[aria-checked="true"]') ?? list.firstChild)?.focus();
+        }
+        addEventListener("pointerdown", (event) => {
+          if (!event.target.closest?.("#prop-choices, #props .prop-menu")) closePropChoices();
+        });
+        $("prop-choices").addEventListener("keydown", (event) => {
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            const button = document.querySelector('#props .prop-menu[aria-expanded="true"]');
+            closePropChoices();
+            button?.focus();
+            return;
+          }
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          const items = [...$("prop-choices").children];
+          const next = items.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+          items[(next + items.length) % items.length]?.focus();
+        });
+        function drawProps() {
+          const box = $("props");
+          const entry = entryOf(component);
+          box.hidden = !entry;
+          if (!entry) return box.replaceChildren();
+          const make = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? "" });
+          const props = Object.entries(entry.props ?? {});
+          // The props it has: one row each, like a design tool's. Adding one comes later.
+          const title = make("h3", "props-title", "Properties");
+          const add = Object.assign(make("button", "props-add"), { type: "button", title: "Adding props is coming soon" });
+          add.setAttribute("aria-label", "Add a prop (coming soon)");
+          add.setAttribute("aria-disabled", "true");
+          add.append(picture("M8 3v10M3 8h10"));
+          title.append(add);
+          const defs = make("div", "prop-defs");
+          defs.append(
+            ...props.map(([name, prop]) => {
+              const row = make("div", "prop-def");
+              row.title = `${name}: ${propSummary(prop)}`;
+              row.append(picture(PROP_ICONS[prop.type] ?? PROP_ICONS.text), make("b", "", name), make("span", "", `· ${propSummary(prop)}`));
+              return row;
+            }),
+          );
+          if (!props.length) defs.append(make("p", "props-file", "No props of its own."));
+          const parts = [title, defs];
+          if (props.length) {
+            // Previewing: the value of each, on the component in the frame.
+            const preview = make("h3", "props-title", "Preview");
+            if (propsQuery(entry.props, propValues)) {
+              const reset = Object.assign(make("button", "props-reset", "Reset"), { type: "button", title: "Back to each default" });
+              reset.addEventListener("click", () => {
+                propValues = {};
+                drawProps();
+                open();
+              });
+              preview.append(reset);
+            }
+            const controls = make("div", "prop-controls");
+            for (const [name, prop] of props) {
+              const value = propValues[name] ?? prop.default;
+              const row = make("div", "prop-control");
+              row.append(make("span", "name", name));
+              const kind = propControl(prop);
+              if (kind === "segmented") {
+                const options = prop.options ?? [];
+                const seg = make("div", "seg");
+                seg.setAttribute("role", "radiogroup");
+                seg.setAttribute("aria-label", name);
+                seg.style.setProperty("--n", String(options.length));
+                seg.style.setProperty("--i", String(Math.max(0, options.indexOf(value))));
+                seg.append(make("span", "thumb"));
+                options.forEach((option, index) => {
+                  const choice = Object.assign(make("button", "", option), { type: "button", title: option });
+                  choice.setAttribute("role", "radio");
+                  choice.setAttribute("aria-checked", String(option === value));
+                  choice.tabIndex = option === value ? 0 : -1;
+                  choice.addEventListener("click", () => setProp(name, option));
+                  choice.addEventListener("keydown", (event) => {
+                    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+                    if (!step) return;
+                    event.preventDefault();
+                    const next = options[(index + step + options.length) % options.length];
+                    setProp(name, next);
+                    $("props").querySelector(`.seg[aria-label="${CSS.escape(name)}"] [aria-checked="true"]`)?.focus();
+                  });
+                  seg.append(choice);
+                });
+                row.append(seg);
+              } else if (kind === "menu") {
+                const button = Object.assign(make("button", "prop-menu"), { type: "button" });
+                button.setAttribute("aria-haspopup", "menu");
+                button.setAttribute("aria-expanded", "false");
+                button.setAttribute("aria-label", `${name}: ${value}`);
+                button.append(make("span", "", value), picture("M4.5 6.5 8 10l3.5-3.5"));
+                button.addEventListener("click", () => openPropChoices(button, name, prop));
+                row.append(button);
+              } else if (kind === "switch") {
+                const toggle = Object.assign(make("button", "switch"), { type: "button" });
+                toggle.setAttribute("role", "switch");
+                toggle.setAttribute("aria-checked", String(value === true));
+                toggle.setAttribute("aria-label", name);
+                toggle.addEventListener("click", () => setProp(name, value !== true));
+                row.append(toggle);
+              } else {
+                const field = make("div", "field");
+                const input = Object.assign(document.createElement("input"), { value: String(value ?? ""), spellcheck: false });
+                input.setAttribute("aria-label", name);
+                input.addEventListener("input", () => setProp(name, input.value, true));
+                field.append(input);
+                row.append(field);
+              }
+              controls.append(row);
+            }
+            parts.push(preview, controls);
+          }
+          parts.push(make("p", "props-file", entry.file ?? ""));
+          box.replaceChildren(...parts);
+        }
+        /** Selects the open component itself, so its layers show. */
+        const selectComponent = () => {
+          quietUntil = performance.now() + 1500; // the canvas's own selection: the view stays
+          ask({ type: "inspect", mark: "selected", selector: "[data-mergetray-layers]" });
+        };
+        /** Shows `name` in its own frame in place of the page, or with null, the page again. */
+        function showComponent(name) {
+          if (name === component) return;
+          component = name;
+          propValues = {}; // each opens at its defaults
+          closePropChoices();
+          document.body.classList.toggle("component", Boolean(component));
+          $("frame-name").hidden = !component;
+          $("frame-name").replaceChildren(...(component ? [picture(MAIN_COMPONENT), component] : []));
+          $("props").hidden = !component;
+          // Its layers show once it loads (see "ready").
+          if (component) $("layers-toggle").setAttribute("aria-expanded", "true");
+          // Nothing in it is selected yet.
+          $("what").replaceChildren(component ?? "Properties");
+          $("sections").hidden = true;
+          $("undo-all").hidden = true;
+          drawSystem();
+          drawProps();
+          drawScheme();
+          open();
+          draw();
+          showLayers();
+          fit();
+        }
+        $("system-toggle").addEventListener("click", () => {
+          systemChosen = true;
+          showSystem($("system-list").hidden);
+        });
+        $("pages-toggle").addEventListener("click", () => {
+          const open = $("pages").hidden;
+          $("pages").hidden = !open;
+          $("pages-toggle").setAttribute("aria-expanded", String(open));
+        });
+        $("layers-toggle").addEventListener("click", () => {
+          const open = $("layers-toggle").getAttribute("aria-expanded") !== "true";
+          $("layers-toggle").setAttribute("aria-expanded", String(open));
+          showLayers();
+        });
+        layers.addEventListener("click", (event) => {
+          const item = event.target.closest("button[data-component], button[data-route]");
+          if (!item) return;
+          if (item.dataset.component) return showComponent(item.dataset.component);
+          // A route: back from a component, and to that page.
+          const route = item.dataset.route;
+          if (!component && route === routeOf(state.page)) return;
+          state.page = route;
+          save();
+          if (component) showComponent(null);
+          else open();
+          drawSystem();
+        });
+        $("scheme").addEventListener("change", (event) => {
+          dark = event.target.value === "dark";
+          drawScheme();
+        });
+        // Tools: the side panels, both together, on or off.
+        $("toolbox").addEventListener("click", () => {
+          panels.toggle();
+          showLayers();
+        });
+        visit(state.page);
+        drawSystem();
+        readLibrary();
+        // What the repo has, found by MergeTray itself, ready by the time the empty state shows.
+        sniffRepo();
+        // An agent may already be writing it.
+        resumeProgress();
         amount.addEventListener("keydown", (event) => {
           if (event.key !== "Enter") return;
           event.preventDefault();
@@ -1605,7 +2815,7 @@
             tellFull();
             draw();
             save();
-            if (responsive()) return fit();
+            if (fills()) return fit();
             // Back from far down a long page, one screen of it may be out of sight.
             const [wide, tall] = size();
             const bottom = view.y + tall * view.zoom;
@@ -1618,7 +2828,7 @@
         menu($("size"), $("sizes"), (item) => setSize(item.dataset.size));
         const tools = menu($("tool"), $("tools"), (item) => pick(item.dataset.tool));
         addEventListener("resize", () => {
-          if (responsive()) draw();
+          if (fills()) draw();
           dock();
           if (left) putBack();
           else if (fitted) fit(false);
@@ -1638,6 +2848,7 @@
           pageOrigin = origin;
           if (data.type === "ready") {
             ready = true;
+            frame.classList.remove("waiting");
             edits.clear();
             if (using) ask({ type: "using", on: true });
             marks.over = marks.selected = null; // a new page
@@ -1649,17 +2860,30 @@
             code.tell();
             note("");
             tellFull();
+            if (component) {
+              ask({ type: "scheme", dark });
+              // Its root is selected for its layers, with Inspect only (panels.js).
+              if (selectsOnLoad({ tool, component })) selectComponent();
+            }
+            else if (libraryFailed) readLibrary(true);
           } else if (data.type === "location") {
-            state.page =
-              through && data.url.startsWith(`${through.port}/`)
-                ? through.page + data.url.slice(through.port.length)
-                : data.url;
+            if (component) return;
+            state.page = pageAddress(data.url);
+            visit(state.page);
             save();
+            drawSystem();
+            drawScreen();
+            readLibrary();
+          } else if (data.type === "title") {
+            if (component) return;
+            pages.titled(pageAddress(data.url), data.title);
+            drawSystem();
+            drawScreen();
           } else if (data.type === "height") {
             if (height === data.height) return;
             height = data.height;
             draw();
-            if (state.full && fitted) fit();
+            if (wholePage() && fitted) fit();
             // The page got shorter than where it was left.
             else if (left && view.y + size()[1] * view.zoom < 120) fit();
           } else if (data.type === "leave") leave();
@@ -1668,6 +2892,22 @@
           else if (data.type === "scrolled") pageScrolled = performance.now();
           else if (data.type === "zoom-key") loupe(data.on && tool === "navigate", data.out);
           else if (data.type === "pan") pan(data.x, data.y);
+          else if (data.type === "wheel-zoom" || data.type === "pinch") {
+            // A zoom over the page in Navigate, which its helper hands here
+            // (helper.js): around the same spot as on the canvas itself.
+            if (![data.x, data.y].every(Number.isFinite)) return;
+            const box = page.getBoundingClientRect();
+            const at = { x: box.x + data.x * view.zoom, y: box.y + data.y * view.zoom };
+            if (data.type === "pinch") {
+              if (data.phase === "start") pinch = view.zoom;
+              else if (Number.isFinite(data.scale)) zoomAt(at.x, at.y, pinch * data.scale);
+              return;
+            }
+            const { deltaY, deltaMode } = data;
+            if (!Number.isFinite(deltaY)) return;
+            const next = wheelZoom({ deltaY, deltaMode, ctrlKey: data.ctrlKey === true, metaKey: data.metaKey === true, zoom: view.zoom });
+            if (next !== null) zoomAt(at.x, at.y, next);
+          }
           else if (data.type === "zoom") zoomTo(data.to);
           else if (data.type === "mark" && data.mark in marks) {
             const same = marks[data.mark]?.id === data.box?.id && marks[data.mark]?.row === data.box?.row;
@@ -1676,7 +2916,8 @@
             if (data.mark === "over") lightRow();
             else if (!same) {
               drawTree(false);
-              reveal(data.box);
+              if (following()) followSelection();
+              else reveal(data.box);
             }
           } else if (data.type === "write") {
             const writes = edits.answer(data.edit, data.writes);
@@ -1688,11 +2929,17 @@
           }
           else if (data.type === "history") stepBack(data.way);
           else if (data.type === "properties") {
+            $("sections").hidden = !data.properties;
+            if (!data.properties) {
+              $("what").replaceChildren(component ?? "Properties");
+              $("undo-all").hidden = true;
+            }
             inspector.show(data.properties);
             code.about(data.properties?.id ?? null);
           } else if (data.type === "tree") {
             const opening = !shown;
             shown = data.rows;
+            if (shown) panels.selected();
             if (!shown) chosen = null;
             if (opening) {
               for (const row of drawn.values()) row.remove();
@@ -1708,6 +2955,7 @@
           }
         });
         page.addEventListener("load", () => {
+          frame.classList.remove("waiting"); // also for a page the helper isn't in
           setTimeout(() => {
             if (!ready) note(REFUSED);
           }, 1500);
@@ -1718,6 +2966,9 @@
           $("note").textContent = text;
           $("note").hidden = !text;
         }
+        /** The page's own address for one the frame reports, which may be through another port. */
+        const pageAddress = (url) =>
+          through && url.startsWith(`${through.port}/`) ? through.page + url.slice(through.port.length) : url;
         // A page on this Mac that refuses to be embedded comes through another
         // local port, which allows the canvas: { page, port } are the origins.
         let through = null;
@@ -1726,17 +2977,20 @@
         const STARTING = 60_000;
         function refused(url) {
           if (through && url.startsWith(`${through.port}/`)) return note(REFUSED);
+          if (component) return open(true);
           state.page = url;
+          visit(url);
           save();
           open(true);
         }
         async function open(retry = false) {
           const turn = ++opening;
           ready = false;
+          frame.classList.add("waiting");
           note("");
           let target = null;
           try {
-            target = new URL(state.page);
+            target = new URL(component ? componentAddress() : state.page);
           } catch {
             // Not an address; the note says so below.
           }
@@ -1776,10 +3030,16 @@
         addEventListener("hashchange", () => {
           const next = new URLSearchParams(location.hash.slice(1));
           state.page = next.get("page") ?? "";
+          visit(state.page);
+          drawSystem();
+          readLibrary();
           setViewport(next.get("viewport"));
+          if (component) return showComponent(null);
           open();
         });
 
+        // The panels start open, with the room between them for the page.
+        showLayers();
         // Start where it was left. Otherwise, with the page filling the window,
         // as it did a moment ago, then step back from it.
         if (responsive()) left = null;

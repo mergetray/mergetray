@@ -1210,6 +1210,18 @@ impl Core {
                 stream_id,
                 provider,
             } => self.set_up_preview(id, stream_id, provider),
+            Action::RestartPreview {
+                stream_id,
+                server_id,
+            } => self.restart_preview(id, stream_id, server_id),
+            Action::DetectDesignSystem {
+                stream_id,
+                provider,
+            } => self.detect_design_system(id, stream_id, provider),
+            Action::CreateDesignSystem {
+                stream_id,
+                provider,
+            } => self.create_design_system(id, stream_id, provider),
             Action::SavePreviewSetup { stream_id, setup } => match approval_tx {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),

@@ -19,7 +19,8 @@ use std::time::Duration;
 use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, Actor};
 use mergetray_core::error::{ApiError, ApiErrorKind};
-use mergetray_core::ids::StreamId;
+use mergetray_core::ids::{SessionId, StreamId};
+use mergetray_core::links::{OpenTarget, StreamTab};
 use mergetray_core::page_styles::{StyleChange, StyleEdit, StyleRule, WrittenStyles};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
@@ -28,6 +29,9 @@ use crate::commands::{ACTION_DISPATCHED, STREAM_FILES_CHANGED};
 
 const PAGE: &str = include_str!("../canvas/canvas.html");
 const EDITS: &str = include_str!("../canvas/edits.js");
+const PAGES: &str = include_str!("../canvas/pages.js");
+const PANELS: &str = include_str!("../canvas/panels.js");
+const SYSTEM: &str = include_str!("../canvas/system.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
@@ -51,6 +55,8 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEAD: u64 = 256 * 1024;
 /// One CSS rule and its changes.
 const MAX_STYLES: u64 = 1024 * 1024;
+/// A repository's design system, as its dev server describes it.
+const MAX_LIBRARY: u64 = 4 * 1024 * 1024;
 
 /// Says which pointer the canvas is showing (a CSS cursor name). The interface
 /// lies under the canvas and gets the same mouse moves, so it has to show the
@@ -71,6 +77,7 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
         return Ok(port);
     }
     let styles = app.clone();
+    let detecting = app.clone();
     let started = serve(
         move |cursor| {
             if let Err(error) = app.emit(CURSOR_EVENT, cursor) {
@@ -78,6 +85,7 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
             }
         },
         move |asked| write_styles(&styles, asked),
+        move |asked| detect_design_system(&detecting, asked),
     )
     .map_err(|error| ApiError::internal(format!("The canvas couldn't start: {error}")))?;
     *port = Some(started);
@@ -251,6 +259,105 @@ fn write_styles(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
     serde_json::to_string(&edit).map_err(|error| ApiError::internal(error.to_string()))
 }
 
+/// The canvas's design-system section, for the stream it shows: what the
+/// checkout has (no agent), the agent its button starts, which describes the
+/// components it has or writes a starter set, how that agent is getting on,
+/// and its session, to open in the window.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesignAsk {
+    stream_id: StreamId,
+    /// Required: some asks only read, others start an agent, so a body
+    /// without one is refused rather than taken as an agent start.
+    ask: DesignWork,
+    /// The session to open, for `open`.
+    #[serde(default)]
+    session_id: Option<SessionId>,
+    /// The file to open in Code, for `open`, from the repository's root.
+    #[serde(default)]
+    file: Option<String>,
+    /// The page's route, for `source`.
+    #[serde(default)]
+    route: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DesignWork {
+    Sniff,
+    Describe,
+    Create,
+    Progress,
+    Source,
+    Open,
+}
+
+fn detect_design_system(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
+    let asked: DesignAsk = serde_json::from_slice(asked).map_err(|error| ApiError {
+        kind: ApiErrorKind::Invalid,
+        ..ApiError::internal(format!(
+            "The canvas sent a request that can't be read: {error}"
+        ))
+    })?;
+    let core = app.state::<Arc<Core>>();
+    let action = match asked.ask {
+        DesignWork::Sniff => {
+            let found = core.design_sniff(asked.stream_id)?;
+            return serde_json::to_string(&found)
+                .map_err(|error| ApiError::internal(error.to_string()));
+        }
+        DesignWork::Progress => {
+            let progress = core.design_progress(asked.stream_id)?;
+            return serde_json::to_string(&progress)
+                .map_err(|error| ApiError::internal(error.to_string()));
+        }
+        DesignWork::Source => {
+            let route = asked
+                .route
+                .ok_or_else(|| ApiError::internal("No route to look up."))?;
+            let source = core.page_source(asked.stream_id, &route)?;
+            return serde_json::to_string(&source)
+                .map_err(|error| ApiError::internal(error.to_string()));
+        }
+        DesignWork::Open => {
+            // A file opens in Code; otherwise the session in Sessions.
+            let target = match (asked.file, asked.session_id) {
+                (Some(file), _) => OpenTarget::Stream {
+                    stream_id: asked.stream_id,
+                    tab: Some(StreamTab::Code),
+                    session_id: None,
+                    file: Some(file),
+                },
+                (None, Some(session_id)) => OpenTarget::Stream {
+                    stream_id: asked.stream_id,
+                    tab: None,
+                    session_id: Some(session_id),
+                    file: None,
+                },
+                (None, None) => return Err(ApiError::internal("Nothing to open.")),
+            };
+            let _opened = core.open_target(&target)?;
+            return Ok(String::new());
+        }
+        DesignWork::Describe => Action::DetectDesignSystem {
+            stream_id: asked.stream_id,
+            provider: None,
+        },
+        DesignWork::Create => Action::CreateDesignSystem {
+            stream_id: asked.stream_id,
+            provider: None,
+        },
+    };
+    let outcome = core.dispatch(Actor::Human, action);
+    if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
+        tracing::warn!(%error, "could not report a dispatched action");
+    }
+    let ActionOutcome::SessionStarted { session, .. } = outcome? else {
+        return Err(ApiError::internal("No agent session started."));
+    };
+    Ok(serde_json::json!({ "sessionId": session.id }).to_string())
+}
+
 fn edit_styles(core: &Core, action: Action) -> Result<StyleEdit, ApiError> {
     let ActionOutcome::PageStylesEdited { edit, .. } = core.dispatch(Actor::Human, action)? else {
         return Err(ApiError::internal("The styles weren't written."));
@@ -309,9 +416,10 @@ fn listen(
 fn serve(
     on_cursor: impl Fn(&str) + Clone + Send + 'static,
     on_styles: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
+    on_detect: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
 ) -> std::io::Result<u16> {
     let passing = Arc::new(Mutex::new(HashMap::new()));
-    listen(move |stream, port| answer(stream, port, &passing, &on_cursor, &on_styles))
+    listen(move |stream, port| answer(stream, port, &passing, &on_cursor, &on_styles, &on_detect))
 }
 
 /// The ports passing a page along, by the page's host name and port.
@@ -323,6 +431,7 @@ fn answer(
     passing: &Passing,
     on_cursor: &impl Fn(&str),
     on_styles: &impl Fn(&[u8]) -> Result<String, ApiError>,
+    on_detect: &impl Fn(&[u8]) -> Result<String, ApiError>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -347,7 +456,8 @@ fn answer(
         .filter(|_| keyed);
     let mut sent = Vec::new();
     let styles = request.starts_with("POST /styles ") && asked.is_some();
-    if styles {
+    let detect = request.starts_with("POST /design-system ") && asked.is_some();
+    if styles || detect {
         let length = head
             .iter()
             .find_map(|line| header(line, "content-length"))
@@ -360,10 +470,21 @@ fn answer(
             Ok(edit) => ("200 OK", edit),
             Err(error) => ("422 Unprocessable Content", error.message),
         }
+    } else if detect {
+        match on_detect(&sent) {
+            Ok(started) => ("200 OK", started),
+            Err(error) => ("422 Unprocessable Content", error.message),
+        }
     } else if path == "/" {
         ("200 OK", PAGE.to_owned())
     } else if path == "/edits.js" {
         ("200 OK", EDITS.to_owned())
+    } else if path == "/pages.js" {
+        ("200 OK", PAGES.to_owned())
+    } else if path == "/panels.js" {
+        ("200 OK", PANELS.to_owned())
+    } else if path == "/system.js" {
+        ("200 OK", SYSTEM.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
     } else if path == "/properties.css" {
@@ -378,6 +499,12 @@ fn answer(
             }
             Err(error) => ("502 Bad Gateway", error.to_string()),
         }
+    } else if path.starts_with("/library?") && asked.is_some() {
+        match library_of(path) {
+            Ok(Some(library)) => ("200 OK", library),
+            Ok(None) => ("404 Not Found", String::new()),
+            Err(error) => ("502 Bad Gateway", error.to_string()),
+        }
     } else if let Some(cursor) = path.strip_prefix("/cursor?").filter(|name| is_cursor(name))
         && asked.is_some()
     {
@@ -387,8 +514,11 @@ fn answer(
         ("404 Not Found", String::new())
     };
     let kind = match path {
-        "/edits.js" | "/properties.js" => "text/javascript",
+        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/properties.js" => {
+            "text/javascript"
+        }
         "/properties.css" => "text/css",
+        _ if path.starts_with("/library?") => "application/json",
         _ => "text/html",
     };
     let length = body.len();
@@ -411,28 +541,68 @@ fn is_cursor(name: &str) -> bool {
 /// The port to load a page through, or `None` to load it directly: it allows
 /// being framed, or it isn't a plain HTTP page on this Mac. `refused` means
 /// the canvas already tried and the page wouldn't load.
-fn way_in(
-    path: &str,
-    refused: bool,
-    canvas: u16,
-    passing: &Passing,
-) -> std::io::Result<Option<u16>> {
+/// The plain HTTP page on this Mac that `path` asks about in its `page`
+/// parameter, with its host and port.
+fn local_page(path: &str) -> Option<(Url, String, u16)> {
     let page = Url::parse("http://localhost")
         .and_then(|base| base.join(path))
         .ok()
         .and_then(|asked| {
             let (_, page) = asked.query_pairs().find(|(name, _)| name == "page")?;
             Url::parse(&page).ok()
-        });
-    let Some(page) = page.filter(|page| page.scheme() == "http") else {
-        return Ok(None);
-    };
-    let (Some(host), Some(port)) = (page.host_str(), page.port_or_known_default()) else {
-        return Ok(None);
-    };
+        })
+        .filter(|page| page.scheme() == "http")?;
+    let host = page.host_str()?.to_owned();
+    let port = page.port_or_known_default()?;
     if host != "localhost" && host != "127.0.0.1" && !host.ends_with(".localhost") {
+        return None;
+    }
+    Some((page, host, port))
+}
+
+/// Where a repository's dev server describes its design system: its
+/// components, their examples and their props (see `.mergetray/` in the repo).
+const LIBRARY_PATH: &str = "/mergetray/library.json";
+
+/// The design system the page's dev server describes, or `None` when it has
+/// none (the repo has no `.mergetray/`) or the page isn't on this Mac.
+fn library_of(path: &str) -> std::io::Result<Option<String>> {
+    let Some((_, host, port)) = local_page(path) else {
+        return Ok(None);
+    };
+    let mut server = connect(&host, port)?;
+    server.set_read_timeout(Some(PAGE_TIMEOUT))?;
+    server.set_write_timeout(Some(TIMEOUT))?;
+    // HTTP/1.0, so the answer comes whole rather than in chunks.
+    server.write_all(
+        format!(
+            "GET {LIBRARY_PATH} HTTP/1.0\r\nHost: {host}:{port}\r\nAccept: application/json\r\n\r\n"
+        )
+        .as_bytes(),
+    )?;
+    let mut reader = BufReader::new(server);
+    let head = read_head(&mut reader)?;
+    let found = head
+        .first()
+        .is_some_and(|status| String::from_utf8_lossy(status).split(' ').nth(1) == Some("200"));
+    if !found {
         return Ok(None);
     }
+    let mut body = Vec::new();
+    let _read = reader.take(MAX_LIBRARY).read_to_end(&mut body)?;
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn way_in(
+    path: &str,
+    refused: bool,
+    canvas: u16,
+    passing: &Passing,
+) -> std::io::Result<Option<u16>> {
+    let Some((page, host, port)) = local_page(path) else {
+        return Ok(None);
+    };
+    let host = host.as_str();
     if !refused && !refuses_framing(&page, host, port)? {
         return Ok(None);
     }
@@ -647,12 +817,16 @@ mod tests {
     use mergetray_core::tools::env::{PathSource, ToolPaths};
 
     use super::{
-        Action, ActionOutcome, Actor, CANVAS_KEY, CANVAS_PORT, Core, KEY, StreamId, TIMEOUT, Turns,
-        edit_styles, head_for_canvas, helper_for, in_turn, serve,
+        Action, ActionOutcome, Actor, CANVAS_KEY, CANVAS_PORT, Core, DesignAsk, DesignWork, KEY,
+        StreamId, TIMEOUT, Turns, edit_styles, head_for_canvas, helper_for, in_turn, serve,
     };
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to write"))
+    }
+
+    fn no_detect(_: &[u8]) -> Result<String, ApiError> {
+        Err(ApiError::internal("nothing to detect"))
     }
 
     fn get(port: u16, path: &str) -> String {
@@ -686,7 +860,7 @@ mod tests {
         assert!(key.len() >= 32, "{key}");
         // Anyone on this Mac can read the canvas page, so it doesn't carry
         // the key: the helper hands it to the canvas in the preview view.
-        let port = serve(|_| (), no_styles).unwrap();
+        let port = serve(|_| (), no_styles, no_detect).unwrap();
         let page = get(port, "/");
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
         assert!(!page.contains(&key), "{page}");
@@ -694,7 +868,7 @@ mod tests {
 
     #[test]
     fn serves_the_canvas_and_nothing_else() {
-        let port = serve(|_| (), no_styles).unwrap();
+        let port = serve(|_| (), no_styles, no_detect).unwrap();
         // An idle connection, as browsers open, doesn't hold up the page.
         let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let page = get(port, "/");
@@ -704,6 +878,9 @@ mod tests {
         for (path, kind) in [
             ("/properties.js", "text/javascript"),
             ("/edits.js", "text/javascript"),
+            ("/pages.js", "text/javascript"),
+            ("/panels.js", "text/javascript"),
+            ("/system.js", "text/javascript"),
             ("/properties.css", "text/css"),
         ] {
             assert!(page.contains(path), "{path}");
@@ -751,9 +928,47 @@ mod tests {
     }
 
     #[test]
+    fn the_canvas_reads_the_repos_design_system_from_its_dev_server() {
+        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
+        let library = |page: u16, header: &str| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
+            let request = format!(
+                "GET /library?page=http%3A%2F%2Flocalhost%3A{page}%2Fteam HTTP/1.1\r\nHost: localhost\r\n{header}\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _read = stream.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        // The dev server echoes the request: the canvas asks for the library
+        // at the page's own site, whatever page is open.
+        let set_up = dev_server("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n");
+        let answer = library(set_up, &asked("1"));
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert!(
+            answer.contains("Content-Type: application/json"),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("GET /mergetray/library.json HTTP/1.0\r\n"),
+            "{answer}"
+        );
+        // A repo without `.mergetray/` has none.
+        let not_set_up = dev_server("HTTP/1.0 404 Not Found\r\n");
+        assert!(library(not_set_up, &asked("1")).starts_with("HTTP/1.1 404 "));
+        // Only the canvas may ask.
+        assert!(library(set_up, "").starts_with("HTTP/1.1 404 "));
+        assert!(library(set_up, "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
+    }
+
+    #[test]
     fn a_page_that_allows_framing_is_opened_directly() {
         let page = dev_server("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n");
-        let answer = open(serve(|_| (), no_styles).unwrap(), page, &asked("1"));
+        let answer = open(
+            serve(|_| (), no_styles, no_detect).unwrap(),
+            page,
+            &asked("1"),
+        );
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert!(answer.ends_with("\r\n\r\n"), "{answer}");
     }
@@ -763,7 +978,7 @@ mod tests {
         let page = dev_server(
             "HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'\r\n",
         );
-        let canvas = serve(|_| (), no_styles).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
         let answer = open(canvas, page, &asked("1"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
         let shown = get(through, "/team?x=1");
@@ -783,7 +998,7 @@ mod tests {
     fn a_page_the_canvas_found_refused_is_passed_through_without_asking_it() {
         // A redirect may not carry the rule that the page it leads to does.
         let page = dev_server("HTTP/1.1 302 Found\r\nLocation: /in\r\n");
-        let canvas = serve(|_| (), no_styles).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
         assert!(open(canvas, page, &asked("1")).ends_with("\r\n\r\n"));
         let answer = open(canvas, page, &asked("refused"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
@@ -793,7 +1008,7 @@ mod tests {
     #[test]
     fn other_sites_cannot_ask_and_a_server_not_listening_yet_can_be_asked_again() {
         let page = dev_server("HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n");
-        let canvas = serve(|_| (), no_styles).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
         assert!(open(canvas, page, "").starts_with("HTTP/1.1 404 "));
         // Nor can anything else on this Mac without the key.
         assert!(open(canvas, page, "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
@@ -836,6 +1051,60 @@ mod tests {
     }
 
     #[test]
+    fn only_the_canvas_can_ask_to_detect_the_design_system() {
+        let canvas = serve(
+            |_| (),
+            no_styles,
+            |asked| match asked {
+                br#"{"streamId":"s","ask":"describe"}"# => {
+                    Ok(r#"{"sessionId":"started"}"#.to_owned())
+                }
+                _ => Err(ApiError::internal("The stream has no repository.")),
+            },
+        )
+        .unwrap();
+        let send = |header: &str, body: &str| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
+            let length = body.len();
+            let request = format!(
+                "POST /design-system HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n{header}\r\n{body}"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _read = stream.read_to_string(&mut answer).unwrap_or_default();
+            answer
+        };
+        let body = r#"{"streamId":"s","ask":"describe"}"#;
+        assert!(send("", body).starts_with("HTTP/1.1 404 "));
+        assert!(send("X-Canvas: 1\r\n", body).starts_with("HTTP/1.1 404 "));
+        let started = send(&asked("1"), body);
+        assert!(started.starts_with("HTTP/1.1 200 OK\r\n"), "{started}");
+        assert!(started.ends_with(r#"{"sessionId":"started"}"#), "{started}");
+        // A refusal says why, as the core put it.
+        let refused = send(&asked("1"), "{}");
+        assert!(refused.starts_with("HTTP/1.1 422 "), "{refused}");
+        assert!(
+            refused.ends_with("The stream has no repository."),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_design_system_ask_must_say_what_it_is() {
+        // A real stream, so only `ask` decides: without it, nothing is taken
+        // as an agent start.
+        let stream = StreamId::generate();
+        let without = format!(r#"{{"streamId":"{stream}"}}"#);
+        let error = serde_json::from_slice::<DesignAsk>(without.as_bytes())
+            .err()
+            .map_or_default(|error| error.to_string());
+        assert!(error.contains("missing field `ask`"), "{error}");
+        let with = format!(r#"{{"streamId":"{stream}","ask":"progress"}}"#);
+        let asked: DesignAsk = serde_json::from_slice(with.as_bytes()).unwrap();
+        assert!(matches!(asked.ask, DesignWork::Progress));
+    }
+
+    #[test]
     fn only_the_canvas_can_send_styles() {
         let canvas = serve(
             |_| (),
@@ -843,6 +1112,7 @@ mod tests {
                 b"fine" => Ok("written".to_owned()),
                 _ => Err(ApiError::internal("not written")),
             },
+            no_detect,
         )
         .unwrap();
         let send = |header: &str, body: &str| {
@@ -1035,6 +1305,7 @@ mod tests {
         let canvas = serve(
             move |cursor| said.send(cursor.to_owned()).unwrap(),
             no_styles,
+            no_detect,
         )
         .unwrap();
         let say = |cursor: &str, header: &str| {

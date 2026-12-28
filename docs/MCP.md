@@ -107,6 +107,14 @@ destructive and open-world hints describe tools to clients and grant no rights.
   including the screen size in points. Input dispatches `Action::SimulatorInput`
   (agents may target only their own stream), which runs AXe; the action log keeps
   typed text as its length only.
+- `restart_preview` dispatches `Action::RestartPreview` on the caller's own
+  stream (agents may target only their own stream; automation may too), which
+  stops and starts again the servers it runs, or the one given by `serverId`.
+  It then waits up to two minutes for each to print its address and returns
+  `servers` (`serverId`, `name`, `state`, `url` or `simulator`). Agents writing a
+  design system use it to check new routes instead of starting their own dev
+  server; the workflow runner also restarts the stream's servers once such a
+  session stops working.
 - `resolve_stream` requests Done on the caller's stream. Pending input, other
   active sessions and required open children can block it. It leaves the
   session and workflow running. `set_stream_attention` exposes active/reopen,

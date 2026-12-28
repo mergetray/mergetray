@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use mergetray_core::error::{ApiError, ApiErrorKind};
 use serde::Deserialize;
-use tauri::webview::{NewWindowResponse, PermissionKind, PermissionResponse, WebviewBuilder};
+use tauri::webview::{
+    Color, NewWindowResponse, PermissionKind, PermissionResponse, WebviewBuilder,
+};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewUrl, Window};
 
 /// The one preview view; only one stream's tab shows at a time.
@@ -65,7 +67,11 @@ pub(crate) async fn preview_view_open(
             .get_window(MAIN_WINDOW)
             .ok_or_else(|| ApiError::internal("The main window isn't open."))?;
         let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(url))
-            .initialization_script_for_all_frames(crate::preview_canvas::helper()?);
+            .initialization_script_for_all_frames(crate::preview_canvas::helper()?)
+            // No white of its own before the canvas paints: on macOS this stops
+            // WKWebView drawing its default background, so the Design tab's
+            // surface beneath shows through, light or dark as the app is.
+            .background_color(Color(0, 0, 0, 0));
         // Keep preview storage isolated from the main app's default webview data store.
         // `profile_identifier` requires macOS 14+ (WKWebsiteDataStore.dataStoreForIdentifier);
         // fall back to an ephemeral non-persistent store rather than wry's default-store fallback.

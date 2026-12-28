@@ -20,4 +20,8 @@ tab: StreamTab | null,
 /**
  * A session to show in Sessions.
  */
-sessionId: SessionId | null, } | { "kind": "overview", mode: OverviewMode | null, } | { "kind": "metrics" } | { "kind": "automations", tab: AutomationsTab | null, } | { "kind": "workflow", workflowId: WorkflowId, } | { "kind": "settings", section: SettingsSection | null, };
+sessionId: SessionId | null, 
+/**
+ * A file to show in Code, from the repository's root.
+ */
+file?: string, } | { "kind": "overview", mode: OverviewMode | null, } | { "kind": "metrics" } | { "kind": "automations", tab: AutomationsTab | null, } | { "kind": "workflow", workflowId: WorkflowId, } | { "kind": "settings", section: SettingsSection | null, };

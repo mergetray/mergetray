@@ -10,7 +10,13 @@ import type { AutomateTab } from "./workflow/automate";
 
 /** Where links, notifications, the menu, and the Oracle take the window. */
 export type OpenedView =
-  | { kind: "stream"; id: StreamId; tab: StreamTab | null; sessionId: SessionId | null }
+  | {
+      kind: "stream";
+      id: StreamId;
+      tab: StreamTab | null;
+      sessionId: SessionId | null;
+      file?: string;
+    }
   | { kind: "home"; mode?: OverviewMode }
   | { kind: "metrics" }
   | { kind: "automations"; tab?: AutomateTab }
@@ -28,7 +34,13 @@ const OVERVIEW: Record<TargetOverviewMode, OverviewMode> = {
 export function openedView(target: OpenTarget): OpenedView {
   switch (target.kind) {
     case "stream":
-      return { kind: "stream", id: target.streamId, tab: target.tab, sessionId: target.sessionId };
+      return {
+        kind: "stream",
+        id: target.streamId,
+        tab: target.tab,
+        sessionId: target.sessionId,
+        ...(target.file === undefined ? {} : { file: target.file }),
+      };
     case "overview": {
       const mode = target.mode === null ? "inbox" : OVERVIEW[target.mode];
       return mode === "inbox" ? { kind: "home" } : { kind: "home", mode };

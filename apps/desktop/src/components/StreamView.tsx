@@ -112,6 +112,8 @@ export interface StreamOpening {
   streamId: StreamId;
   tab: StreamTab | null;
   sessionId: SessionId | null;
+  /** A file to show in Code, from the repository's root. */
+  file: string | null;
   seq: number;
 }
 
@@ -458,7 +460,11 @@ function StreamViewContent({
   };
   // A link or the Oracle asked for a tool or session: show it once the dock is ready.
   const openRequested = useEffectEvent((request: StreamOpening) => {
-    if (request.sessionId !== null) {
+    if (request.file !== null) {
+      // A file shows in Code, its card open (as from a session's files).
+      showCode();
+      requestCodeFile(request.file);
+    } else if (request.sessionId !== null) {
       showSessions();
       setSelectedSession({ kind: "session", id: request.sessionId });
     } else if (request.tab === "sessions") showSessions();

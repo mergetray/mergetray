@@ -216,6 +216,21 @@ struct Registry {
     claimed: HashSet<(StreamId, Option<ServerId>)>,
     /// The latest setup session for each repository, this run.
     setups: HashMap<RepositoryId, Setup>,
+    /// Sessions writing a stream's design system, this run: when one stops
+    /// working, the stream's servers restart to serve what it wrote.
+    designing: HashMap<SessionId, StreamId>,
+    /// The latest design-system session for each stream, this run, and
+    /// whether it writes a starter set: the canvas shows its progress.
+    design_latest: HashMap<StreamId, (SessionId, bool)>,
+}
+
+/// A stream's latest design-system session, as the canvas follows it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DesignWork {
+    pub session_id: SessionId,
+    pub creating: bool,
+    /// The stream's servers are yet to restart for it.
+    pub restart_pending: bool,
 }
 
 /// Which terminal serves each stream's servers.
@@ -1003,6 +1018,102 @@ impl Core {
             ),
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Stops the servers the stream runs, or one of them, and starts each
+    /// again. Refused when none is running.
+    pub(crate) fn restart_preview(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        server_id: Option<ServerId>,
+    ) -> Result<ActionOutcome, CoreError> {
+        let running: Vec<ServerId> = self
+            .owned_previews(stream_id, server_id)?
+            .into_iter()
+            .map(|owned| owned.server_id)
+            .collect();
+        if running.is_empty() {
+            return Err(CoreError::invalid(
+                "No server is running in this stream to restart.",
+            ));
+        }
+        {
+            let _claim = self.claim_preview_operation(stream_id, server_id)?;
+            self.tear_down_preview(id, stream_id, server_id)?;
+        }
+        let mut outcome = None;
+        for server in running {
+            outcome = Some(self.start_preview(id, stream_id, server, (24, 100))?);
+        }
+        outcome.ok_or_else(|| CoreError::invalid("No server is running in this stream to restart."))
+    }
+
+    /// Remembers a session that writes the stream's design system.
+    pub(crate) fn register_design_work(
+        &self,
+        session_id: SessionId,
+        stream_id: StreamId,
+        creating: bool,
+    ) -> Result<(), CoreError> {
+        let mut registry = self.previews.lock()?;
+        let _previous = registry.designing.insert(session_id, stream_id);
+        let _previous = registry
+            .design_latest
+            .insert(stream_id, (session_id, creating));
+        Ok(())
+    }
+
+    /// The stream's latest design-system session this run, if any.
+    pub(crate) fn design_work(&self, stream_id: StreamId) -> Result<Option<DesignWork>, CoreError> {
+        let registry = self.previews.lock()?;
+        Ok(registry
+            .design_latest
+            .get(&stream_id)
+            .map(|&(session_id, creating)| DesignWork {
+                session_id,
+                creating,
+                restart_pending: registry.designing.contains_key(&session_id),
+            }))
+    }
+
+    /// Restarts the servers of streams whose design-system session has
+    /// stopped working, once each: a running dev server can miss the files
+    /// it wrote, and the Design canvas reads them from that server.
+    pub(crate) fn restart_after_design_work(&self) -> Result<(), CoreError> {
+        let watched: Vec<(SessionId, StreamId)> = self
+            .previews
+            .lock()?
+            .designing
+            .iter()
+            .map(|(session, stream)| (*session, *stream))
+            .collect();
+        for (session_id, stream_id) in watched {
+            let session = crate::sessions::store::load_session(&*self.lock()?, session_id)?;
+            if session
+                .is_some_and(|session| session.ended_at.is_none() && session.state.is_active())
+            {
+                continue;
+            }
+            let _done = self.previews.lock()?.designing.remove(&session_id);
+            // Nothing running is nothing to refresh, and no refused action to log.
+            if self.owned_previews(stream_id, None)?.is_empty() {
+                continue;
+            }
+            match self.dispatch(
+                Actor::Automation,
+                Action::RestartPreview {
+                    stream_id,
+                    server_id: None,
+                },
+            ) {
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%stream_id, %error, "couldn't restart the preview after design work");
+                }
+            }
+        }
         Ok(())
     }
 

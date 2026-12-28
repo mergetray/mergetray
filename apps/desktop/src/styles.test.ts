@@ -282,3 +282,23 @@ describe("styles.css design-system invariants", () => {
     expect(findUnlayeredBareElementResets("@keyframes pulse { from { opacity: 0; } }")).toEqual([]);
   });
 });
+
+describe("the Design tab's page frame before its page paints", () => {
+  const css = stripComments(stylesCss);
+  const rule = (selector: string) =>
+    new RegExp(`(^|\\n)${selector.replace(/[.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(
+      css,
+    )?.[2] ?? "";
+
+  // White under a loaded page without a background of its own, as in a browser.
+  it("is white under a loaded page", () => {
+    expect(rule(".design-frame")).toMatch(/background: white/);
+  });
+
+  // The app's surface until it loads, so dark mode doesn't flash white, and a
+  // light frame document, so an empty one is see-through rather than opaque white.
+  it("is the app's surface until the page loads, and see-through while empty", () => {
+    expect(rule(".design-frame:not([data-loaded])")).toMatch(/background: var\(--surface\)/);
+    expect(rule(".design-frame")).toMatch(/color-scheme: light/);
+  });
+});
