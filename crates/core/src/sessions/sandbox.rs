@@ -525,6 +525,7 @@ fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::tools::process::{CommandOutput, Invocation};
 
     struct Fixture {
@@ -783,6 +784,9 @@ mod tests {
         }
     }
 
+    /// `wrap` starts `/bin/zsh`, which only macOS is sure to have; the
+    /// sandbox exists only there.
+    #[cfg(target_os = "macos")]
     #[test]
     fn wrap_quotes_each_argument_as_one() {
         let fixture = fixture();
