@@ -1239,6 +1239,7 @@ fn the_preview_restarts_when_a_design_system_agent_finishes() {
         .dispatch(Action::DetectDesignSystem {
             stream_id: stream,
             provider: Some(SessionProvider::Codex),
+            packages: Vec::new(),
         })
         .unwrap()
     else {
@@ -1404,6 +1405,7 @@ fn the_refresh_after_design_work_waits_out_another_preview_operation() {
         .dispatch(Action::DetectDesignSystem {
             stream_id: stream,
             provider: Some(SessionProvider::Codex),
+            packages: Vec::new(),
         })
         .unwrap()
     else {

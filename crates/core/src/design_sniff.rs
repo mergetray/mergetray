@@ -2,9 +2,10 @@
 //! built with, and whether it already has UI components to bring into the
 //! Design canvas. Table-driven per stack, so adding one is a row.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What a checkout looks like for the Design canvas's design system.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -25,6 +26,34 @@ pub struct DesignSniff {
     pub shadcn: bool,
     /// It already describes its design system in `.mergetray/`.
     pub described: bool,
+    /// In a monorepo, the workspace packages with a recognized UI stack.
+    /// Empty for single-package repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<SniffedPackage>,
+}
+
+/// A workspace package in a monorepo that has a recognized UI stack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SniffedPackage {
+    /// Path from the repository root, using `/` (such as `packages/components`).
+    pub path: String,
+    /// The package's recognized stack (`Next.js`, `React`, etc.).
+    pub stack: String,
+    /// How many components it has.
+    pub count: u32,
+    /// A few of their names, the likeliest building blocks first.
+    pub names: Vec<String>,
+    /// Every one in this package, by its folder, capped at `MOST_LISTED`.
+    pub components: Vec<SniffedComponent>,
+    /// Storybook stories in this package.
+    pub stories: u32,
+    /// This package has a `components.json`.
+    pub shadcn: bool,
+    /// This package already describes its design system in `.mergetray/`.
+    pub described: bool,
+    /// Whether this path looks like a shared components package (default scope).
+    pub shared: bool,
 }
 
 /// A component found in the checkout, and the folder it's in (`ui`).
@@ -158,9 +187,27 @@ const MOST_NAMES: usize = 6;
 const MOST_LISTED: usize = 500;
 
 pub(crate) fn sniff(root: &Path) -> DesignSniff {
+    let workspaces = workspace_dirs(root);
+    if !workspaces.is_empty()
+        && let Some(found) = sniff_workspace(root, &workspaces)
+    {
+        return found;
+    }
     let Some(stack) = stack_of(root) else {
         return DesignSniff::default();
     };
+    let mut found = sniff_dir(root, stack);
+    if !workspaces.is_empty() {
+        found.shadcn |= workspaces
+            .iter()
+            .any(|(_, dir)| dir.join("components.json").is_file());
+        found.described |= workspaces.iter().any(|(_, dir)| has_mergetray(dir));
+    }
+    found
+}
+
+/// Sniffs a single directory whose UI `stack` is already known.
+fn sniff_dir(root: &Path, stack: &'static Stack) -> DesignSniff {
     let mut files = Vec::new();
     walk(root, 0, &mut files);
     let mut stories = 0_u32;
@@ -220,15 +267,235 @@ pub(crate) fn sniff(root: &Path) -> DesignSniff {
         components,
         stories,
         shadcn: root.join("components.json").is_file(),
-        described: ["library.ts", "library.js"]
-            .iter()
-            .any(|file| root.join(".mergetray").join(file).is_file()),
+        described: has_mergetray(root),
+        packages: Vec::new(),
     }
+}
+
+/// Sniffs every workspace package with a recognized UI stack, returning `None`
+/// when none of the workspace packages has one.
+fn sniff_workspace(root: &Path, workspaces: &[(String, PathBuf)]) -> Option<DesignSniff> {
+    let mut packages = Vec::new();
+    let mut best_stack: Option<(usize, &'static str)> = None;
+    for (rel_path, dir) in workspaces {
+        let Some(stack) = stack_of(dir) else {
+            continue;
+        };
+        let rank = stack_rank(stack.name);
+        if best_stack.is_none_or(|(best, _)| rank < best) {
+            best_stack = Some((rank, stack.name));
+        }
+        let found = sniff_dir(dir, stack);
+        packages.push(SniffedPackage {
+            shared: is_shared_components_package(rel_path),
+            path: rel_path.clone(),
+            stack: stack.name.to_owned(),
+            count: found.count,
+            names: found.names,
+            components: found.components,
+            stories: found.stories,
+            shadcn: found.shadcn,
+            described: found.described,
+        });
+    }
+    let (_, stack) = best_stack?;
+    // Shared component packages first, then by relative path.
+    packages.sort_by(|a, b| b.shared.cmp(&a.shared).then_with(|| a.path.cmp(&b.path)));
+    let mut count = 0_u32;
+    let mut stories = 0_u32;
+    let mut names = Vec::new();
+    let mut components: Vec<SniffedComponent> = Vec::new();
+    for pkg in &packages {
+        count = count.saturating_add(pkg.count);
+        stories = stories.saturating_add(pkg.stories);
+        for name in &pkg.names {
+            if names.len() < MOST_NAMES && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        for component in &pkg.components {
+            if components.len() < MOST_LISTED && !components.contains(component) {
+                components.push(component.clone());
+            }
+        }
+    }
+    let shadcn = root.join("components.json").is_file()
+        || workspaces
+            .iter()
+            .any(|(_, dir)| dir.join("components.json").is_file());
+    let described = has_mergetray(root) || workspaces.iter().any(|(_, dir)| has_mergetray(dir));
+    Some(DesignSniff {
+        stack: Some(stack.to_owned()),
+        count,
+        names,
+        components,
+        stories,
+        shadcn,
+        described,
+        packages,
+    })
+}
+
+fn has_mergetray(dir: &Path) -> bool {
+    ["library.ts", "library.js"]
+        .iter()
+        .any(|file| dir.join(".mergetray").join(file).is_file())
+}
+
+fn stack_rank(name: &str) -> usize {
+    STACKS
+        .iter()
+        .position(|stack| stack.name == name)
+        .unwrap_or(usize::MAX)
+}
+
+/// Whether a workspace package path looks like a shared components package
+/// (`packages/components`, `packages/ui`, `libs/design-system`) rather than an
+/// app (`apps/next`).
+fn is_shared_components_package(rel_path: &str) -> bool {
+    let first = rel_path.split('/').next().unwrap_or_default();
+    if matches!(
+        first.to_ascii_lowercase().as_str(),
+        "app" | "apps" | "examples" | "docs"
+    ) {
+        return false;
+    }
+    let last = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        last.as_str(),
+        "components"
+            | "ui"
+            | "design-system"
+            | "design_system"
+            | "primitives"
+            | "component-library"
+            | "ui-kit"
+            | "uikit"
+    ) || last.ends_with("-ui")
+        || last.ends_with("_ui")
+        || last.ends_with("-components")
+        || last.ends_with("_components")
+        || last.ends_with("-design-system")
+}
+
+#[derive(Deserialize)]
+struct PnpmWorkspace {
+    #[serde(default)]
+    packages: Vec<String>,
+}
+
+/// Workspace glob patterns from `pnpm-workspace.yaml` or root `package.json`.
+fn workspace_patterns(root: &Path) -> Vec<String> {
+    if let Ok(text) = std::fs::read_to_string(root.join("pnpm-workspace.yaml"))
+        && let Ok(parsed) = serde_yaml_ng::from_str::<PnpmWorkspace>(&text)
+        && !parsed.packages.is_empty()
+    {
+        return parsed.packages;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+        return Vec::new();
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let list = match manifest.get("workspaces") {
+        Some(serde_json::Value::Array(items)) => Some(items),
+        Some(serde_json::Value::Object(map)) => {
+            map.get("packages").and_then(serde_json::Value::as_array)
+        }
+        _ => None,
+    };
+    list.map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
+/// Normalizes a workspace glob pattern relative to the repo root, returning
+/// `None` if it is empty or tries to escape the repository.
+fn clean_pattern(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.split('/').any(|part| part == "..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Resolves workspace package directories declared in `pnpm-workspace.yaml` or
+/// `package.json#workspaces`, returning `(posix_relative_path, path)` pairs.
+fn workspace_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let raw = workspace_patterns(root);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let Some(root_str) = root.to_str() else {
+        return Vec::new();
+    };
+    let escaped_root = glob::Pattern::escape(root_str);
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for entry in &raw {
+        if let Some(negated) = entry.trim().strip_prefix('!') {
+            if let Some(pattern) = clean_pattern(negated)
+                && let Ok(compiled) = glob::Pattern::new(pattern)
+            {
+                excludes.push(compiled);
+            }
+        } else if let Some(pattern) = clean_pattern(entry) {
+            includes.push(pattern);
+        }
+    }
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for pattern in includes {
+        let full = format!("{escaped_root}/{pattern}");
+        let Ok(paths) = glob::glob(&full) else {
+            continue;
+        };
+        for path in paths.flatten() {
+            if !path.is_dir() || path == root {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let parts: Option<Vec<&str>> = relative.iter().map(|part| part.to_str()).collect();
+            let Some(parts) = parts else {
+                continue;
+            };
+            if parts.is_empty()
+                || parts
+                    .iter()
+                    .any(|part| part.starts_with('.') || SKIPPED.contains(part))
+            {
+                continue;
+            }
+            let rel_posix = parts.join("/");
+            if excludes.iter().any(|rule| rule.matches(&rel_posix)) {
+                continue;
+            }
+            let _prev = found.insert(rel_posix, path);
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// The checkout's stack by name (`Next.js`), when one is recognized.
 pub(crate) fn stack_name(root: &Path) -> Option<&'static str> {
-    stack_of(root).map(|stack| stack.name)
+    if let Some(stack) = stack_of(root) {
+        return Some(stack.name);
+    }
+    workspace_dirs(root)
+        .iter()
+        .filter_map(|(_, dir)| stack_of(dir))
+        .min_by_key(|stack| stack_rank(stack.name))
+        .map(|stack| stack.name)
 }
 
 /// The checkout's stack: the first row whose package or file it has.
@@ -262,7 +529,7 @@ fn stack_of(root: &Path) -> Option<&'static Stack> {
 }
 
 /// Every file under `dir`, skipping dependencies, builds and hidden folders.
-pub(crate) fn walk(dir: &Path, depth: u32, files: &mut Vec<std::path::PathBuf>) {
+pub(crate) fn walk(dir: &Path, depth: u32, files: &mut Vec<PathBuf>) {
     if depth > 12 || files.len() >= MOST_FILES {
         return;
     }
@@ -503,6 +770,7 @@ mod tests {
         assert_eq!(found.stories, 1);
         assert!(found.shadcn);
         assert!(!found.described);
+        assert!(found.packages.is_empty());
     }
 
     #[test]
@@ -686,6 +954,173 @@ mod tests {
         assert!(sniff(&described).described);
         let unknown = checkout("unknown", &[("README.md", "# Notes")]);
         assert_eq!(sniff(&unknown), DesignSniff::default());
+    }
+
+    #[test]
+    fn a_pnpm_workspace_monorepo_groups_components_by_package_with_shared_first() {
+        let root = checkout(
+            "pnpm-monorepo",
+            &[
+                ("package.json", r#"{"name":"acme","private":true}"#),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages:\n  - \"apps/*\"\n  - \"packages/*\"\n  - \"!packages/ignored\"\n",
+                ),
+                (
+                    "packages/components/package.json",
+                    r#"{"name":"@acme/components","peerDependencies":{"react":"^19.0.0"}}"#,
+                ),
+                (
+                    "packages/components/lib/components/Button.tsx",
+                    "export function Button() {}",
+                ),
+                (
+                    "packages/components/lib/components/Card.tsx",
+                    "export function Card() {}",
+                ),
+                ("packages/components/lib/components/Card.test.tsx", "test()"),
+                (
+                    "apps/next/package.json",
+                    r#"{"name":"next-app","dependencies":{"next":"16","react":"19"}}"#,
+                ),
+                ("apps/next/components.json", "{}"),
+                (
+                    "apps/next/.mergetray/library.ts",
+                    "export const library = []",
+                ),
+                (
+                    "apps/next/src/components/Hero.tsx",
+                    "export function Hero() {}",
+                ),
+                (
+                    "apps/next/src/components/Pricing.tsx",
+                    "export function Pricing() {}",
+                ),
+                (
+                    "apps/legacy/package.json",
+                    r#"{"name":"legacy","dependencies":{"react":"19"}}"#,
+                ),
+                (
+                    "apps/legacy/src/components/OldModal.tsx",
+                    "export function OldModal() {}",
+                ),
+                (
+                    "packages/utils/package.json",
+                    r#"{"name":"@acme/utils","dependencies":{"zod":"3"}}"#,
+                ),
+                ("packages/utils/src/format.ts", "export const x = 1"),
+                (
+                    "packages/ignored/package.json",
+                    r#"{"name":"@acme/ignored","dependencies":{"react":"19"}}"#,
+                ),
+                (
+                    "packages/ignored/src/components/Skip.tsx",
+                    "export function Skip() {}",
+                ),
+            ],
+        );
+
+        let found = sniff(&root);
+        assert_eq!(found.stack.as_deref(), Some("Next.js"));
+        assert_eq!(found.count, 5);
+        assert!(found.described);
+        assert!(found.shadcn);
+        let paths: Vec<(&str, &str, u32, bool)> = found
+            .packages
+            .iter()
+            .map(|pkg| (pkg.path.as_str(), pkg.stack.as_str(), pkg.count, pkg.shared))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("packages/components", "React", 2, true),
+                ("apps/legacy", "React", 1, false),
+                ("apps/next", "Next.js", 2, false),
+            ]
+        );
+        assert!(!found.packages[0].described);
+        assert!(found.packages[2].described);
+        assert!(found.packages[2].shadcn);
+    }
+
+    #[test]
+    fn a_package_json_workspaces_monorepo_resolves_array_and_object_formats() {
+        let array_repo = checkout(
+            "npm-workspaces",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"acme","private":true,"workspaces":["apps/*","packages/*"]}"#,
+                ),
+                (
+                    "packages/ui/package.json",
+                    r#"{"name":"@acme/ui","dependencies":{"react":"19"}}"#,
+                ),
+                (
+                    "packages/ui/src/components/Badge.tsx",
+                    "export function Badge() {}",
+                ),
+                (
+                    "apps/web/package.json",
+                    r#"{"name":"web","dependencies":{"next":"16","react":"19"}}"#,
+                ),
+                (
+                    "apps/web/src/components/Nav.tsx",
+                    "export function Nav() {}",
+                ),
+            ],
+        );
+        let found = sniff(&array_repo);
+        assert_eq!(found.stack.as_deref(), Some("Next.js"));
+        assert_eq!(found.count, 2);
+        assert_eq!(found.packages.len(), 2);
+        assert_eq!(found.packages[0].path, "packages/ui");
+        assert!(found.packages[0].shared);
+        assert_eq!(found.packages[1].path, "apps/web");
+        assert!(!found.packages[1].shared);
+
+        let yarn_repo = checkout(
+            "yarn-workspaces",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"acme","private":true,"workspaces":{"packages":["packages/*"]}}"#,
+                ),
+                (
+                    "packages/design-system/package.json",
+                    r#"{"name":"@acme/ds","dependencies":{"vue":"3"}}"#,
+                ),
+                (
+                    "packages/design-system/src/components/Chip.vue",
+                    "<template/>",
+                ),
+            ],
+        );
+        let found = sniff(&yarn_repo);
+        assert_eq!(found.stack.as_deref(), Some("Vue"));
+        assert_eq!(found.count, 1);
+        assert_eq!(found.packages[0].path, "packages/design-system");
+        assert!(found.packages[0].shared);
+    }
+
+    #[test]
+    fn an_unrecognized_monorepo_has_no_stack_and_no_packages() {
+        let root = checkout(
+            "unknown-monorepo",
+            &[
+                ("package.json", r#"{"name":"backend","private":true}"#),
+                ("pnpm-workspace.yaml", "packages:\n  - \"services/*\"\n"),
+                (
+                    "services/api/package.json",
+                    r#"{"name":"api","dependencies":{"express":"5"}}"#,
+                ),
+                ("services/api/src/index.ts", "export const app = 1"),
+            ],
+        );
+        let found = sniff(&root);
+        assert_eq!(found, DesignSniff::default());
+        assert_eq!(found.stack, None);
+        assert!(found.packages.is_empty());
     }
 }
 

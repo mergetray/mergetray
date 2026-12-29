@@ -1218,7 +1218,8 @@ impl Core {
             Action::DetectDesignSystem {
                 stream_id,
                 provider,
-            } => self.detect_design_system(id, stream_id, provider),
+                packages,
+            } => self.detect_design_system(id, stream_id, provider, &packages),
             Action::CreateDesignSystem {
                 stream_id,
                 provider,

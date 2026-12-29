@@ -486,6 +486,15 @@
         margin-top: 10px; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
       }
       #system-list .undetected .points li + li::before { top: 16px; }
+      #system-list .undetected .scope { display: grid; gap: 4px; margin: 4px 0; }
+      #system-list .undetected .scope-pkg {
+        display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px;
+        padding: 4px 6px; border-radius: 6px; font-size: 12px; cursor: pointer;
+      }
+      #system-list .undetected .scope-pkg:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+      #system-list .undetected .scope-pkg input { margin: 0; accent-color: var(--on); }
+      #system-list .undetected .scope-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #system-list .undetected .scope-count { font-variant-numeric: tabular-nums; color: var(--quiet); }
       #system-list .undetected .button { justify-self: stretch; width: 100%; margin-top: 4px; }
       #system-list .undetected hr + .button { margin-top: 0; }
       #no-layers[hidden], #rows[hidden] { display: none; }
@@ -771,6 +780,7 @@
         // while it looks, null where it couldn't, and for which stream.
         let sniffed;
         let sniffedFor = "";
+        let selectedPackages = null; // workspace packages chosen in a monorepo
         let detectAsk = "describe"; // what the running agent does
         // Detecting the design system: null, "starting" while the app starts the
         // agent, or "running" while it works. What went wrong, if it didn't start.
@@ -2093,7 +2103,7 @@
             const running = detecting === "running";
             const box = Object.assign(document.createElement("div"), { className: running ? "undetected running" : "undetected" });
             const art = $("component-art").content.firstElementChild.cloneNode(true);
-            const offer = sniffed === undefined ? null : designOffer(sniffed);
+            const offer = sniffed === undefined ? null : designOffer(sniffed, selectedPackages);
             const creating = detectAsk === "create";
             const words = running
               ? [
@@ -2108,6 +2118,36 @@
             const title = Object.assign(document.createElement("h4"), { textContent: words[0] });
             box.append(art, title);
             if (words[1]) box.append(Object.assign(document.createElement("p"), { textContent: words[1] }));
+            if (!running && offer?.packages?.length) {
+              const scope = Object.assign(document.createElement("div"), { className: "scope" });
+              for (const pkg of offer.packages) {
+                const row = Object.assign(document.createElement("label"), { className: "scope-pkg" });
+                const check = Object.assign(document.createElement("input"), {
+                  type: "checkbox",
+                  checked: pkg.selected,
+                  disabled: detecting === "starting",
+                });
+                check.addEventListener("change", () => {
+                  const next = new Set(selectedPackages ?? defaultPackages(sniffed));
+                  if (check.checked) next.add(pkg.path);
+                  else next.delete(pkg.path);
+                  selectedPackages = [...next];
+                  drawSystem();
+                });
+                const path = Object.assign(document.createElement("span"), {
+                  className: "scope-path",
+                  textContent: pkg.path,
+                  title: `${pkg.path} (${pkg.stack})`,
+                });
+                const count = Object.assign(document.createElement("span"), {
+                  className: "scope-count",
+                  textContent: String(pkg.count),
+                });
+                row.append(check, path, count);
+                scope.append(row);
+              }
+              box.append(scope);
+            }
             // What building the library gives, as points under the line.
             if (!running && offer?.points) {
               const points = Object.assign(document.createElement("ul"), { className: "points" });
@@ -2115,14 +2155,14 @@
               // Rules above and below the points, between them and the rest.
               box.append(document.createElement("hr"), points, document.createElement("hr"));
             }
-            if (!running && offer) {
+            if (!running && offer?.button && offer.ask) {
               const button = Object.assign(document.createElement("button"), {
                 type: "button",
                 className: "button primary",
                 textContent: detecting === "starting" ? "Starting…" : offer.button,
-                disabled: detecting === "starting" || !state.stream,
+                disabled: detecting === "starting" || !state.stream || Boolean(offer.disabled),
               });
-              button.addEventListener("click", () => detectDesignSystem(offer.ask));
+              button.addEventListener("click", () => detectDesignSystem(offer.ask, offer.selected ?? []));
               box.append(button);
             }
             if (detectFailed) box.append(Object.assign(document.createElement("p"), { className: "failed", textContent: detectFailed }));
@@ -2195,6 +2235,7 @@
           if (!asking || sniffedFor === asking) return;
           sniffedFor = asking;
           sniffed = undefined;
+          selectedPackages = null;
           let found = null;
           try {
             const answer = await fetch("/design-system", {
@@ -2204,23 +2245,26 @@
             });
             if (answer.ok) found = await answer.json();
           } catch {
-            // Offers a starter set, as for a repo with nothing found.
+            // Leave unrecognized rather than claiming the repo has no components.
           }
           if (sniffedFor !== asking) return;
           sniffed = found;
+          selectedPackages = found ? defaultPackages(found) : null;
           drawSystem();
         }
         /** Starts the agent the offer is for: "describe" what's there, or "create" a starter set. */
-        async function detectDesignSystem(ask = "describe") {
+        async function detectDesignSystem(ask = "describe", packages = []) {
           detecting = "starting";
           detectAsk = ask;
           detectFailed = "";
           drawSystem();
           try {
+            const body = { streamId: state.stream, ask };
+            if (ask === "describe" && packages.length) body.packages = packages;
             const answer = await fetch("/design-system", {
               method: "POST",
               headers: HEADERS,
-              body: JSON.stringify({ streamId: state.stream, ask }),
+              body: JSON.stringify(body),
             });
             if (!answer.ok) throw new Error((await answer.text()) || "The agent didn't start.");
             detecting = "running";
@@ -2338,7 +2382,7 @@
           const failed = Object.assign(document.createElement("p"), { className: "failed", hidden: true });
           const actions = Object.assign(document.createElement("div"), { className: "progress-actions" });
           const retry = Object.assign(document.createElement("button"), { type: "button", className: "button progress-retry", textContent: "Retry", hidden: true });
-          retry.addEventListener("click", () => detectDesignSystem(detectAsk));
+          retry.addEventListener("click", () => detectDesignSystem(detectAsk, selectedPackages ?? []));
           // Stopped waiting for the page's server: ask it again for a while,
           // as after fixing library.ts or once the server has caught up.
           const recheck = Object.assign(document.createElement("button"), { type: "button", className: "button progress-recheck", textContent: "Check again", hidden: true });
@@ -2386,7 +2430,7 @@
         }
         /** The design system while an agent writes it: the header over the list as it fills in. */
         function drawProgress(list, entry, mainComponent) {
-          const shown = designProgressView({ progress, library, sniff: sniffed, donePolls: progressDonePolls });
+          const shown = designProgressView({ progress, library, sniff: scopedSniff(sniffed, selectedPackages), donePolls: progressDonePolls });
           // Done, and the page's server still doesn't list some of what it
           // wrote: stop asking, and leave those rows as not served.
           if (shown.stalled) clearInterval(progressTimer);

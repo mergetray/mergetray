@@ -279,6 +279,9 @@ struct DesignAsk {
     /// The page's route, for `source`.
     #[serde(default)]
     route: Option<String>,
+    /// Workspace packages to include, for `describe`.
+    #[serde(default)]
+    packages: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -342,6 +345,7 @@ fn detect_design_system(app: &AppHandle, asked: &[u8]) -> Result<String, ApiErro
         DesignWork::Describe => Action::DetectDesignSystem {
             stream_id: asked.stream_id,
             provider: None,
+            packages: asked.packages,
         },
         DesignWork::Create => Action::CreateDesignSystem {
             stream_id: asked.stream_id,

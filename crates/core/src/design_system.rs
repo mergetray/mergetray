@@ -37,10 +37,18 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
         provider: Option<SessionProvider>,
+        packages: &[String],
     ) -> Result<ActionOutcome, CoreError> {
         let (_stream, repository) =
             self.stream_and_repository(stream_id, "Detecting a design system needs a repository.")?;
-        self.start_design_work(id, stream_id, provider, &detect_prompt(&repository), false)
+        let scoped = clean_packages(packages);
+        self.start_design_work(
+            id,
+            stream_id,
+            provider,
+            &detect_prompt(&repository, &scoped),
+            false,
+        )
     }
 
     /// Starts an agent session in the stream that writes a starter set of
@@ -172,11 +180,38 @@ impl Core {
 /// How far back the progress line looks for an item that says what the agent is doing.
 const RECENT_ITEMS: u32 = 24;
 
+fn clean_packages(packages: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for raw in packages {
+        let path = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if path.is_empty() || path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            continue;
+        }
+        let owned = path.to_owned();
+        if !cleaned.contains(&owned) {
+            cleaned.push(owned);
+        }
+    }
+    cleaned
+}
+
 /// What a describing agent is asked to do.
-fn detect_prompt(repository: &Repository) -> String {
+fn detect_prompt(repository: &Repository, packages: &[String]) -> String {
+    let scope = if packages.is_empty() {
+        String::new()
+    } else {
+        let listed = packages
+            .iter()
+            .map(|pkg| format!("`{pkg}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            " Focus on the components in {listed} (ignore other workspace packages unless they are needed to serve the preview routes)."
+        )
+    };
     format!(
         "Detect the design system in {repository}\n\n\
-Find the UI components it already has (for example `src/components/ui/`, a shadcn setup, or a components package) and describe them for MergeTray's Design canvas. Don't create, restyle or change the components themselves, and don't commit or push: your changes are reviewed as a diff. Add only the files below.\n\n\
+Find the UI components it already has (for example `src/components/ui/`, a shadcn setup, or a components package) and describe them for MergeTray's Design canvas.{scope} Don't create, restyle or change the components themselves, and don't commit or push: your changes are reviewed as a diff. Add only the files below.\n\n\
 {LAYOUT}\n\n{CHECK}\n\nThen summarize which components you found in one line."
     )
 }
@@ -186,7 +221,8 @@ fn create_prompt(repository: &Repository, stack: Option<&str>) -> String {
     let on = stack.map_or_else(String::new, |stack| format!(" ({stack})"));
     format!(
         "Create a starter design system in {repository}{on}\n\n\
-It has no UI components yet. Add a small starter set that's idiomatic for its stack and uses the styling it already has (its CSS approach, tokens or utility classes; with Tailwind and React, shadcn-style components): Button (with a few variants and sizes), Input, Card and Badge, each in its own file in the usual place for the stack (for example `src/components/ui/`). Keep them plain and accessible, and don't change existing pages. Don't commit or push: your changes are reviewed as a diff.\n\n\
+First, search the repository (including any workspace packages) for existing UI components. If the repository already has UI components, stop without adding starter components and report where you found them.\n\n\
+Only if no UI components exist, add a small starter set that's idiomatic for its stack and uses the styling it already has (its CSS approach, tokens or utility classes; with Tailwind and React, shadcn-style components): Button (with a few variants and sizes), Input, Card and Badge, each in its own file in the usual place for the stack (for example `src/components/ui/`). Keep them plain and accessible, and don't change existing pages. Don't commit or push: your changes are reviewed as a diff.\n\n\
 Then describe them for MergeTray's Design canvas:\n\n{LAYOUT}\n\n{CHECK}\n\nThen summarize what you added in one line."
     )
 }

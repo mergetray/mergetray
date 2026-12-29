@@ -11,6 +11,7 @@ fn detect(stream_id: StreamId) -> Action {
     Action::DetectDesignSystem {
         stream_id,
         provider: Some(SessionProvider::Codex),
+        packages: Vec::new(),
     }
 }
 
@@ -129,6 +130,8 @@ fn creating_a_design_system_starts_an_agent_with_a_starter_set_for_the_stack() {
     for asked in [
         "Create a starter design system",
         "Next.js",
+        "existing UI components",
+        "stop without adding starter components",
         "Button",
         ".mergetray/library.ts",
         "restart_preview",
@@ -147,6 +150,30 @@ fn creating_a_design_system_starts_an_agent_with_a_starter_set_for_the_stack() {
             )
             .is_err()
     );
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+}
+
+#[test]
+fn detecting_the_design_system_scopes_the_prompt_to_chosen_workspace_packages() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Design", Some(fixture.repository), None);
+    let ActionOutcome::SessionStarted { session, .. } = h
+        .dispatch(Action::DetectDesignSystem {
+            stream_id: stream,
+            provider: Some(SessionProvider::Codex),
+            packages: vec!["packages/components".to_owned(), "apps/next".to_owned()],
+        })
+        .unwrap()
+    else {
+        panic!("expected a session");
+    };
+    let prompt = sessions::first_turn_params(&session)["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(prompt.contains("`packages/components`"), "{prompt}");
+    assert!(prompt.contains("`apps/next`"), "{prompt}");
     let _idle = h.wait_for_state(session.id, SessionState::Idle);
 }
 

@@ -719,6 +719,9 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        packages: Vec<String>,
     },
     /// Start an agent session that writes a starter set of components for the
     /// stream's repository, for a repository without any, and describes them in

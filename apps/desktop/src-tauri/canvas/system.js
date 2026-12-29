@@ -1,12 +1,90 @@
+/** Workspace packages that have components, in the order the core reports them. */
+globalThis.componentPackages = (sniff) =>
+  (Array.isArray(sniff?.packages) ? sniff.packages : []).filter((pkg) => (pkg?.count ?? 0) > 0);
+
+/** Default package paths in a monorepo: shared component packages when there
+ * are any, otherwise every package that has components. */
+globalThis.defaultPackages = (sniff) => {
+  const pkgs = globalThis.componentPackages(sniff);
+  if (!pkgs.length) return [];
+  const shared = pkgs.filter((pkg) => pkg.shared);
+  return (shared.length ? shared : pkgs).map((pkg) => pkg.path);
+};
+
+/** The sniff narrowed to `selectedPaths` in a monorepo, or `sniff` as-is for
+ * a single-package repository. */
+globalThis.scopedSniff = (sniff, selectedPaths) => {
+  if (!sniff) return sniff;
+  const pkgs = globalThis.componentPackages(sniff);
+  if (!pkgs.length) return sniff;
+  const picked = new Set(selectedPaths ?? globalThis.defaultPackages(sniff));
+  const chosen = pkgs.filter((pkg) => picked.has(pkg.path));
+  return {
+    ...sniff,
+    count: chosen.reduce((sum, pkg) => sum + (pkg.count ?? 0), 0),
+    names: chosen.flatMap((pkg) => pkg.names ?? []).slice(0, 6),
+    components: chosen.flatMap((pkg) => pkg.components ?? []),
+  };
+};
+
 // What the design system section offers before any agent runs, from
 // MergeTray's own look at the checkout (design_sniff in the core): build with
-// the components the repo has, or create some when it has none.
-globalThis.designOffer = (sniff) => {
-  const count = sniff?.count ?? 0;
+// the components the repo has, create some when a recognized stack has none,
+// or say when no UI framework was recognized.
+const OFFER_POINTS = [
+  "Edit components and their variants on the canvas.",
+  "Create new components and add them to your screens.",
+];
+globalThis.designOffer = (sniff, selectedPaths) => {
+  if (!sniff?.stack) {
+    return {
+      title: "Stack not recognized",
+      line: "MergeTray didn't recognize a UI framework in this repository.",
+      button: null,
+      ask: null,
+    };
+  }
+  const pkgs = globalThis.componentPackages(sniff);
+  if (pkgs.length) {
+    const picked = new Set(selectedPaths ?? globalThis.defaultPackages(sniff));
+    const packages = pkgs.map((pkg) => ({
+      path: pkg.path,
+      stack: pkg.stack,
+      count: pkg.count,
+      shared: Boolean(pkg.shared),
+      selected: picked.has(pkg.path),
+    }));
+    const selected = packages.filter((pkg) => pkg.selected).map((pkg) => pkg.path);
+    const count = packages.reduce((sum, pkg) => sum + (pkg.selected ? pkg.count : 0), 0);
+    if (count === 0) {
+      return {
+        title: "Choose packages to include",
+        line: "Select at least one package to build your component library.",
+        points: OFFER_POINTS,
+        button: "Build component library",
+        ask: "describe",
+        disabled: true,
+        selected,
+        packages,
+      };
+    }
+    const one = count === 1;
+    return {
+      title: `We found ${count} component${one ? "" : "s"}`,
+      line: `Turn your existing component${one ? "" : "s"} into a visual design system in MergeTray.`,
+      points: OFFER_POINTS,
+      button: "Build component library",
+      ask: "describe",
+      disabled: false,
+      selected,
+      packages,
+    };
+  }
+  const count = sniff.count ?? 0;
   if (count === 0) {
     return {
       title: "Create your design system",
-      line: `An agent will write a starter set of components${sniff?.stack ? ` for this ${sniff.stack} app` : ""}.`,
+      line: `An agent will write a starter set of components for this ${sniff.stack} app.`,
       button: "Get started",
       ask: "create",
     };
@@ -16,7 +94,7 @@ globalThis.designOffer = (sniff) => {
   return {
     title: `We found ${count} component${one ? "" : "s"}`,
     line: `Turn your existing component${one ? "" : "s"} into a visual design system in MergeTray.`,
-    points: ["Edit components and their variants on the canvas.", "Create new components and add them to your screens."],
+    points: OFFER_POINTS,
     button: "Build component library",
     ask: "describe",
   };

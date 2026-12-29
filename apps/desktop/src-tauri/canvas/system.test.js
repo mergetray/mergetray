@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import "./system.js";
 
-const offer = (sniff) => globalThis.designOffer(sniff);
+const offer = (sniff, selected) => globalThis.designOffer(sniff, selected);
 
 describe("what the design system section offers before any agent", () => {
   const POINTS = [
@@ -33,7 +33,7 @@ describe("what the design system section offers before any agent", () => {
     });
   });
 
-  it("offers to create a design system when it found no components", () => {
+  it("offers to create a design system when a recognized stack has no components", () => {
     expect(offer({ stack: "Next.js", count: 0, names: [] })).toEqual({
       title: "Create your design system",
       line: "An agent will write a starter set of components for this Next.js app.",
@@ -42,9 +42,102 @@ describe("what the design system section offers before any agent", () => {
     });
   });
 
-  it("offers the same for a repo it can't place, or no checkout", () => {
-    expect(offer({ stack: null, count: 0, names: [] }).line).toBe("An agent will write a starter set of components.");
-    expect(offer(null)).toMatchObject({ title: "Create your design system", button: "Get started", ask: "create" });
+  it("says when the stack isn't recognized instead of offering to create components", () => {
+    expect(offer({ stack: null, count: 0, names: [] })).toEqual({
+      title: "Stack not recognized",
+      line: "MergeTray didn't recognize a UI framework in this repository.",
+      button: null,
+      ask: null,
+    });
+    expect(offer(null)).toEqual({
+      title: "Stack not recognized",
+      line: "MergeTray didn't recognize a UI framework in this repository.",
+      button: null,
+      ask: null,
+    });
+  });
+
+  it("defaults to shared component packages in a monorepo and lets the person add others", () => {
+    const monorepo = {
+      stack: "Next.js",
+      count: 679,
+      names: ["Button", "Card"],
+      packages: [
+        {
+          path: "packages/components",
+          stack: "React",
+          count: 22,
+          names: ["Button", "Card"],
+          components: [{ name: "Button", folder: "components" }],
+          shared: true,
+        },
+        {
+          path: "apps/legacy",
+          stack: "React",
+          count: 268,
+          names: ["OldModal"],
+          components: [{ name: "OldModal", folder: "components" }],
+          shared: false,
+        },
+        {
+          path: "apps/next",
+          stack: "Next.js",
+          count: 389,
+          names: ["Hero"],
+          components: [{ name: "Hero", folder: "components" }],
+          shared: false,
+        },
+      ],
+    };
+
+    expect(globalThis.defaultPackages(monorepo)).toEqual(["packages/components"]);
+    expect(offer(monorepo)).toEqual({
+      title: "We found 22 components",
+      line: "Turn your existing components into a visual design system in MergeTray.",
+      points: POINTS,
+      button: "Build component library",
+      ask: "describe",
+      disabled: false,
+      selected: ["packages/components"],
+      packages: [
+        { path: "packages/components", stack: "React", count: 22, shared: true, selected: true },
+        { path: "apps/legacy", stack: "React", count: 268, shared: false, selected: false },
+        { path: "apps/next", stack: "Next.js", count: 389, shared: false, selected: false },
+      ],
+    });
+
+    // Adding another package updates the count and selection.
+    const expanded = offer(monorepo, ["packages/components", "apps/next"]);
+    expect(expanded.title).toBe("We found 411 components");
+    expect(expanded.selected).toEqual(["packages/components", "apps/next"]);
+    expect(expanded.disabled).toBe(false);
+
+    // Unchecking every package disables building rather than offering Create.
+    const noneSelected = offer(monorepo, []);
+    expect(noneSelected.ask).toBe("describe");
+    expect(noneSelected.disabled).toBe(true);
+    expect(noneSelected.selected).toEqual([]);
+    expect(noneSelected.title).not.toBe("Create your design system");
+
+    // Scoped sniff narrows progress to the selected packages.
+    const scoped = globalThis.scopedSniff(monorepo, ["packages/components"]);
+    expect(scoped.count).toBe(22);
+    expect(scoped.components).toEqual([{ name: "Button", folder: "components" }]);
+  });
+
+  it("selects all packages with components by default when a monorepo has no shared package", () => {
+    const monorepo = {
+      stack: "Next.js",
+      count: 20,
+      names: ["Nav", "Banner"],
+      packages: [
+        { path: "apps/admin", stack: "React", count: 8, names: ["Banner"], components: [], shared: false },
+        { path: "apps/web", stack: "Next.js", count: 12, names: ["Nav"], components: [], shared: false },
+      ],
+    };
+    expect(globalThis.defaultPackages(monorepo)).toEqual(["apps/admin", "apps/web"]);
+    expect(offer(monorepo).title).toBe("We found 20 components");
+    expect(offer(monorepo).selected).toEqual(["apps/admin", "apps/web"]);
   });
 });
 
