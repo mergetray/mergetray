@@ -522,29 +522,6 @@ fn command_line(command: &str, description: Option<&str>) -> String {
         .unwrap_or_else(|| "Running a command".to_owned())
 }
 
-/// Brackets open and close in turn, and all close: the file isn't cut off
-/// partway. Quotes aren't followed, since text such as "Don't" leaves one open.
-fn balanced(source: &str) -> bool {
-    let mut open: Vec<char> = Vec::new();
-    for letter in source.chars() {
-        match letter {
-            '(' | '{' | '[' => open.push(letter),
-            ')' | '}' | ']' => {
-                let wanted = match letter {
-                    ')' => '(',
-                    '}' => '{',
-                    _ => '[',
-                };
-                if open.pop() != Some(wanted) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    open.is_empty()
-}
-
 /// The quoted value after `key:` in `text`.
 fn quoted(text: &str, key: &str) -> Option<String> {
     text.match_indices(key).find_map(|(at, _)| {
@@ -587,14 +564,9 @@ fn kebab(name: &str) -> String {
 /// The component a `*.design.tsx` file describes, at `relative` from the
 /// repository's root; `None` until the file reads as a whole module.
 pub(crate) fn read_design_file(relative: &str, source: &str) -> Option<LandedComponent> {
-    // Whole: brackets close, and it ends on a finished statement, not an
-    // arrow waiting for its body.
-    let end = source.trim_end();
-    let finished = end.ends_with(';')
-        || end.ends_with('}')
-        || end.ends_with(')')
-        || (end.ends_with('>') && !end.ends_with("=>"));
-    if !finished || !balanced(source) {
+    // Whole: every string, comment, bracket and JSX element closes, and it
+    // doesn't end on something waiting for more, such as an arrow's body.
+    if !crate::module_complete::is_whole_module(source) {
         return None;
     }
     let meta = source
@@ -1063,6 +1035,89 @@ export const WithIcon = () => <Button variant="outline">Don't wait (2)</Button>;
             .unwrap();
         assert_eq!(read_design_file("a/button.design.tsx", meta_only), None);
         assert_eq!(read_design_file("a/button.design.tsx", ""), None);
+    }
+
+    const META: &str = "export const meta = { component: \"Button\", props: {} };\n";
+
+    fn lands(body: &str) -> bool {
+        read_design_file(
+            "src/components/ui/button.design.tsx",
+            &format!("{META}{body}"),
+        )
+        .is_some()
+    }
+
+    #[test]
+    fn an_unclosed_jsx_element_has_not_landed() {
+        assert!(!lands("export const Default = () => <Button>"));
+        assert!(!lands("export const Default = () => <Button>Launch"));
+        assert!(!lands(
+            "export const Default = () => <Button>Launch</Button"
+        ));
+        assert!(!lands(
+            "export const Default = () => <Card><Button>Go</Button>"
+        ));
+        assert!(lands(
+            "export const Default = () => <Card><Button>Go</Button></Card>"
+        ));
+        assert!(lands("export const Default = () => <><Button /></>;"));
+    }
+
+    #[test]
+    fn a_whole_module_with_a_trailing_comment_has_landed() {
+        assert!(lands(
+            "export const Default = () => <Button>Launch</Button>;\n// finished\n"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button>Launch</Button>;\n/* the end ( { */\n"
+        ));
+    }
+
+    #[test]
+    fn jsx_text_may_hold_unmatched_brackets_and_apostrophes() {
+        assert!(lands(
+            "export const Default = () => <Button>Don't wait (2</Button>;\n"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button title=\"it's {\">Go ] }</Button>"
+        ));
+        assert!(lands(
+            "export const Default = () => (\n  <Button onClick={() => alert(\"(\")}>{\"}\"} [</Button>\n);\n"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button>{`a ${\"b\"} c`}</Button>;\n"
+        ));
+        assert!(lands(
+            "const pattern = /[\"'(]/g;\nexport const Default = () => <Button>{1 / 2}</Button>;\n"
+        ));
+        // A generic arrow's `<T,>` is no tag.
+        assert!(lands(
+            "export const Default = <T,>(value: T) => <Button>{String(value)}</Button>;\n"
+        ));
+        assert!(lands(
+            "export function Default() {\n  const items: Array<string> = [];\n  return items.length < 2 ? <Button /> : null;\n}\n"
+        ));
+    }
+
+    #[test]
+    fn a_file_cut_off_partway_has_not_landed() {
+        for body in [
+            "export const Default = () => <Button label=\"Laun",
+            "export const Default = () => <Button>{\"Laun",
+            "export const Default = () => <Button>{`Launch ${count",
+            "export const Default = () => <Button>{`Launch`}</Button>;\nconst x = `a",
+            "export const Default = () => <Button>Go</Button>;\n/* still writing",
+            "export const Default = () => <Button variant",
+            "export const Default = () => <Button variant=\"outline\"",
+            "export const Default = () => <Button />;\nexport const WithIcon = () =>",
+            "export const Default = () => <Button />;\nexport const WithIcon =",
+            "export const Default = () => <Button />;\nconst list = [1,",
+            "export const Default = () => <Button />;\nexport const WithIcon",
+            "export const Default = () => <Button onClick={() => go(",
+            "export const Default = () => <Button />;\nconst x = 'it",
+        ] {
+            assert!(!lands(body), "landed: {body}");
+        }
     }
 
     #[test]

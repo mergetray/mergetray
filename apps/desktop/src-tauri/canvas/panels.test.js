@@ -141,10 +141,20 @@ describe("the frame's backdrop before its page paints", () => {
     expect(rule("#frame.waiting")).toMatch(/background: var\(--panel\)/);
   });
 
-  // An empty frame is a light document. Matching it keeps it see-through
-  // instead of an opaque white when the canvas is dark.
-  it("keeps the frame's own document see-through in a dark canvas", () => {
-    expect(rule("#page")).toMatch(/color-scheme: light/);
+  // An empty frame is a light document. Matching it while the page is on its
+  // way keeps it see-through instead of an opaque white when the canvas is dark.
+  it("keeps the frame's own document see-through in a dark canvas while it waits", () => {
+    expect(rule("#frame.waiting #page")).toMatch(/color-scheme: light/);
+  });
+
+  // Once it's there, the page prefers what the canvas does (the Mac's setting,
+  // or a component's Dark or Light), so a dark page isn't shown in its light styles.
+  it("leaves a loaded page the canvas's scheme", () => {
+    expect(rule("#page")).not.toMatch(/color-scheme/);
+    expect(rule("iframe")).not.toMatch(/color-scheme/);
+    expect(rule("#frame")).not.toMatch(/color-scheme/);
+    const schemed = [...page.matchAll(/\n\s*([^{}\n]+)\{[^}]*color-scheme/g)].map(([, selector]) => selector.trim());
+    expect(schemed.filter((selector) => /#page|iframe|#frame/.test(selector))).toEqual(["#frame.waiting #page"]);
   });
 
   it("waits from each opening until the page says it's ready, or loads", () => {

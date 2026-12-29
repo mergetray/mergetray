@@ -1,6 +1,6 @@
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { openDialog } from "../lib/keyboardTargets";
-import { requestCodeFile } from "../lib/codeFocus";
+import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
 import { StreamWorkflow } from "./StreamWorkflow";
 import { useVisiblePullRequestUpdates } from "../lib/useVisiblePullRequestUpdates";
 import type { ReadinessTarget } from "../bindings/ReadinessTarget";
@@ -463,7 +463,7 @@ function StreamViewContent({
     if (request.file !== null) {
       // A file shows in Code, its card open (as from a session's files).
       showCode();
-      requestCodeFile(request.file);
+      requestCodeFile(streamId, request.file);
     } else if (request.sessionId !== null) {
       showSessions();
       setSelectedSession({ kind: "session", id: request.sessionId });
@@ -513,6 +513,13 @@ function StreamViewContent({
     if (dock) revealLiveCode(dock);
     rememberTab(streamId, "code");
   }, [codeShownTimes, streamId, dock]);
+  // A file this stream asked Code to show isn't another stream's to open.
+  useEffect(
+    () => () => {
+      cancelCodeFile(streamId);
+    },
+    [streamId],
+  );
   useEffect(() => {
     activityTargets.delete(streamId);
     sessionTargets.delete(streamId);
@@ -948,7 +955,7 @@ function StreamViewContent({
                 }}
                 onShowInCode={(path) => {
                   showCode();
-                  if (path !== undefined) requestCodeFile(path);
+                  if (path !== undefined) requestCodeFile(streamId, path);
                 }}
               />
             ),

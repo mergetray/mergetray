@@ -378,10 +378,14 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   /*
    * A short list to choose from, drawn like the fields around it rather than
    * the system's menu: one at a time, closed by a choice, Escape, a click
-   * elsewhere, or scrolling. `preview` styles each option, such as a weight
-   * in that weight.
+   * elsewhere, scrolling, or another element selected. `preview` styles each
+   * option, such as a weight in that weight. The list has the focus while
+   * it's open, and names the option the arrow keys are on
+   * (aria-activedescendant).
    */
   const listbox = make("div", "listbox");
+  listbox.id = "property-list";
+  listbox.tabIndex = -1;
   listbox.setAttribute("role", "listbox");
   listbox.hidden = true;
   panel.ownerDocument.body.append(listbox);
@@ -391,13 +395,17 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     const { from } = listing;
     listing = null;
     listbox.hidden = true;
+    listbox.removeAttribute("aria-activedescendant");
     from.setAttribute("aria-expanded", "false");
     if (refocus) from.focus();
+    else if (listbox.contains(document.activeElement)) listbox.blur();
   }
   function lightItem(at) {
     listing.active = at;
     [...listbox.children].forEach((each, index) => each.classList.toggle("active", index === at));
-    listbox.children[at]?.scrollIntoView({ block: "nearest" });
+    const item = listbox.children[at];
+    if (item) listbox.setAttribute("aria-activedescendant", item.id);
+    item?.scrollIntoView({ block: "nearest" });
   }
   function openList(from, options, current, choose, preview) {
     if (listing?.from === from) return closeList();
@@ -411,6 +419,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
         const words = make("span", "label", label);
         if (preview) Object.assign(words.style, preview(value));
         const item = make("div", "option", words, svg("check"));
+        item.id = `${listbox.id}-${at}`;
         item.setAttribute("role", "option");
         item.setAttribute("aria-selected", String(value === current));
         item.addEventListener("pointermove", () => lightItem(at));
@@ -423,14 +432,27 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     );
     listing = { from, choose, items, active: -1 };
     from.setAttribute("aria-expanded", "true");
+    from.setAttribute("aria-controls", listbox.id);
+    listbox.style.maxHeight = "";
     listbox.hidden = false;
-    // Under the field it's for, or over it where there's no room below.
+    // Under the field it's for, or over it where it only fits there. Where it
+    // fits on neither side, on the roomier one, as tall as there's room for,
+    // scrolling, so every option can be reached.
     const box = (from.closest(".field") ?? from).getBoundingClientRect();
-    const tall = listbox.offsetHeight;
+    const [GAP, EDGE] = [4, 8];
+    const below = innerHeight - box.bottom - GAP - EDGE;
+    const above = box.top - GAP - EDGE;
+    let tall = listbox.offsetHeight;
+    const under = tall <= below || (tall > above && below >= above);
+    if (tall > below && tall > above) {
+      listbox.style.maxHeight = `${Math.max(0, Math.floor(under ? below : above))}px`;
+      tall = listbox.offsetHeight;
+    }
     listbox.style.left = `${Math.round(box.left)}px`;
     listbox.style.minWidth = `${Math.round(box.width)}px`;
-    listbox.style.top = `${Math.round(innerHeight - box.bottom - 8 >= Math.min(tall, 180) ? box.bottom + 4 : Math.max(8, box.top - 4 - tall))}px`;
+    listbox.style.top = `${Math.round(under ? box.bottom + GAP : Math.max(EDGE, box.top - GAP - tall))}px`;
     lightItem(Math.max(0, items.findIndex(({ value }) => value === current)));
+    listbox.focus({ preventScroll: true });
   }
   /** Keys for the open list, wherever the focus is: a click doesn't focus a button everywhere. */
   function listKeys(event) {
@@ -443,7 +465,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       if (item) listing.choose(item.value);
       closeList(true);
     } else if (event.key === "Escape" || event.key === "Tab") {
-      closeList(event.key === "Escape");
+      // Back on the field it's for, so Tab goes on from there.
+      closeList(true);
       if (event.key === "Tab") return false;
     } else return false;
     event.preventDefault();
@@ -455,8 +478,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   panel.ownerDocument.addEventListener("pointerdown", (event) => {
     if (listing && !listbox.contains(event.target) && !listing.from.contains(event.target)) closeList();
   }, true);
-  $("sections").addEventListener("scroll", () => closeList(), { passive: true });
-  addEventListener("resize", () => closeList());
+  $("sections").addEventListener("scroll", () => closeList(listbox.contains(document.activeElement)), { passive: true });
+  addEventListener("resize", () => closeList(listbox.contains(document.activeElement)));
   /** A choice from a list, as a field: what it is now, and the list under it. */
   function menuPick(prop, options, { name, title, read = (css) => css[prop], write = (value) => ({ [prop]: value }), preview } = {}) {
     const shown = make("span", "label");
@@ -1379,6 +1402,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   }
   function show(next) {
     const other = next?.id !== data?.id;
+    // A list open for the element before: its choice is for that element.
+    if (!next || other) closeList();
     if (!next) {
       closePicker();
       return;

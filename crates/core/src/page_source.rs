@@ -127,13 +127,35 @@ struct Served<'a> {
     app: bool,
 }
 
-/// The route's parts: `/blog/hello/` as `blog`, `hello`.
-fn route_parts(route: &str) -> Option<Vec<&str>> {
+/// The route's parts: `/blog/hello/` as `blog`, `hello`, each decoded from
+/// the URL's percent-encoding (`caf%C3%A9` as `café`) after splitting, so an
+/// encoded `/` stays within its part. `None` if one's encoding is broken.
+fn route_parts(route: &str) -> Option<Vec<String>> {
     let path = route.split(['?', '#']).next()?;
     if !path.starts_with('/') {
         return None;
     }
-    Some(path.split('/').filter(|part| !part.is_empty()).collect())
+    path.split('/')
+        .filter(|part| !part.is_empty())
+        .map(percent_decoded)
+        .collect()
+}
+
+/// `part` with each `%XX` as its byte; `None` if one isn't two hex digits or
+/// the bytes aren't UTF-8.
+fn percent_decoded(part: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(part.len());
+    let mut rest = part.bytes();
+    while let Some(byte) = rest.next() {
+        if byte == b'%' {
+            let high = char::from(rest.next()?).to_digit(16)?;
+            let low = char::from(rest.next()?).to_digit(16)?;
+            bytes.push(u8::try_from(high.checked_mul(16)?.checked_add(low)?).ok()?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// A file's name, split from an extension Next reads.
@@ -202,7 +224,7 @@ fn pages_route(file: &String) -> Option<Served<'_>> {
 
 /// How well `segments` match the route's `parts`, lower first, as Next
 /// prefers them; `None` if they don't.
-fn rank(segments: &[Segment], parts: &[&str]) -> Option<Vec<u8>> {
+fn rank(segments: &[Segment], parts: &[String]) -> Option<Vec<u8>> {
     let mut weights = Vec::new();
     let mut parts = parts;
     for (at, segment) in segments.iter().enumerate() {
@@ -340,6 +362,44 @@ mod tests {
             source("/about", &["app/about/page.jsx", "pages/about.tsx"]).as_deref(),
             Some("app/about/page.jsx")
         );
+    }
+
+    #[test]
+    fn an_encoded_route_matches_its_folders_by_their_decoded_names() {
+        let files = [
+            "app/café/page.tsx",
+            "app/a b/page.tsx",
+            "app/docs/[slug]/page.tsx",
+            "app/docs/a/b/page.tsx",
+        ];
+        // As `new URL(route).pathname` sends them.
+        assert_eq!(
+            source("/caf%C3%A9", &files).as_deref(),
+            Some("app/café/page.tsx")
+        );
+        assert_eq!(
+            source("/a%20b/", &files).as_deref(),
+            Some("app/a b/page.tsx")
+        );
+        // An encoded slash is part of one segment, not a new one.
+        assert_eq!(
+            source("/docs/a%2Fb", &files).as_deref(),
+            Some("app/docs/[slug]/page.tsx")
+        );
+        assert_eq!(
+            source("/docs/a/b", &files).as_deref(),
+            Some("app/docs/a/b/page.tsx")
+        );
+    }
+
+    #[test]
+    fn a_route_with_a_broken_encoding_has_no_source() {
+        let files = ["app/[slug]/page.tsx", "app/%ZZ/page.tsx"];
+        assert_eq!(source("/%ZZ", &files), None);
+        assert_eq!(source("/%C3", &files), None);
+        assert_eq!(source("/%FF%FE", &files), None);
+        assert_eq!(source("/abc%", &files), None);
+        assert_eq!(source("/abc%4", &files), None);
     }
 
     #[test]

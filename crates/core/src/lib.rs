@@ -27,6 +27,7 @@ mod lifecycle;
 pub mod links;
 pub mod local_socket;
 pub mod metrics;
+mod module_complete;
 mod naming;
 pub mod notifications;
 pub mod page_source;

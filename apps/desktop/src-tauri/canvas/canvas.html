@@ -111,9 +111,11 @@
       .locked #frame::after { outline: 0; }
       .locked #zoom { display: none; }
       iframe { display: block; width: 100%; height: 100%; border: 0; }
-      /* An empty frame is a light document. Matching it keeps it see-through
-         in a dark canvas, instead of an opaque white over the backdrop. */
-      #page { color-scheme: light; }
+      /* An empty frame is a light document. Matching it while the page is on
+         its way keeps it see-through in a dark canvas, instead of an opaque
+         white over the backdrop. Once it's there, the page prefers what the
+         canvas does: the Mac's setting, or a component's Dark or Light. */
+      #frame.waiting #page { color-scheme: light; }
       #shield { position: absolute; inset: 0; }
       #frame.active #shield, #frame.using #shield { display: none; }
       /* Inspect's outlines, over the page and clipped to it. They lie outside
@@ -381,6 +383,7 @@
       #props .switch:hover { background: color-mix(in srgb, var(--text) 18%, transparent); }
       #props .switch[aria-checked="true"]:hover { background: color-mix(in srgb, var(--on) 88%, #000); }
       #props .props-file { margin: 0; font: 11px ui-monospace, Menlo, monospace; color: var(--quiet); overflow-wrap: anywhere; }
+      #props .props-problem { margin: 0; font-size: 12px; line-height: 1.45; color: var(--edited); overflow-wrap: anywhere; }
       #prop-choices { min-width: 150px; max-height: 280px; overflow: auto; }
       @media (prefers-reduced-motion: reduce) { #props .seg .thumb, #props .switch, #props .switch::after { transition: none; } }
       #system-list .none { margin: 0; padding: 4px 12px 0 12px; font-size: 12px; color: var(--quiet); }
@@ -2176,7 +2179,8 @@
             failed = true;
           }
           if (libraryFor !== site) return; // another site since
-          library = Array.isArray(found) ? found : [];
+          // Each component's props checked once, here: what can't be shown is set aside (system.js).
+          library = checkLibrary(found);
           libraryFailed = failed;
           // Nothing described yet: Design system opens, so Find components is in view.
           if (!systemChosen && !library.length && !failed) $("system-list").hidden = false;
@@ -2559,14 +2563,18 @@
           boolean: "M5.5 4.5h5a3.5 3.5 0 0 1 0 7h-5a3.5 3.5 0 0 1 0-7zM10.5 6.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z",
           text: "M4 4.5h8M8 4.5v7.5",
         };
-        function setProp(name, value, later = false) {
+        /* `later` while typing: the field stays as it is. `refocus` when the
+           person chose with its control: focus goes to the one drawn in its place. */
+        function setProp(name, value, later = false, refocus = false) {
           propValues = { ...propValues, [name]: value };
           clearTimeout(propTyping);
           if (later) {
             propTyping = setTimeout(open, 300);
             return;
           }
+          const kind = propControl(entryOf(component)?.props?.[name]);
           drawProps();
+          if (refocus) focusProp($("props"), name, kind);
           open();
         }
         function closePropChoices() {
@@ -2590,8 +2598,7 @@
               item.firstChild.setAttribute("class", "tick");
               item.addEventListener("click", () => {
                 closePropChoices();
-                setProp(name, option);
-                button.focus();
+                setProp(name, option, false, true);
               });
               return item;
             }),
@@ -2645,7 +2652,8 @@
               return row;
             }),
           );
-          if (!props.length) defs.append(make("p", "props-file", "No props of its own."));
+          if (entry.propsProblem) defs.append(make("p", "props-problem", `Its props in .mergetray/ can't be shown. ${entry.propsProblem}`));
+          else if (!props.length) defs.append(make("p", "props-file", "No props of its own."));
           const parts = [title, defs];
           if (props.length) {
             // Previewing: the value of each, on the component in the frame.
@@ -2665,6 +2673,8 @@
               const row = make("div", "prop-control");
               row.append(make("span", "name", name));
               const kind = propControl(prop);
+              row.dataset.prop = name;
+              row.dataset.kind = kind;
               if (kind === "segmented") {
                 const options = prop.options ?? [];
                 const seg = make("div", "seg");
@@ -2678,14 +2688,13 @@
                   choice.setAttribute("role", "radio");
                   choice.setAttribute("aria-checked", String(option === value));
                   choice.tabIndex = option === value ? 0 : -1;
-                  choice.addEventListener("click", () => setProp(name, option));
+                  choice.addEventListener("click", () => setProp(name, option, false, true));
                   choice.addEventListener("keydown", (event) => {
                     const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
                     if (!step) return;
                     event.preventDefault();
                     const next = options[(index + step + options.length) % options.length];
-                    setProp(name, next);
-                    $("props").querySelector(`.seg[aria-label="${CSS.escape(name)}"] [aria-checked="true"]`)?.focus();
+                    setProp(name, next, false, true);
                   });
                   seg.append(choice);
                 });
@@ -2703,7 +2712,7 @@
                 toggle.setAttribute("role", "switch");
                 toggle.setAttribute("aria-checked", String(value === true));
                 toggle.setAttribute("aria-label", name);
-                toggle.addEventListener("click", () => setProp(name, value !== true));
+                toggle.addEventListener("click", () => setProp(name, value !== true, false, true));
                 row.append(toggle);
               } else {
                 const field = make("div", "field");

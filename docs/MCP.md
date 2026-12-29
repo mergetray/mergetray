@@ -110,8 +110,18 @@ destructive and open-world hints describe tools to clients and grant no rights.
 - `restart_preview` dispatches `Action::RestartPreview` on the caller's own
   stream (agents may target only their own stream; automation may too), which
   stops and starts again the servers it runs, or the one given by `serverId`.
-  It then waits up to two minutes for each to print its address and returns
-  `servers` (`serverId`, `name`, `state`, `url` or `simulator`). Agents writing a
+  It then waits for each to print its address and returns `servers`
+  (`serverId`, `name`, `state`, `url` or `simulator`), `restarted`, and
+  `pending`. The wait ends about 45 seconds after the call, inside the bridge's
+  60-second socket timeout and agents' own tool-call limits, with `pending:
+  true` while a server still starts. A call while a targeted server is still
+  starting (from a terminal started in the last ten minutes) doesn't dispatch
+  another restart; it only waits (`restarted: false`), so a retry doesn't
+  restart again. Each server restarts on its own: one whose teardown fails
+  keeps needing cleanup while the rest start again, and the first failure is
+  returned. A server removed from the repository can't start again: naming it
+  is refused before anything stops, and restarting every server leaves it
+  running. Agents writing a
   design system use it to check new routes instead of starting their own dev
   server; the workflow runner also restarts the stream's servers once such a
   session stops working.

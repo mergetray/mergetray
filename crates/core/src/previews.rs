@@ -1022,30 +1022,66 @@ impl Core {
     }
 
     /// Stops the servers the stream runs, or one of them, and starts each
-    /// again. Refused when none is running.
+    /// again. Refused when none is running, or when the one named was removed
+    /// from the repository; with every server, a removed one keeps running,
+    /// since it couldn't start again. Each server restarts on its own: one
+    /// that fails to stop keeps needing cleanup while the rest start again,
+    /// and the first failure is returned.
     pub(crate) fn restart_preview(
         &self,
         id: ActionId,
         stream_id: StreamId,
         server_id: Option<ServerId>,
     ) -> Result<ActionOutcome, CoreError> {
-        let running: Vec<ServerId> = self
-            .owned_previews(stream_id, server_id)?
-            .into_iter()
-            .map(|owned| owned.server_id)
-            .collect();
-        if running.is_empty() {
-            return Err(CoreError::invalid(
-                "No server is running in this stream to restart.",
-            ));
-        }
-        {
+        let (_stream, repository) =
+            self.stream_and_repository(stream_id, "This stream has no repository.")?;
+        let mut first_error = None;
+        let stopped = {
             let _claim = self.claim_preview_operation(stream_id, server_id)?;
-            self.tear_down_preview(id, stream_id, server_id)?;
-        }
+            // What runs now, with the claim held, so it's what teardown stops.
+            let running: Vec<ServerId> = self
+                .owned_previews(stream_id, server_id)?
+                .into_iter()
+                .map(|owned| owned.server_id)
+                .collect();
+            if running.is_empty() {
+                return Err(CoreError::invalid(
+                    "No server is running in this stream to restart.",
+                ));
+            }
+            let current = repository_servers(&*self.lock()?, repository.id)?;
+            let (startable, removed): (Vec<ServerId>, Vec<ServerId>) = running
+                .into_iter()
+                .partition(|running| current.iter().any(|server| server.id == *running));
+            if startable.is_empty() {
+                return Err(CoreError::invalid(if removed.len() == 1 {
+                    "This server was removed from the repository, so it can't start again. Stop it instead."
+                } else {
+                    "These servers were removed from the repository, so they can't start again. Stop them instead."
+                }));
+            }
+            let mut stopped = Vec::with_capacity(startable.len());
+            for server in startable {
+                match self.tear_down_preview(id, stream_id, Some(server)) {
+                    Ok(()) => stopped.push(server),
+                    Err(error) => {
+                        let _first = first_error.get_or_insert(error);
+                    }
+                }
+            }
+            stopped
+        };
         let mut outcome = None;
-        for server in running {
-            outcome = Some(self.start_preview(id, stream_id, server, (24, 100))?);
+        for server in stopped {
+            match self.start_preview(id, stream_id, server, (24, 100)) {
+                Ok(started) => outcome = Some(started),
+                Err(error) => {
+                    let _first = first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         outcome.ok_or_else(|| CoreError::invalid("No server is running in this stream to restart."))
     }
@@ -1096,7 +1132,16 @@ impl Core {
             {
                 continue;
             }
-            let _done = self.previews.lock()?.designing.remove(&session_id);
+            // Taken, so only one pass refreshes it.
+            if self
+                .previews
+                .lock()?
+                .designing
+                .remove(&session_id)
+                .is_none()
+            {
+                continue;
+            }
             // Nothing running is nothing to refresh, and no refused action to log.
             if self.owned_previews(stream_id, None)?.is_empty() {
                 continue;
@@ -1109,6 +1154,16 @@ impl Core {
                 },
             ) {
                 Ok(_) => {}
+                // Another preview operation holds the servers: still to
+                // refresh, on a later pass.
+                Err(CoreError::Conflict { .. }) => {
+                    let _previous = self
+                        .previews
+                        .lock()?
+                        .designing
+                        .insert(session_id, stream_id);
+                }
+                // Logged as the action's failure.
                 Err(error) => {
                     tracing::warn!(%stream_id, %error, "couldn't restart the preview after design work");
                 }

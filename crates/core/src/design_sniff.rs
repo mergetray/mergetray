@@ -132,8 +132,27 @@ const SKIPPED: &[&str] = &[
 ];
 /// Folders that say what's in them is a component.
 const COMPONENT_FOLDERS: &[&str] = &["components", "ui", "primitives"];
-/// Folders whose files are a stack's pages or layouts, not components.
+/// Folders whose files are a stack's pages or layouts, not components, unless
+/// they're in a components folder below it (`app/components/ui`).
 const ROUTE_FOLDERS: &[&str] = &["pages", "routes", "layouts", "app"];
+/// The files that are a route's module wherever they are below an `app` or
+/// `pages` folder: Next's App Router special files, and Remix's root.
+const ROUTE_FILES: &[&str] = &[
+    "page",
+    "layout",
+    "route",
+    "template",
+    "loading",
+    "error",
+    "global-error",
+    "not-found",
+    "global-not-found",
+    "forbidden",
+    "unauthorized",
+    "default",
+    "head",
+    "root",
+];
 const MOST_FILES: usize = 20_000;
 const MOST_NAMES: usize = 6;
 const MOST_LISTED: usize = 500;
@@ -270,12 +289,34 @@ pub(crate) fn walk(dir: &Path, depth: u32, files: &mut Vec<std::path::PathBuf>) 
     }
 }
 
+/// Whether the nearest folder that says what its files are is a components
+/// folder (`true`), a route folder (`false`), or neither (`None`): in
+/// `app/components/ui`, it's `ui`.
+fn nearest_says_component(folders: &[&str]) -> Option<bool> {
+    folders.iter().rev().find_map(|folder| {
+        if COMPONENT_FOLDERS.contains(folder) {
+            Some(true)
+        } else if ROUTE_FOLDERS.contains(folder) {
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether a file, by its name, is a route's own module: `+page.svelte`, or
+/// `page.tsx` and the other App Router special files below `app` or `pages`.
+fn is_route_module(stem: &str, folders: &[&str]) -> bool {
+    stem.starts_with('+')
+        || (folders
+            .iter()
+            .any(|folder| ["app", "pages"].contains(folder))
+            && ROUTE_FILES.contains(&stem))
+}
+
 /// The components a file defines, by name.
 fn components_in(kind: Kind, path: &Path, name: &str, folders: &[&str]) -> Vec<String> {
-    let in_components = folders
-        .iter()
-        .any(|folder| COMPONENT_FOLDERS.contains(folder));
-    let in_routes = folders.iter().any(|folder| ROUTE_FOLDERS.contains(folder));
+    let nearest = nearest_says_component(folders);
     match kind {
         Kind::Jsx => {
             let Some(stem) = name
@@ -284,11 +325,11 @@ fn components_in(kind: Kind, path: &Path, name: &str, folders: &[&str]) -> Vec<S
             else {
                 return Vec::new();
             };
-            if stem == "index" {
+            if stem == "index" || is_route_module(stem, folders) {
                 return Vec::new();
             }
             let named = stem.chars().next().is_some_and(char::is_uppercase);
-            let counts = (in_components && !in_routes)
+            let counts = nearest == Some(true)
                 || (named
                     && std::fs::read_to_string(path).is_ok_and(|text| exports_component(&text)));
             if counts {
@@ -301,7 +342,7 @@ fn components_in(kind: Kind, path: &Path, name: &str, folders: &[&str]) -> Vec<S
             let Some(stem) = name.strip_suffix(&format!(".{extension}")) else {
                 return Vec::new();
             };
-            if stem.starts_with('+') || (in_routes && !in_components) {
+            if is_route_module(stem, folders) || nearest == Some(false) {
                 return Vec::new();
             }
             vec![pascal(stem)]
@@ -506,6 +547,65 @@ mod tests {
         assert_eq!(found.stack.as_deref(), Some("Next.js"));
         assert_eq!(found.count, 0);
         assert!(found.names.is_empty());
+    }
+
+    #[test]
+    fn components_under_a_route_folder_count_but_its_route_modules_do_not() {
+        let root = checkout(
+            "next-app-components",
+            &[
+                ("package.json", NEXT),
+                (
+                    "src/app/components/ui/button.tsx",
+                    "export function Button() {}",
+                ),
+                (
+                    "src/app/components/ui/status-dot.tsx",
+                    "export const StatusDot = () => null",
+                ),
+                (
+                    "src/app/components/ui/layout.tsx",
+                    "export default function Layout() {}",
+                ),
+                ("src/app/page.tsx", "export default function Home() {}"),
+                (
+                    "src/app/dashboard/loading.tsx",
+                    "export default function Loading() {}",
+                ),
+                (
+                    "src/app/dashboard/not-found.tsx",
+                    "export default function NotFound() {}",
+                ),
+            ],
+        );
+        let found = sniff(&root);
+        assert_eq!(found.names, ["Button", "StatusDot"]);
+
+        let nuxt = checkout(
+            "nuxt-app-folder",
+            &[
+                ("package.json", r#"{"dependencies":{"nuxt":"4","vue":"3"}}"#),
+                ("app/components/AppCard.vue", "<template/>"),
+                ("app/pages/index.vue", "<template/>"),
+                ("app/pages/components/Thing.vue", "<template/>"),
+                ("app/layouts/default.vue", "<template/>"),
+            ],
+        );
+        assert_eq!(sniff(&nuxt).names, ["AppCard", "Thing"]);
+
+        let svelte = checkout(
+            "sveltekit-components-under-routes",
+            &[
+                (
+                    "package.json",
+                    r#"{"devDependencies":{"@sveltejs/kit":"2","svelte":"5"}}"#,
+                ),
+                ("src/routes/components/Card.svelte", "<div/>"),
+                ("src/routes/components/+page.svelte", "<h1/>"),
+                ("src/routes/blog/Post.svelte", "<h1/>"),
+            ],
+        );
+        assert_eq!(sniff(&svelte).names, ["Card"]);
     }
 
     #[test]

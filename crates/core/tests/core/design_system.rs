@@ -341,6 +341,54 @@ fn a_page_says_which_file_it_comes_from_and_whether_the_stream_changed_it() {
 }
 
 #[test]
+fn a_page_untracked_with_its_content_unchanged_is_unchanged_as_in_codes_branch_view() {
+    use mergetray_core::stream_code::CodeScope;
+
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    std::fs::write(
+        fixture.seed.join("package.json"),
+        r#"{"dependencies":{"next":"16","react":"19"}}"#,
+    )
+    .unwrap();
+    let page = fixture.seed.join("src/app/page.tsx");
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(&page, "export default function Page() { return null }\n").unwrap();
+    git(&fixture.seed, &["add", "."]);
+    let _sha = commit(&fixture.seed, "Add a page");
+    git(&fixture.seed, &["push", "-q", "origin", "main"]);
+    let stream = h.create("Design", Some(fixture.repository), None);
+    let _ready = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap();
+    let path = PathBuf::from(h.environment(stream).path);
+    let shown = |h: &Harness| {
+        h.core
+            .stream_code(stream, CodeScope::Branch)
+            .unwrap()
+            .unwrap()
+            .files
+            .iter()
+            .any(|file| file.path == "src/app/page.tsx")
+    };
+
+    // Removed from the index but left on disk as it was: the Branch view
+    // shows nothing for it, so neither does the page.
+    git(&path, &["rm", "-q", "--cached", "src/app/page.tsx"]);
+    assert!(!shown(&h));
+    assert!(!h.core.page_source(stream, "/").unwrap().unwrap().changed);
+
+    // Its content changes too: now both show it.
+    std::fs::write(
+        path.join("src/app/page.tsx"),
+        "export default function Home() { return null }\n",
+    )
+    .unwrap();
+    assert!(shown(&h));
+    assert!(h.core.page_source(stream, "/").unwrap().unwrap().changed);
+}
+
+#[test]
 fn a_page_in_a_repo_that_isnt_next_has_no_source() {
     let h = harness();
     let fixture = h.register_clone("widgets");

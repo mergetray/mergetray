@@ -26,7 +26,7 @@ Tap, swipe, long-press, type, press a key, or press a hardware button in this st
 
 **Session** · `(serverId?)`
 
-Restart this stream's preview servers (the dev servers MergeTray runs for Design), or one of them, then wait until each prints its address. Use it after adding files a running dev server may not pick up, such as new routes, instead of starting a dev server of your own or copying the worktree. Returns each server's state and address.
+Restart this stream's preview servers (the dev servers MergeTray runs for Design), or one of them, then wait until each prints its address. Use it after adding files a running dev server may not pick up, such as new routes, instead of starting a dev server of your own or copying the worktree. Returns each server's state and address, whether it restarted them, and pending: true when one is still starting after about 45 seconds. Then call it again: while a server is still starting from a restart, it waits for that one instead of restarting it again.
 
 ### `resolve_stream`
 

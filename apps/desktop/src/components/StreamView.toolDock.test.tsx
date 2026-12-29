@@ -11,6 +11,7 @@ import { backend } from "../api";
 import { currentToolsMenu, mockBackend, selectToolMenuItem } from "../api/mock";
 import type { AlphaFeature } from "../bindings/AlphaFeature";
 import type { ReadSource } from "../bindings/ReadSource";
+import { requestCodeFile, takeCodeFile } from "../lib/codeFocus";
 import { rememberTab } from "../lib/streamTabs";
 import {
   defaultToolLayout,
@@ -249,6 +250,16 @@ it("closes Sessions, remembers it, and reopens it for a session link", async () 
   } finally {
     linked.close();
   }
+});
+
+it("drops a file it asked Code to show when the stream closes", async () => {
+  await setAlpha([]);
+  const [id] = await streamIds();
+  const stream = await open(id);
+  // A file that never loads, so Code keeps waiting for it.
+  requestCodeFile(id, "not/in/this/branch.ts");
+  stream.close();
+  expect(takeCodeFile(id, () => true)).toBeNull();
 });
 
 it("preserves an unsent answer when switching between Sessions and Code", async () => {

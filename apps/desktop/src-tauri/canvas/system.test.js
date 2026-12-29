@@ -1,4 +1,8 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import "./system.js";
 
 const offer = (sniff) => globalThis.designOffer(sniff);
@@ -236,5 +240,121 @@ describe("a component's props on the canvas", () => {
 
   it("leaves out values a prop doesn't have, and props the component doesn't", () => {
     expect(globalThis.propsQuery(props, { variant: "neon", disabled: "yes", label: 3, colour: "red" })).toBe("");
+  });
+});
+
+describe("a component's props as the library describes them", () => {
+  const good = {
+    size: { type: "select", options: ["sm", "md", "lg"], default: "md" },
+    disabled: { type: "boolean", default: false },
+    label: { type: "text", default: "Save" },
+  };
+
+  it("finds nothing wrong with props of known types and fitting defaults", () => {
+    expect(globalThis.propsProblem(good)).toBe("");
+    expect(globalThis.propsProblem(undefined)).toBe("");
+    expect(globalThis.propsProblem({})).toBe("");
+    expect(globalThis.propsProblem({ size: { type: "select", options: ["sm"] } })).toBe("");
+  });
+
+  it("says which prop is wrong, and how", () => {
+    expect(globalThis.propsProblem({ size: { type: "select", options: { sm: "Small", lg: "Large" } } })).toBe(
+      "size: options should be a list of text.",
+    );
+    expect(globalThis.propsProblem({ size: { type: "select", options: ["sm", 2] } })).toBe(
+      "size: options should be a list of text.",
+    );
+    expect(globalThis.propsProblem({ size: { type: "select", options: ["sm"], default: "xl" } })).toBe(
+      "size: the default isn't one of its options.",
+    );
+    expect(globalThis.propsProblem({ disabled: { type: "boolean", default: "no" } })).toBe(
+      "disabled: the default should be true or false.",
+    );
+    expect(globalThis.propsProblem({ label: { type: "text", default: 3 } })).toBe("label: the default should be text.");
+    expect(globalThis.propsProblem({ tone: { type: "color" } })).toBe("tone: unknown type “color”.");
+    expect(globalThis.propsProblem({ tone: "red" })).toBe("tone: unknown type.");
+    expect(globalThis.propsProblem(["size"])).toBe("props should name each prop.");
+    expect(globalThis.propsProblem("size")).toBe("props should name each prop.");
+  });
+
+  // At the library's boundary: a component with props that can't be read
+  // keeps its place, without props, and says why.
+  it("sets aside props it can't read when the library loads", () => {
+    const bad = { size: { type: "select", options: { sm: "Small" } } };
+    expect(
+      globalThis.checkLibrary([
+        { name: "Button", folder: "ui", props: good },
+        { name: "Badge", folder: "ui", props: bad },
+      ]),
+    ).toEqual([
+      { name: "Button", folder: "ui", props: good, propsProblem: "" },
+      { name: "Badge", folder: "ui", props: {}, propsProblem: "size: options should be a list of text." },
+    ]);
+  });
+
+  it("drops entries that aren't components", () => {
+    expect(globalThis.checkLibrary([null, "Button", { folder: "ui" }, { name: "Card", folder: "ui" }])).toEqual([
+      { name: "Card", folder: "ui", props: {}, propsProblem: "" },
+    ]);
+    expect(globalThis.checkLibrary({ name: "Card" })).toEqual([]);
+  });
+
+  it("doesn't throw on malformed props in its other helpers", () => {
+    const options = { sm: "Small" };
+    expect(globalThis.propControl({ type: "select", options })).toBe("segmented");
+    expect(globalThis.propSummary({ type: "select", options })).toBe("");
+    expect(globalThis.propsQuery({ size: { type: "select", options } }, { size: "sm" })).toBe("");
+    expect(globalThis.propsQuery("size", { 0: "s" })).toBe("");
+    expect(globalThis.propsQuery([{ type: "text" }], { 0: "s" })).toBe("");
+  });
+});
+
+describe("focus after a prop's control is drawn again", () => {
+  const draw = () => {
+    document.body.innerHTML = `<div id="props">
+      <div class="prop-control" data-prop="size" data-kind="segmented"><div class="seg" role="radiogroup">
+        <button role="radio" aria-checked="false">sm</button><button role="radio" aria-checked="true">lg</button></div></div>
+      <div class="prop-control" data-prop="variant" data-kind="menu"><button class="prop-menu">ghost</button></div>
+      <div class="prop-control" data-prop="disabled" data-kind="switch"><button class="switch" role="switch"></button></div>
+      <div class="prop-control" data-prop="label" data-kind="text"><div class="field"><input /></div></div>
+    </div>`;
+    return document.getElementById("props");
+  };
+
+  it("focuses the new control for the same prop", () => {
+    const box = draw();
+    expect(globalThis.focusProp(box, "size", "segmented")).toBe(true);
+    expect(document.activeElement?.textContent).toBe("lg");
+    expect(globalThis.focusProp(box, "variant", "menu")).toBe(true);
+    expect(document.activeElement?.className).toBe("prop-menu");
+    expect(globalThis.focusProp(box, "disabled", "switch")).toBe(true);
+    expect(document.activeElement?.className).toBe("switch");
+  });
+
+  it("leaves focus be when the prop is gone, or shown another way", () => {
+    const box = draw();
+    expect(globalThis.focusProp(box, "colour", "menu")).toBe(false);
+    expect(globalThis.focusProp(box, "variant", "switch")).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  const page = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "canvas.html"), "utf8");
+  it("puts focus back on the replacement after a choice, and not while typing", () => {
+    expect(page).toMatch(/function setProp\(name, value, later = false, refocus = false\) \{[\s\S]{0,400}drawProps\(\);\s*if \(refocus\) focusProp\(\$\("props"\), name, /);
+    expect(page).toMatch(/if \(later\) \{\s*propTyping = setTimeout\(open, 300\);\s*return;/);
+    expect(page).toMatch(/setProp\(name, option, false, true\);\s*\}\);/);
+    expect(page).toMatch(/setProp\(name, next, false, true\);\s*\}\);/);
+    expect(page).toMatch(/setProp\(name, value !== true, false, true\)/);
+    expect(page).not.toMatch(/button\.focus\(\);\s*\}\);\s*return item;/);
+  });
+});
+
+describe("the library as the canvas reads it", () => {
+  const page = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "canvas.html"), "utf8");
+  it("checks every component's props as it loads", () => {
+    expect(page).toMatch(/library = checkLibrary\(found\);/);
+  });
+  it("says what's wrong with props it set aside, in their place", () => {
+    expect(page).toMatch(/if \(entry\.propsProblem\)[\s\S]{0,200}"props-problem"/);
   });
 });

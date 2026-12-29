@@ -92,27 +92,80 @@ globalThis.designProgressView = ({ progress, library, sniff, donePolls = 0 }) =>
 // page is asked to show. A few short options sit side by side; more open a menu.
 const SEGMENTS = 4;
 const SEGMENT_LETTERS = 24;
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** A select prop's options, or none when they aren't a list of text. */
+const optionsOf = (prop) =>
+  Array.isArray(prop?.options) && prop.options.every((option) => typeof option === "string") ? prop.options : [];
+/** What's wrong with one prop's description, or "" when it can be shown. */
+const propProblem = (name, prop) => {
+  if (!isRecord(prop) || typeof prop.type !== "string") return `${name}: unknown type.`;
+  const has = "default" in prop && prop.default !== undefined;
+  if (prop.type === "select") {
+    if (!Array.isArray(prop.options) || !prop.options.every((option) => typeof option === "string")) {
+      return `${name}: options should be a list of text.`;
+    }
+    return has && !prop.options.includes(prop.default) ? `${name}: the default isn't one of its options.` : "";
+  }
+  if (prop.type === "boolean") return has && typeof prop.default !== "boolean" ? `${name}: the default should be true or false.` : "";
+  if (prop.type === "text") return has && typeof prop.default !== "string" ? `${name}: the default should be text.` : "";
+  return `${name}: unknown type “${prop.type}”.`;
+};
+/** What's wrong with a component's `meta.props`, in a line, or "" when every prop can be shown. */
+globalThis.propsProblem = (props) => {
+  if (props === undefined || props === null) return "";
+  if (!isRecord(props)) return "props should name each prop.";
+  for (const [name, prop] of Object.entries(props)) {
+    const problem = propProblem(name, prop);
+    if (problem) return problem;
+  }
+  return "";
+};
+/** The library as the page's server lists it, checked once as it loads: only
+ * named components, and props only when every one can be shown. The rest
+ * keep their place without props, and say why (`propsProblem`). */
+globalThis.checkLibrary = (components) =>
+  (Array.isArray(components) ? components : [])
+    .filter((entry) => isRecord(entry) && typeof entry.name === "string" && entry.name)
+    .map((entry) => {
+      const propsProblem = globalThis.propsProblem(entry.props);
+      const folder = typeof entry.folder === "string" ? entry.folder : "";
+      return { ...entry, folder, props: propsProblem ? {} : (entry.props ?? {}), propsProblem };
+    });
 globalThis.propControl = (prop) => {
   if (prop?.type === "boolean") return "switch";
   if (prop?.type !== "select") return "text";
-  const options = prop.options ?? [];
+  const options = optionsOf(prop);
   return options.length <= SEGMENTS && options.join("").length <= SEGMENT_LETTERS ? "segmented" : "menu";
 };
 globalThis.propSummary = (prop) =>
-  prop?.type === "select" ? (prop.options ?? []).join(", ") : prop?.type === "boolean" ? "on, off" : "text";
+  prop?.type === "select" ? optionsOf(prop).join(", ") : prop?.type === "boolean" ? "on, off" : "text";
 /** `props=<JSON>` with the values chosen that differ from their defaults and that the prop has; "" for none. */
 globalThis.propsQuery = (props, values) => {
   const chosen = {};
-  for (const [name, prop] of Object.entries(props ?? {})) {
-    if (!(name in (values ?? {}))) continue;
+  if (!isRecord(props) || !isRecord(values)) return "";
+  for (const [name, prop] of Object.entries(props)) {
+    if (!(name in values)) continue;
     const value = values[name];
     const fits =
       prop?.type === "select"
-        ? (prop.options ?? []).includes(value)
+        ? optionsOf(prop).includes(value)
         : prop?.type === "boolean"
           ? typeof value === "boolean"
-          : typeof value === "string";
+          : prop?.type === "text" && typeof value === "string";
     if (fits && value !== prop?.default) chosen[name] = value;
   }
   return Object.keys(chosen).length ? `props=${encodeURIComponent(JSON.stringify(chosen))}` : "";
+};
+/** Focuses `name`'s control in `box` (#props) once it's drawn again, when it's
+ * still shown as `kind`: the chosen option of a segmented control, the menu's
+ * button, the switch, or the text field. Whether it found one. */
+globalThis.focusProp = (box, name, kind) => {
+  const row = [...box.querySelectorAll(".prop-control")].find((each) => each.dataset.prop === name);
+  if (!row || row.dataset.kind !== kind) return false;
+  const target =
+    kind === "segmented"
+      ? (row.querySelector('[role="radio"][aria-checked="true"]') ?? row.querySelector('[role="radio"]'))
+      : row.querySelector({ menu: ".prop-menu", switch: ".switch", text: "input" }[kind] ?? "input");
+  target?.focus();
+  return Boolean(target);
 };

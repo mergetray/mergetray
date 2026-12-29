@@ -111,6 +111,8 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
   padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.08), 0 10px 30px rgb(0 0 0 / 0.2); font-size: 12px; scrollbar-width: thin;
 }
+/* It has the focus while open; the option the keys are on shows instead. */
+.listbox:focus { outline: none; }
 .listbox .option { display: flex; align-items: center; gap: 10px; height: 28px; padding: 0 8px 0 10px; border-radius: 5px; cursor: default; }
 .listbox .option .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .listbox .option.active { background: color-mix(in srgb, var(--text) 8%, transparent); }
