@@ -22,6 +22,7 @@ use ts_rs::TS;
 
 use crate::Core;
 use crate::actions::{Action, ActionOutcome, Actor};
+use crate::design_progress::DesignWorkKind;
 use crate::domain::{Attention, Repository, TerminalEndReason, TerminalSession};
 use crate::error::CoreError;
 use crate::events::{Event, EventPayload};
@@ -220,15 +221,15 @@ struct Registry {
     /// working, the stream's servers restart to serve what it wrote.
     designing: HashMap<SessionId, StreamId>,
     /// The latest design-system session for each stream, this run, and
-    /// whether it writes a starter set: the canvas shows its progress.
-    design_latest: HashMap<StreamId, (SessionId, bool)>,
+    /// what it does: the canvas shows its progress.
+    design_latest: HashMap<StreamId, (SessionId, DesignWorkKind)>,
 }
 
 /// A stream's latest design-system session, as the canvas follows it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DesignWork {
     pub session_id: SessionId,
-    pub creating: bool,
+    pub kind: DesignWorkKind,
     /// The stream's servers are yet to restart for it.
     pub restart_pending: bool,
 }
@@ -1097,18 +1098,20 @@ impl Core {
         outcome.ok_or_else(|| CoreError::invalid("No server is running in this stream to restart."))
     }
 
-    /// Remembers a session that writes the stream's design system.
+    /// Remembers a session that writes the stream's design system. Tokens
+    /// are CSS the dev server picks up itself, so their session doesn't
+    /// restart it.
     pub(crate) fn register_design_work(
         &self,
         session_id: SessionId,
         stream_id: StreamId,
-        creating: bool,
+        kind: DesignWorkKind,
     ) -> Result<(), CoreError> {
         let mut registry = self.previews.lock()?;
-        let _previous = registry.designing.insert(session_id, stream_id);
-        let _previous = registry
-            .design_latest
-            .insert(stream_id, (session_id, creating));
+        if kind != DesignWorkKind::Tokens {
+            let _previous = registry.designing.insert(session_id, stream_id);
+        }
+        let _previous = registry.design_latest.insert(stream_id, (session_id, kind));
         Ok(())
     }
 
@@ -1118,9 +1121,9 @@ impl Core {
         Ok(registry
             .design_latest
             .get(&stream_id)
-            .map(|&(session_id, creating)| DesignWork {
+            .map(|&(session_id, kind)| DesignWork {
                 session_id,
-                creating,
+                kind,
                 restart_pending: registry.designing.contains_key(&session_id),
             }))
     }

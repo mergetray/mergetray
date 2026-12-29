@@ -1664,7 +1664,13 @@ impl Core {
                     &file,
                     &prop_names,
                 );
-                self.start_design_work(id, stream_id, None, &prompt, false)
+                self.start_design_work(
+                    id,
+                    stream_id,
+                    None,
+                    &prompt,
+                    crate::design_progress::DesignWorkKind::Describe,
+                )
             });
         if started.is_err() {
             // Nothing half done: the component goes and the frame comes back.

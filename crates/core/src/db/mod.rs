@@ -62,7 +62,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_oracle_prompt_overrides.sql"),
     include_str!("migrations/0032_spoken_queued_messages.sql"),
     include_str!("migrations/0033_remove_voice_acknowledgements.sql"),
-    include_str!("migrations/0034_sketches.sql"),
+    include_str!("migrations/0034_promote_voice_for_dingus.sql"),
+    include_str!("migrations/0035_session_output_read_sources.sql"),
+    include_str!("migrations/0036_sketches.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2120,6 +2122,28 @@ mod tests {
     }
 
     #[test]
+    fn migration_0034_drops_only_the_voice_for_dingus_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","voice_for_dingus","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            (r#"["voice_for_dingus"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(33);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
+    }
+
+    #[test]
     fn migration_0028_marks_read_answers_reviewed() {
         /// A turn: its id, whether it gave a final answer, and whether that was read.
         type Turn = (&'static str, bool, bool);
@@ -2956,5 +2980,351 @@ mod tests {
                 "SQL projection disagreed with reading::meaningful_change for {change:?}"
             );
         }
+    }
+
+    fn seed_migration_0035_fixture(conn: &Connection) {
+        conn.execute_batch(
+            r#"
+            INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+            VALUES ('stream-a', 'A', '', 'user', 'active', 0, 0),
+                   ('stream-b', 'B', '', 'user', 'done', 0, 0);
+
+            INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+            VALUES ('env-a', 'stream-a', NULL, 'standalone', '/tmp/env-a', '', '', '', 'active', 0),
+                   ('env-b', 'stream-b', NULL, 'standalone', '/tmp/env-b', '', '', '', 'active', 0);
+
+            INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
+            VALUES ('wf-1', '{}', 1, 'enabled', 0, 0);
+
+            INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                                  title, brief, state, created_at, updated_at)
+            VALUES ('sess-a', 'stream-a', 'env-a', 'codex', 'thr-a', 'A', '', 'idle', 0, 0),
+                   ('sess-b', 'stream-b', 'env-b', 'codex', 'thr-b', 'B', '', 'idle', 0, 0);
+
+            INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+            VALUES ('sess-a', 't-inprog', 'in_progress', 1, NULL),
+                   ('sess-a', 't-nonfinal', 'completed', 2, 20),
+                   ('sess-a', 't-null-ts', 'completed', 3, NULL),
+                   ('sess-a', 't-read', 'completed', 4, 40),
+                   ('sess-a', 't-unread', 'completed', 5, 50),
+                   ('sess-a', 't-wf-failed', 'completed', 6, 60),
+                   ('sess-a', 't-wf-attn', 'completed', 7, 70),
+                   ('sess-a', 't-wf-reviewed', 'completed', 8, 80),
+                   ('sess-a', 't-wf-released', 'completed', 9, 90),
+                   ('sess-b', 't-wf-done', 'completed', 10, 100);
+
+            INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+            VALUES ('sess-a', 'i1', 't-inprog', 1, '{"type":"agent_message","text":"x","finalAnswer":true}', 10),
+                   ('sess-a', 'i2', 't-nonfinal', 2, '{"type":"agent_message","text":"x","finalAnswer":false}', 20),
+                   ('sess-a', 'i3', 't-null-ts', 3, '{"type":"agent_message","text":"x","finalAnswer":true}', 30),
+                   ('sess-a', 'i4', 't-read', 4, '{"type":"agent_message","text":"x","finalAnswer":true}', 40),
+                   ('sess-a', 'i5', 't-unread', 5, '{"type":"agent_message","text":"x","finalAnswer":true}', 50),
+                   ('sess-a', 'i6', 't-wf-failed', 6, '{"type":"agent_message","text":"x","finalAnswer":true}', 60),
+                   ('sess-a', 'i7', 't-wf-attn', 7, '{"type":"agent_message","text":"x","finalAnswer":true}', 70),
+                   ('sess-a', 'i8', 't-wf-reviewed', 8, '{"type":"agent_message","text":"x","finalAnswer":true}', 80),
+                   ('sess-a', 'i9', 't-wf-released', 9, '{"type":"agent_message","text":"x","finalAnswer":true}', 90),
+                   ('sess-b', 'i10', 't-wf-done', 10, '{"type":"agent_message","text":"x","finalAnswer":true}', 100);
+
+            INSERT INTO read_marks (stream_id, source)
+            VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-read'));
+
+            INSERT INTO workflow_runs (id, workflow_id, status, stream_id, queued_at, run_json)
+            VALUES ('wr-failed', 'wf-1', 'failed', 'stream-a', 1,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-failed"}]}'),
+                   ('wr-attn', 'wf-1', 'succeeded', 'stream-a', 2,
+                    '{"needsAttention":true,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-attn"}]}'),
+                   ('wr-reviewed', 'wf-1', 'succeeded', 'stream-a', 3,
+                    '{"needsAttention":false,"reviewedAt":999,"steps":[{"sessionId":"sess-a","turnId":"t-wf-reviewed"}]}'),
+                   ('wr-released', 'wf-1', 'succeeded', 'stream-a', 4,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-released"}]}'),
+                   ('wr-done', 'wf-1', 'succeeded', 'stream-b', 5,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-b","turnId":"t-wf-done"}]}');
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_0035_backfills_session_output_read_sources() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        let rows: Vec<(String, String, String, Option<i64>, bool, bool)> = conn
+            .prepare(
+                "SELECT session_id, turn_id, stream_id, completed_at, is_read, workflow_owned
+                 FROM session_output_read_sources
+                 ORDER BY completed_at, turn_rowid",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "sess-a".to_owned(),
+                    "t-null-ts".to_owned(),
+                    "stream-a".to_owned(),
+                    None,
+                    false,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-read".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(40),
+                    true,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-unread".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(50),
+                    false,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-failed".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(60),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-attn".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(70),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-reviewed".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(80),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-released".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(90),
+                    false,
+                    false
+                ),
+                (
+                    "sess-b".to_owned(),
+                    "t-wf-done".to_owned(),
+                    "stream-b".to_owned(),
+                    Some(100),
+                    false,
+                    true
+                ),
+            ]
+        );
+    }
+
+    fn projected_session_output(
+        conn: &Connection,
+        session: &str,
+        turn: &str,
+    ) -> Option<(String, Option<i64>, bool, bool)> {
+        conn.query_row(
+            "SELECT stream_id, completed_at, is_read, workflow_owned
+             FROM session_output_read_sources
+             WHERE session_id = ?1 AND turn_id = ?2",
+            params![session, turn],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_0035_triggers_track_turns_items_and_marks() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+        let exec = |sql: &str| {
+            let _rows = conn.execute(sql, []).unwrap();
+        };
+
+        // 1. Finishing an in-progress turn with a final answer adds it; reverting removes it.
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-inprog"), None);
+        exec(
+            "UPDATE session_turns SET status = 'completed', completed_at = 110 WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-inprog"),
+            Some(("stream-a".to_owned(), Some(110), false, false))
+        );
+        exec(
+            "UPDATE session_turns SET status = 'in_progress', completed_at = NULL WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-inprog"), None);
+
+        // 2. Late final-answer item insert and multi-final-answer delete.
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+        exec(
+            "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+             VALUES ('sess-a', 'i-late-1', 't-nonfinal', 20, '{\"type\":\"agent_message\",\"text\":\"ok\",\"finalAnswer\":true}', 25),
+                    ('sess-a', 'i-late-2', 't-nonfinal', 21, '{\"type\":\"agent_message\",\"text\":\"ok2\",\"finalAnswer\":true}', 26)",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            Some(("stream-a".to_owned(), Some(20), false, false))
+        );
+        exec("DELETE FROM session_items WHERE item_id = 'i-late-1'");
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec("DELETE FROM session_items WHERE item_id = 'i-late-2'");
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+
+        // 3. Updating non-final item to final and back, plus UPSERT on an already-projected turn.
+        exec(
+            "UPDATE session_items SET item_json = '{\"type\":\"agent_message\",\"text\":\"ok\",\"finalAnswer\":true}' WHERE item_id = 'i2'",
+        );
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec(
+            "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+             VALUES ('sess-a', 'i2', 't-nonfinal', 2, '{\"type\":\"agent_message\",\"text\":\"ok2\",\"finalAnswer\":true}', 22)
+             ON CONFLICT (session_id, item_id) DO UPDATE SET item_json = excluded.item_json, completed_at = excluded.completed_at",
+        );
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec(
+            "UPDATE session_items SET item_json = '{\"type\":\"agent_message\",\"text\":\"x\",\"finalAnswer\":false}' WHERE item_id = 'i2'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+
+        // 4. Live read_marks insert & delete + pre-existing read_mark before turn completes.
+        exec(
+            "INSERT INTO read_marks (stream_id, source) VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-unread'))",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-unread"),
+            Some(("stream-a".to_owned(), Some(50), true, false))
+        );
+        exec(
+            "DELETE FROM read_marks WHERE stream_id = 'stream-a' AND source = json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-unread')",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-unread"),
+            Some(("stream-a".to_owned(), Some(50), false, false))
+        );
+        exec(
+            "INSERT INTO read_marks (stream_id, source) VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-inprog'))",
+        );
+        exec(
+            "UPDATE session_turns SET status = 'completed', completed_at = 115 WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-inprog"),
+            Some(("stream-a".to_owned(), Some(115), true, false))
+        );
+    }
+
+    #[test]
+    fn migration_0035_triggers_track_workflows_and_deletes() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        // 1. Workflow run status/needsAttention/reviewedAt updates and delete.
+        let _rows = conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'succeeded' WHERE id = 'wr-failed'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-failed"),
+            Some(("stream-a".to_owned(), Some(60), false, false))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE workflow_runs SET run_json = json_set(run_json, '$.needsAttention', json('false'))
+                 WHERE id = 'wr-attn'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-attn"),
+            Some(("stream-a".to_owned(), Some(70), false, false))
+        );
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM workflow_runs WHERE id = 'wr-reviewed'", [])
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-reviewed"),
+            Some(("stream-a".to_owned(), Some(80), false, false))
+        );
+
+        // 2. Stream attention toggling done <-> active updates workflow_owned for workflow turns.
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, true))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE streams SET attention = 'active' WHERE id = 'stream-b'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, false))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE streams SET attention = 'done' WHERE id = 'stream-b'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, true))
+        );
+
+        // 3. Deleting a session or turn removes its projected rows (even with FK OFF).
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM sessions WHERE id = 'sess-b'", [])
+            .unwrap();
+        assert_eq!(projected_session_output(&conn, "sess-b", "t-wf-done"), None);
+
+        let _rows = conn
+            .execute(
+                "DELETE FROM session_turns WHERE session_id = 'sess-a' AND turn_id = 't-unread'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-unread"), None);
     }
 }

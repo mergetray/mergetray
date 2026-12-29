@@ -4,6 +4,7 @@ import type { AgentTask } from "./AgentTask";
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalLevel } from "./ApprovalLevel";
+import type { ApprovedToken } from "./ApprovedToken";
 import type { AttentionChange } from "./AttentionChange";
 import type { CommentChange } from "./CommentChange";
 import type { CommentProgress } from "./CommentProgress";
@@ -110,7 +111,7 @@ teardownCommand: string | null, } | { "type": "restart_preview", streamId: Strea
 /**
  * Where under `components/` it goes, such as `ui`.
  */
-folder: string, props: Array<DraftProp>, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+folder: string, props: Array<DraftProp>, } | { "type": "add_design_tokens", streamId: StreamId, provider?: SessionProvider | null, tokens: Array<ApprovedToken>, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */

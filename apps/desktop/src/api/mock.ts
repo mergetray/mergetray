@@ -5137,6 +5137,23 @@ function execute(action: Action, notify = true): ActionOutcome {
           effort: null,
         });
       }
+      case "add_design_tokens": {
+        const stream = findStream(action.streamId);
+        const repository = repositoryOf(stream.id);
+        if (!repository)
+          fail({ kind: "invalid", message: "Adding design tokens needs a repository." });
+        if (!action.tokens.length) fail({ kind: "invalid", message: "No tokens to add." });
+        return execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider ?? settings.defaultAgent ?? "codex",
+          streamId: stream.id,
+          prompt: `Add design tokens to ${repositoryLabel(repository)}`,
+          files: [],
+          model: null,
+          effort: null,
+        });
+      }
       case "set_up_preview": {
         const stream = findStream(action.streamId);
         const repository = repositoryOf(stream.id);

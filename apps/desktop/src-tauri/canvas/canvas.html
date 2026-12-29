@@ -556,6 +556,86 @@
       #tree:focus-visible #pill { box-shadow: inset 0 0 0 1.5px var(--on); }
       #bar.glide { transition: left 420ms cubic-bezier(0.2, 0.9, 0.25, 1); }
       #frame.glide.slow { transition-duration: 420ms; }
+      /* Design tokens: the Tokens group in the Design system section, and a
+         category's page, shown in place of the page (tokens.js). */
+      #token-list { display: grid; gap: 0; padding: 0 8px 10px; }
+      #token-list[hidden], #token-page[hidden] { display: none; }
+      #token-list h3 {
+        margin: 8px 0 2px; padding: 0 12px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.05em;
+        text-transform: uppercase; color: var(--quiet);
+      }
+      #token-list .none { margin: 0; padding: 4px 12px 0 12px; font-size: 12px; color: var(--quiet); }
+      #token-list button { display: flex; align-items: center; gap: 8px; width: 100%; height: var(--row); padding: 0 12px 0 22px; text-align: left; }
+      #token-list button:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+      #token-list button[aria-current="true"] { background: color-mix(in srgb, var(--on) 16%, transparent); }
+      #token-list small { margin-left: auto; font-size: 11px; color: var(--quiet); font-variant-numeric: tabular-nums; }
+      .token-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--quiet); opacity: 0.5; }
+      .token-dot[data-status="good"] { background: #22a05b; opacity: 1; }
+      .token-dot[data-status="needs_work"] { background: #e3912b; opacity: 1; }
+      body.tokens #frame, body.tokens #marks { visibility: hidden; }
+      #token-page {
+        position: fixed; top: 0; bottom: 0; overflow: auto; padding: 28px 32px 96px;
+        background: var(--ground); scrollbar-width: thin;
+      }
+      #token-page > * { max-width: 960px; margin-left: auto; margin-right: auto; }
+      #token-page h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 20px; font-weight: 650; }
+      #token-page h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+      .token-head { display: grid; gap: 6px; margin-bottom: 18px; }
+      .token-head .token-back { justify-self: start; margin-bottom: 6px; }
+      .token-status { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--quiet); }
+      .token-status.good { background: color-mix(in srgb, #22a05b 18%, transparent); color: color-mix(in srgb, #22a05b 60%, var(--text)); }
+      .token-status.needs_work { background: color-mix(in srgb, #e3912b 20%, transparent); color: color-mix(in srgb, #e3912b 60%, var(--text)); }
+      .token-line { margin: 0; color: var(--quiet); }
+      .token-note { margin: 0; font-size: 12px; color: var(--quiet); }
+      .token-card { margin-bottom: 18px; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+      .token-progress { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+      .token-progress p { margin: 0; }
+      .token-progress .failed { color: var(--edited); }
+      .token-values { display: grid; gap: 0; }
+      .token-row { display: grid; grid-template-columns: 132px minmax(0, 1fr) auto auto; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
+      .token-row:first-child { border-top: 0; }
+      .token-row .token-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 12px; }
+      .token-row .token-value { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--quiet); }
+      .token-chip { padding: 2px 7px; border-radius: 999px; font-size: 11px; white-space: nowrap; background: color-mix(in srgb, var(--text) 8%, transparent); }
+      .token-chip.tokenised { background: color-mix(in srgb, var(--on) 16%, transparent); }
+      .token-chip.near_duplicate { background: color-mix(in srgb, #e3912b 22%, transparent); }
+      .token-uses { padding: 2px 6px; border: 0; background: none; color: var(--on); font-variant-numeric: tabular-nums; cursor: pointer; }
+      .token-uses:disabled { color: var(--quiet); cursor: default; }
+      .token-places { grid-column: 1 / -1; display: grid; justify-items: start; gap: 2px; padding: 4px 0 4px 144px; }
+      .token-places button { padding: 1px 4px; border: 0; background: none; color: var(--on); font: 11.5px ui-monospace, monospace; cursor: pointer; }
+      .token-places .token-show { font: inherit; margin-top: 4px; }
+      .token-samples { display: flex; gap: 6px; align-items: center; min-height: 32px; }
+      .token-swatch { display: grid; justify-items: center; gap: 2px; font-size: 10px; color: var(--quiet); }
+      .token-swatch span { width: 48px; height: 28px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--text) 14%, transparent); }
+      .token-swatch.dark span { outline: 3px solid #18181b; outline-offset: -3px; }
+      .token-swatch .unknown { background: repeating-linear-gradient(45deg, transparent 0 4px, color-mix(in srgb, var(--text) 10%, transparent) 4px 8px); }
+      .token-type { overflow: hidden; max-width: 132px; white-space: nowrap; text-overflow: ellipsis; }
+      .token-bar { height: 12px; max-width: 132px; min-width: 1px; border-radius: 2px; background: color-mix(in srgb, var(--on) 55%, transparent); }
+      .token-tile { width: 40px; height: 40px; border: 1.5px solid var(--text); background: var(--panel); }
+      .token-shadow { width: 56px; height: 36px; border-radius: 6px; background: var(--panel); }
+      .token-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 18px; }
+      .token-compare .token-card { margin: 0; }
+      .token-group { padding: 6px 0; border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
+      .token-group:first-of-type { border-top: 0; }
+      .token-fold { display: flex; align-items: center; gap: 8px; min-height: 26px; font-size: 12px; }
+      .token-fold.member { padding-left: 18px; color: var(--quiet); }
+      .token-fold.member::before { content: "↳"; }
+      .token-fold .dot { flex: none; width: 14px; height: 14px; border-radius: 4px; border: 1px solid color-mix(in srgb, var(--text) 14%, transparent); }
+      .token-fold small { margin-left: auto; color: var(--quiet); font-variant-numeric: tabular-nums; }
+      .token-proposed { display: grid; gap: 6px; padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--text) 8%, transparent); }
+      .token-proposed:first-of-type { border-top: 0; }
+      .token-proposed .top { display: flex; align-items: center; gap: 8px; }
+      .token-proposed input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--ground); color: var(--text); font: 12px ui-monospace, monospace; }
+      .token-proposed .existing { flex: 1; font: 12px ui-monospace, monospace; }
+      .token-proposed .link { padding: 2px 4px; border: 0; background: none; color: var(--on); font-size: 11.5px; cursor: pointer; }
+      .token-proposed .folds { display: flex; flex-wrap: wrap; gap: 4px 10px; padding-left: 2px; font-size: 11.5px; color: var(--quiet); }
+      .token-ask { grid-column: 1 / -1; display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+      .token-ask p { margin: 0 auto 0 0; font-size: 12px; color: var(--edited); }
+      #token-note {
+        position: fixed; bottom: 72px; left: 0; right: 0; z-index: 2; margin: auto; width: max-content; max-width: 340px;
+        padding: 8px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+      }
+      #token-note[hidden] { display: none; }
       #note {
         position: fixed; inset: 0; z-index: 1; margin: auto; width: max-content; height: max-content;
         max-width: 340px; padding: 12px 16px; text-align: center;
@@ -568,6 +648,7 @@
     <script src="/pages.js"></script>
     <script src="/panels.js"></script>
     <script src="/system.js"></script>
+    <script src="/tokens.js"></script>
     <script src="/properties.js"></script>
   </head>
   <body>
@@ -585,6 +666,8 @@
       </div>
       <div id="loupe" hidden></div>
     </div>
+    <main id="token-page" aria-label="Design tokens" hidden></main>
+    <p id="token-note" role="status" hidden></p>
     <div id="bar" role="toolbar" aria-label="Canvas">
       <span id="grip" title="Drag to move" aria-hidden="true"></span>
       <button type="button" id="tool" aria-haspopup="menu" aria-expanded="false" aria-controls="tools">
@@ -651,6 +734,7 @@
           </button>
         </header>
         <div id="system-list" hidden></div>
+        <div id="token-list" hidden></div>
       </section>
       <header>
         <button type="button" class="part-toggle" id="layers-toggle" aria-expanded="true" aria-controls="tree">
@@ -2222,6 +2306,7 @@
         function showSystem(open) {
           $("system-list").hidden = !open;
           drawSystem();
+          drawTokenList();
         }
         /** Reads the design system from the page's dev server, once per site. */
         async function readLibrary(again = false, quietly = false) {
@@ -2249,6 +2334,7 @@
           libraryFailed = failed;
           // Nothing described yet: Design system opens, so Find components is in view.
           if (!systemChosen && !library.length && !failed) $("system-list").hidden = false;
+          drawTokenList();
           if (!library.length && !failed) sniffRepo();
           drawSystem();
         }
@@ -2344,8 +2430,14 @@
           progressResumedFor = asking;
           try {
             const heard = await askProgress(asking);
-            if (!heard || !["working", "waiting", "restarting"].includes(heard.state) || detecting) return;
-            detectAsk = heard.creating ? "create" : "describe";
+            if (heard?.kind === "tokens" && ["working", "waiting"].includes(heard.state) && !tokenAdding) {
+              tokenAdding = "running";
+              tokenProgress = heard;
+              followTokens();
+              return;
+            }
+            if (!heard || heard.kind === "tokens" || !["working", "waiting", "restarting"].includes(heard.state) || detecting) return;
+            detectAsk = heard.kind === "create" ? "create" : "describe";
             detecting = "running";
             followProgress(true);
           } catch {
@@ -2366,6 +2458,396 @@
             body: JSON.stringify({ streamId: state.stream, ask: "open", sessionId: progress.sessionId }),
           }).catch(() => {});
         }
+        // Design tokens (tokens.js): what the checkout's own theme defines and
+        // where code bypasses it, from the core with no agent. A category's
+        // page shows in place of the page, like a component. The person's
+        // edits to the proposal stay here until they say yes, then go to the
+        // core as the approved tokens.
+        let tokens; // undefined while it's read, null where it couldn't be
+        let tokensFor = "";
+        let tokensFailed = "";
+        let tokenPage = null; // the category shown
+        const tokenEdits = {}; // per category: renames, unmerged values and dropped tokens
+        let tokenOpen = ""; // the value whose places are listed
+        let tokenAdding = null; // "starting", then "running", while an agent adds tokens
+        let tokenProgress = null; // what the core says of that agent (design_progress)
+        let tokenTimer = 0;
+        let tokenFailed = "";
+        let tokenAdded = false;
+        let tokenNoteTimer = 0;
+        const editsFor = (category) => (tokenEdits[category] ??= { names: {}, unmerged: [], dropped: [] });
+        const tokenMake = (tag, className, text) => Object.assign(document.createElement(tag), { className, textContent: text ?? "" });
+        const usesLabel = (count) => `${count} use${count === 1 ? "" : "s"}`;
+        async function designAsk(body) {
+          const answer = await fetch("/design-system", {
+            method: "POST",
+            headers: HEADERS,
+            body: JSON.stringify({ streamId: state.stream, ...body }),
+          });
+          const text = await answer.text();
+          if (!answer.ok) throw new Error(text || "MergeTray didn't answer.");
+          return text ? JSON.parse(text) : null;
+        }
+        /** Reads the checkout's tokens, once per stream unless asked `again`. */
+        async function readTokens(again = false) {
+          const asking = state.stream;
+          if (!asking || (tokensFor === asking && !again)) return;
+          tokensFor = asking;
+          let found = null;
+          let failed = "";
+          try {
+            found = await designAsk({ ask: "tokens" });
+          } catch (error) {
+            failed = error instanceof Error ? error.message : String(error);
+          }
+          if (tokensFor !== asking) return;
+          tokens = found;
+          tokensFailed = failed;
+          drawTokenList();
+          drawTokenPage();
+        }
+        /** The Tokens group under the components: one row per category. */
+        function drawTokenList() {
+          const list = $("token-list");
+          list.hidden = $("system-list").hidden;
+          const heading = tokenMake("h3", "", "Tokens");
+          if (tokens === undefined) return list.replaceChildren(heading, tokenMake("p", "none", "Reading tokens…"));
+          if (!tokens) return list.replaceChildren(heading, tokenMake("p", "none", tokensFailed || "No checkout to read tokens from."));
+          const STATUS = { good: "Good", needs_work: "Needs work", none: "No tokens" };
+          list.replaceChildren(
+            heading,
+            ...tokenRows(tokens).map((row) => {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.dataset.token = row.category;
+              button.setAttribute("aria-current", String(tokenPage === row.category));
+              const dot = tokenMake("span", "token-dot");
+              dot.dataset.status = row.status;
+              dot.title = STATUS[row.status] ?? "";
+              button.title = `${row.label}: ${STATUS[row.status] ?? ""}`;
+              button.append(dot, tokenMake("span", "name", row.label), tokenMake("small", "", row.count ? row.adoption || String(row.count) : "None"));
+              return button;
+            }),
+          );
+        }
+        /** Where the token page sits: between the side panels. */
+        function placeTokenPage() {
+          const { left, right } = asides();
+          $("token-page").style.left = `${left}px`;
+          $("token-page").style.right = `${right}px`;
+        }
+        /** Shows a category's page in place of the page, or with null, the page again. */
+        function showTokenPage(category) {
+          if (category && component) showComponent(null);
+          if (category !== tokenPage) tokenOpen = "";
+          tokenPage = category;
+          document.body.classList.toggle("tokens", Boolean(tokenPage));
+          $("token-page").hidden = !tokenPage;
+          if (tokenPage) {
+            $("token-page").scrollTop = 0;
+            readTokens(true);
+          }
+          drawTokenList();
+          drawTokenPage();
+        }
+        const isColour = (value) => typeof value === "string" && CSS.supports("color", value);
+        /** A value drawn as what it is: a swatch, a type sample, a bar, a tile or a card. */
+        function tokenSample(category, kind, value, mode) {
+          if (category === "colour") {
+            const box = tokenMake("span", mode === "dark" ? "token-swatch dark" : "token-swatch");
+            const chip = tokenMake("span", isColour(value) ? "" : "unknown");
+            if (isColour(value)) chip.style.background = value;
+            box.append(chip, mode ?? "");
+            return box;
+          }
+          if (category === "typography") {
+            const sample = tokenMake("span", "token-type", kind === "leading" ? "Aa Bb" : "Aa Quick fox");
+            if (value) {
+              const property = { family: "fontFamily", size: "fontSize", weight: "fontWeight", leading: "lineHeight", tracking: "letterSpacing" }[kind];
+              if (property) sample.style[property] = kind === "size" ? `min(${value}, 40px)` : value;
+            }
+            return sample;
+          }
+          if (category === "spacing") {
+            const bar = tokenMake("span", "token-bar");
+            if (value) bar.style.width = value;
+            return bar;
+          }
+          if (category === "radius") {
+            const tile = tokenMake("span", "token-tile");
+            if (value) tile.style.borderRadius = value;
+            return tile;
+          }
+          const card = tokenMake("span", "token-shadow");
+          if (value) card.style.boxShadow = value;
+          return card;
+        }
+        /** Light and dark side by side for a colour; one sample for anything else. */
+        function tokenSamples(category, kind, light, dark) {
+          const box = tokenMake("span", "token-samples");
+          if (category === "colour") box.append(tokenSample(category, kind, light, "light"), tokenSample(category, kind, dark ?? light, "dark"));
+          else box.append(tokenSample(category, kind, light));
+          return box;
+        }
+        /** Every value on the page: its sample, name and value, status, and uses, which list where it's written. */
+        function tokenValues(view) {
+          const card = tokenMake("section", "token-card");
+          card.append(tokenMake("h2", "", "Values"));
+          const list = tokenMake("div", "token-values");
+          if (!view.values.length) list.append(tokenMake("p", "token-line", "None found in this repository."));
+          for (const row of view.values) {
+            const line = tokenMake("div", "token-row");
+            const amount = row.usage?.amount;
+            const shown = row.light ?? (amount != null && row.usage?.unit === "px" ? `${amount}px` : null);
+            const words = tokenMake("span", "");
+            words.append(tokenMake("span", "token-name", row.label));
+            const detail = [
+              row.light && row.light !== row.label ? (row.dark ? `${row.light} · dark ${row.dark}` : row.light) : "",
+              row.of ? `near ${row.of}` : "",
+              row.file ? `${row.file}:${row.line}` : row.state === "tokenised" && !row.light ? (shown ? `Tailwind default, ${shown}` : "Tailwind default") : "",
+            ].filter(Boolean);
+            if (detail.length) words.append(tokenMake("span", "token-value", detail.join(" · ")));
+            const uses = tokenMake("button", "token-uses", usesLabel(row.count));
+            uses.type = "button";
+            uses.disabled = !row.count;
+            uses.setAttribute("aria-expanded", String(tokenOpen === row.id));
+            uses.addEventListener("click", () => {
+              tokenOpen = tokenOpen === row.id ? "" : row.id;
+              drawTokenPage();
+            });
+            line.append(tokenSamples(tokenPage, row.kind, shown, row.dark), words, tokenMake("span", `token-chip ${row.state}`, row.status), uses);
+            if (tokenOpen === row.id) {
+              const places = tokenMake("div", "token-places");
+              for (const place of row.places) {
+                const open = tokenMake("button", "", `${place.file}:${place.line}`);
+                open.type = "button";
+                open.title = "Open in Code";
+                open.addEventListener("click", () => openSourceInCode(place.file));
+                places.append(open);
+              }
+              if (row.places.length < row.count) places.append(tokenMake("span", "token-note", `and ${row.count - row.places.length} more`));
+              const ask = highlightAsk(row.usage);
+              if (ask) {
+                const show = tokenMake("button", "button token-show", "Show on this screen");
+                show.type = "button";
+                show.addEventListener("click", () => {
+                  showTokenPage(null);
+                  toPage(ask);
+                });
+                places.append(show);
+              }
+              line.append(places);
+            }
+            list.append(line);
+          }
+          card.append(list);
+          return card;
+        }
+        /** One value in the before and after: its colour or value, and its uses. */
+        function tokenFold(row, member) {
+          const line = tokenMake("div", member ? "token-fold member" : "token-fold");
+          if (tokenPage === "colour") {
+            const dot = tokenMake("span", "dot");
+            if (isColour(row.light ?? row.label)) dot.style.background = row.light ?? row.label;
+            line.append(dot);
+          }
+          line.append(tokenMake("span", "", row.label), tokenMake("small", "", usesLabel(row.count)));
+          return line;
+        }
+        /** What you have now, and as a design system, with the person's edits and the question under it. */
+        function tokenCompare(view) {
+          const category = tokenPage;
+          const edits = editsFor(category);
+          const form = tokenMake("form", "token-compare");
+          const now = tokenMake("section", "token-card");
+          now.append(tokenMake("h2", "", "What you have now"));
+          if (!view.compare.now.length) now.append(tokenMake("p", "token-line", "No hard-coded values."));
+          for (const group of view.compare.now) {
+            const box = tokenMake("div", "token-group");
+            box.append(tokenFold(group.keeper, false), ...group.members.map((member) => tokenFold(member, true)));
+            now.append(box);
+          }
+          const system = tokenMake("section", "token-card");
+          system.append(tokenMake("h2", "", "As a design system"));
+          const problem = tokenMake("p", "", view.compare.problem);
+          const yes = tokenMake("button", "button primary", tokenAdding === "starting" ? "Starting…" : view.compare.button);
+          yes.type = "submit";
+          const ready = () => {
+            const next = tokenPageView(tokens, category, edits);
+            problem.textContent = next.compare?.problem ?? "";
+            yes.disabled = Boolean(next.compare?.disabled) || Boolean(tokenAdding) || !state.stream;
+          };
+          for (const token of view.compare.system) {
+            const row = tokenMake("div", "token-proposed");
+            const top = tokenMake("div", "top");
+            top.append(tokenSamples(category, token.kind, token.light, token.dark));
+            if (token.existing) {
+              top.append(tokenMake("span", "existing", token.existing), tokenMake("span", "token-chip tokenised", "Existing"));
+            } else {
+              const name = Object.assign(document.createElement("input"), { value: token.name, spellcheck: false, autocomplete: "off" });
+              name.setAttribute("aria-label", `Name for ${token.light}`);
+              name.addEventListener("input", () => {
+                edits.names[token.id] = name.value;
+                ready();
+              });
+              // Enter keeps the name; ⌘↩ says yes.
+              name.addEventListener("keydown", (event) => {
+                if (event.key === "Enter" && !event.metaKey && !event.ctrlKey) {
+                  event.preventDefault();
+                  name.blur();
+                }
+              });
+              const drop = tokenMake("button", "link", "Drop");
+              drop.type = "button";
+              drop.title = "Leave these values as they are";
+              drop.addEventListener("click", () => {
+                edits.dropped.push(token.id);
+                drawTokenPage();
+              });
+              top.append(name, drop);
+            }
+            const folds = tokenMake("div", "folds");
+            token.folds.forEach((label, at) => {
+              const fold = tokenMake("span", "", label);
+              const id = token.foldIds[at];
+              if (at > 0 || token.existing) {
+                const unmerge = tokenMake("button", "link", "Unmerge");
+                unmerge.type = "button";
+                unmerge.title = `Give ${label} a token of its own`;
+                unmerge.addEventListener("click", () => {
+                  edits.unmerged.push(id);
+                  drawTokenPage();
+                });
+                fold.append(" ", unmerge);
+              }
+              folds.append(fold);
+            });
+            if (token.folds.length) folds.prepend(tokenMake("span", "", token.existing ? "Folds in:" : "From:"));
+            const value = token.existing ? null : tokenMake("div", "folds", token.dark && token.dark !== token.light ? `${token.light} · dark ${token.dark}` : token.light);
+            row.append(top, ...(value ? [value] : []), folds);
+            system.append(row);
+          }
+          const ask = tokenMake("div", "token-ask");
+          const edited = Object.keys(edits.names).length || edits.unmerged.length || edits.dropped.length;
+          if (edited) {
+            const reset = tokenMake("button", "button", "Reset");
+            reset.type = "button";
+            reset.addEventListener("click", () => {
+              delete tokenEdits[category];
+              drawTokenPage();
+            });
+            ask.append(problem, reset, yes);
+          } else ask.append(problem, yes);
+          ready();
+          form.append(now, system, ask);
+          form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            const next = tokenPageView(tokens, category, edits);
+            if (!next.compare || next.compare.disabled || tokenAdding) return;
+            addTokens(approvedTokens(next.compare.system));
+          });
+          form.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              form.requestSubmit();
+            }
+          });
+          return form;
+        }
+        /** How the agent adding tokens is getting on, or how it ended. */
+        function tokenStatus() {
+          if (!tokenAdding && !tokenAdded && !tokenFailed) return null;
+          const card = tokenMake("section", "token-card token-progress");
+          let words = "";
+          if (tokenAdding === "starting") words = "Starting the agent…";
+          else if (tokenAdding) words = `Adding tokens: ${tokenProgress?.line ?? "starting"}`;
+          else if (tokenAdded) words = "Tokens added. The pages show them now, and the changes are in Code.";
+          card.append(tokenMake("p", tokenFailed ? "failed" : "", tokenFailed || words));
+          if (tokenProgress?.sessionId) {
+            const open = tokenMake("button", "button", "View session");
+            open.type = "button";
+            open.addEventListener("click", () => designAsk({ ask: "open", sessionId: tokenProgress.sessionId }).catch(() => {}));
+            card.append(open);
+          }
+          return card;
+        }
+        function drawTokenPage() {
+          const box = $("token-page");
+          if (!tokenPage) return box.replaceChildren();
+          placeTokenPage();
+          const back = tokenMake("button", "button token-back", "Back to the screen");
+          back.type = "button";
+          back.addEventListener("click", () => showTokenPage(null));
+          if (!tokens) {
+            box.replaceChildren(back, tokenMake("p", "token-line", tokens === undefined ? "Reading tokens…" : tokensFailed || "No checkout to read tokens from."));
+            return;
+          }
+          // Keep the name being typed in where it was.
+          const focused = document.activeElement?.closest?.("#token-page") ? document.activeElement.getAttribute("aria-label") : null;
+          const view = tokenPageView(tokens, tokenPage, editsFor(tokenPage));
+          const head = tokenMake("header", "token-head");
+          const title = tokenMake("h1", "", view.title);
+          title.append(tokenMake("span", `token-status ${view.state}`, view.status));
+          head.append(back, title, tokenMake("p", "token-line", view.line), ...view.notes.map((note) => tokenMake("p", "token-note", note)));
+          const status = tokenStatus();
+          box.replaceChildren(head, ...(status ? [status] : []), ...(view.compare ? [tokenCompare(view)] : []), tokenValues(view));
+          if (focused) [...box.querySelectorAll("input")].find((input) => input.getAttribute("aria-label") === focused)?.focus();
+        }
+        /** Starts the agent that adds the approved tokens, and follows it. */
+        async function addTokens(approved) {
+          tokenAdding = "starting";
+          tokenFailed = "";
+          tokenAdded = false;
+          tokenProgress = null;
+          drawTokenPage();
+          try {
+            const started = await designAsk({ ask: "add_tokens", tokens: approved });
+            tokenAdding = "running";
+            tokenProgress = { sessionId: started?.sessionId ?? null, state: "working", line: null };
+            followTokens();
+          } catch (error) {
+            tokenAdding = null;
+            tokenFailed = error instanceof Error ? error.message : String(error);
+          }
+          drawTokenPage();
+        }
+        function followTokens() {
+          clearInterval(tokenTimer);
+          tokenTimer = setInterval(async () => {
+            let heard;
+            try {
+              heard = await designAsk({ ask: "progress" });
+            } catch {
+              return; // asks again next second
+            }
+            if (!heard || heard.kind !== "tokens") return;
+            tokenProgress = heard;
+            if (heard.state === "done" || heard.state === "failed") {
+              clearInterval(tokenTimer);
+              tokenAdding = null;
+              if (heard.state === "done") {
+                tokenAdded = true;
+                for (const key of Object.keys(tokenEdits)) delete tokenEdits[key];
+                readTokens(true);
+              } else tokenFailed = heard.error ?? "The agent stopped without finishing.";
+            }
+            drawTokenPage();
+          }, 1000);
+        }
+        /** Says how many elements on the screen use the value the person asked about. */
+        function tokenHighlighted(count) {
+          clearTimeout(tokenNoteTimer);
+          $("token-note").textContent = count ? `Outlined ${count} on this screen.` : "Not used on this screen.";
+          $("token-note").hidden = false;
+          tokenNoteTimer = setTimeout(() => ($("token-note").hidden = true), 4000);
+        }
+        const tokenPlacing = new ResizeObserver(() => tokenPage && placeTokenPage());
+        tokenPlacing.observe(layers);
+        tokenPlacing.observe(properties);
+        addEventListener("resize", () => tokenPage && placeTokenPage());
+        addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && tokenPage && !typing(event)) showTokenPage(null);
+        });
         /** Puts `nodes` in `parent` in order, moving only what has to move, so what stays keeps its motion. */
         function arrange(parent, nodes) {
           let at = parent.firstChild;
@@ -2851,8 +3333,11 @@
           showLayers();
         });
         layers.addEventListener("click", (event) => {
-          const item = event.target.closest("button[data-component], button[data-route]");
+          const item = event.target.closest("button[data-component], button[data-route], button[data-token]");
           if (!item) return;
+          if (item.dataset.token) return showTokenPage(item.dataset.token === tokenPage ? null : item.dataset.token);
+          // A component or a screen: back from a token page.
+          if (tokenPage) showTokenPage(null);
           if (item.dataset.component) return showComponent(item.dataset.component);
           // A route: back from a component, and to that page.
           const route = item.dataset.route;
@@ -2871,6 +3356,7 @@
         $("toolbox").addEventListener("click", () => {
           panels.toggle();
           showLayers();
+          if (tokenPage) placeTokenPage();
         });
         visit(state.page);
         drawSystem();
@@ -2879,6 +3365,9 @@
         sniffRepo();
         // An agent may already be writing it.
         resumeProgress();
+        // And the tokens, from the checkout.
+        drawTokenList();
+        readTokens();
         amount.addEventListener("keydown", (event) => {
           if (event.key !== "Enter") return;
           event.preventDefault();
@@ -2964,6 +3453,8 @@
             drawSystem();
             drawScreen();
             readLibrary();
+          } else if (data.type === "highlighted") {
+            tokenHighlighted(data.count);
           } else if (data.type === "title") {
             if (component) return;
             pages.titled(pageAddress(data.url), data.title);

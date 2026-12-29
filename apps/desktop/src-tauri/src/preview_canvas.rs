@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, Actor};
+use mergetray_core::design_tokens::ApprovedToken;
 use mergetray_core::error::{ApiError, ApiErrorKind};
 use mergetray_core::ids::SketchId;
 use mergetray_core::ids::{SessionId, StreamId};
@@ -34,6 +35,7 @@ const EDITS: &str = include_str!("../canvas/edits.js");
 const PAGES: &str = include_str!("../canvas/pages.js");
 const PANELS: &str = include_str!("../canvas/panels.js");
 const SYSTEM: &str = include_str!("../canvas/system.js");
+const TOKENS: &str = include_str!("../canvas/tokens.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
 const BOARD: &str = include_str!("../canvas/board.js");
 const SKETCHES: &str = include_str!("../canvas/sketches.js");
@@ -288,6 +290,9 @@ struct DesignAsk {
     /// Workspace packages to include, for `describe`.
     #[serde(default)]
     packages: Vec<String>,
+    /// The tokens the person approved, for `add_tokens`.
+    #[serde(default)]
+    tokens: Vec<ApprovedToken>,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +304,10 @@ enum DesignWork {
     Progress,
     Source,
     Open,
+    /// The checkout's design tokens and their analysis.
+    Tokens,
+    /// Start the agent that adds the approved tokens.
+    AddTokens,
 }
 
 fn detect_design_system(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
@@ -315,6 +324,16 @@ fn detect_design_system(app: &AppHandle, asked: &[u8]) -> Result<String, ApiErro
             return serde_json::to_string(&found)
                 .map_err(|error| ApiError::internal(error.to_string()));
         }
+        DesignWork::Tokens => {
+            let found = core.design_tokens(asked.stream_id)?;
+            return serde_json::to_string(&found)
+                .map_err(|error| ApiError::internal(error.to_string()));
+        }
+        DesignWork::AddTokens => Action::AddDesignTokens {
+            stream_id: asked.stream_id,
+            provider: None,
+            tokens: asked.tokens,
+        },
         DesignWork::Progress => {
             let progress = core.design_progress(asked.stream_id)?;
             return serde_json::to_string(&progress)
@@ -571,6 +590,17 @@ fn serve(
 /// The ports passing a page along, by the page's host name and port.
 type Passing = Mutex<HashMap<(String, u16), u16>>;
 
+/// The `Content-Type` of what the canvas server answers at `path`.
+fn content_type(path: &str) -> &'static str {
+    match path {
+        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/tokens.js"
+        | "/properties.js" | "/board.js" | "/sketches.js" => "text/javascript",
+        "/properties.css" => "text/css",
+        _ if path.starts_with("/library?") => "application/json",
+        _ => "text/html",
+    }
+}
+
 fn answer(
     mut stream: TcpStream,
     canvas: u16,
@@ -638,6 +668,8 @@ fn answer(
         ("200 OK", PANELS.to_owned())
     } else if path == "/system.js" {
         ("200 OK", SYSTEM.to_owned())
+    } else if path == "/tokens.js" {
+        ("200 OK", TOKENS.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
     } else if path == "/board.js" {
@@ -670,13 +702,7 @@ fn answer(
     } else {
         ("404 Not Found", String::new())
     };
-    let kind = match path {
-        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/properties.js"
-        | "/board.js" | "/sketches.js" => "text/javascript",
-        "/properties.css" => "text/css",
-        _ if path.starts_with("/library?") => "application/json",
-        _ => "text/html",
-    };
+    let kind = content_type(path);
     let length = body.len();
     stream.write_all(
         format!(
@@ -1038,6 +1064,7 @@ mod tests {
             ("/pages.js", "text/javascript"),
             ("/panels.js", "text/javascript"),
             ("/system.js", "text/javascript"),
+            ("/tokens.js", "text/javascript"),
             ("/properties.css", "text/css"),
         ] {
             assert!(page.contains(path), "{path}");
@@ -1303,6 +1330,21 @@ mod tests {
         let with = format!(r#"{{"streamId":"{stream}","ask":"progress"}}"#);
         let asked: DesignAsk = serde_json::from_slice(with.as_bytes()).unwrap();
         assert!(matches!(asked.ask, DesignWork::Progress));
+    }
+
+    #[test]
+    fn the_canvas_asks_for_tokens_and_sends_the_approved_ones() {
+        let stream = StreamId::generate();
+        let read = format!(r#"{{"streamId":"{stream}","ask":"tokens"}}"#);
+        let asked: DesignAsk = serde_json::from_slice(read.as_bytes()).unwrap();
+        assert!(matches!(asked.ask, DesignWork::Tokens));
+        let add = format!(
+            r##"{{"streamId":"{stream}","ask":"add_tokens","tokens":[{{"name":"primary","category":"colour","kind":null,"light":"#2563eb","dark":"oklch(0.454 0.2 262)"}}]}}"##
+        );
+        let asked: DesignAsk = serde_json::from_slice(add.as_bytes()).unwrap();
+        assert!(matches!(asked.ask, DesignWork::AddTokens));
+        assert_eq!(asked.tokens.len(), 1);
+        assert_eq!(asked.tokens[0].name, "primary");
     }
 
     #[test]

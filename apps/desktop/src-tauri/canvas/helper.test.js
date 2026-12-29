@@ -53,3 +53,14 @@ describe("several layers selected on a board", () => {
     expect(source).not.toMatch(/alsoSelected\.filter\(\(each\) => each\.isConnected\)/);
   });
 });
+
+describe("highlighting where a token page's value is used", () => {
+  // Like hiding and locking, the outline is the canvas's view of the page:
+  // an attribute of its own, styled from the helper's style element.
+  it("marks matching elements with an attribute of its own and clears it after", () => {
+    expect(source).toMatch(/data\.type === "highlight"/);
+    expect(source).toMatch(/data-mergetray-token/);
+    expect(source).toMatch(/\[data-mergetray-token\][^{]*\{[^}]*outline:/);
+    expect(source).toMatch(/removeAttribute\("data-mergetray-token"\)/);
+  });
+});

@@ -119,7 +119,7 @@ globalThis.designOrder = (entries) =>
 const SERVE_WAIT = 30;
 globalThis.designProgressView = ({ progress, library, sniff, donePolls = 0 }) => {
   const state = progress?.state ?? "working";
-  const creating = progress?.creating === true;
+  const creating = progress?.kind === "create";
   const working = ["working", "waiting", "restarting"].includes(state);
   const key = (name) => name.toLowerCase();
   const rows = new Map();

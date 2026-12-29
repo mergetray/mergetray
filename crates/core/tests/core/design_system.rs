@@ -1,7 +1,7 @@
 //! Detecting a repository's design system: an agent finds the components it
 //! already has and describes them in `.mergetray/`, for the Design canvas.
 
-use mergetray_core::design_progress::DesignState;
+use mergetray_core::design_progress::{DesignState, DesignWorkKind};
 use mergetray_core::sessions::{ApprovalLevel, SessionProvider, SessionState};
 use mergetray_core::settings::AgentPreference;
 
@@ -234,7 +234,7 @@ fn the_design_system_session_reports_its_progress_and_the_components_that_landed
 
     let progress = h.core.design_progress(stream).unwrap().unwrap();
     assert_eq!(progress.session_id, session.id);
-    assert!(!progress.creating);
+    assert_eq!(progress.kind, DesignWorkKind::Describe);
     let names: Vec<&str> = progress
         .landed
         .iter()
@@ -291,7 +291,7 @@ fn a_failed_design_system_session_reports_why() {
         .unwrap();
     let _failed = h.wait_for_state(session.id, SessionState::Failed);
     let progress = h.core.design_progress(stream).unwrap().unwrap();
-    assert!(progress.creating);
+    assert_eq!(progress.kind, DesignWorkKind::Create);
     assert_eq!(progress.state, DesignState::Failed);
     assert!(
         progress

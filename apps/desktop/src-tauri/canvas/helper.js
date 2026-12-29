@@ -148,6 +148,72 @@
     if (!viewStyle.isConnected) (document.head ?? root).append(viewStyle);
     element.toggleAttribute(VIEWS[view], on);
   };
+  // Where a token page's value is used on this screen: every element whose
+  // computed style has it, outlined for a few seconds. Like hiding, an
+  // attribute of its own, styled from a style element of its own.
+  let tokenStyle = null;
+  let tokenTimer = 0;
+  const TOKEN_PROPERTIES = {
+    colour: ["color", "background-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "outline-color", "fill", "stroke"],
+    spacing: ["padding-top", "padding-right", "padding-bottom", "padding-left", "margin-top", "margin-right", "margin-bottom", "margin-left", "row-gap", "column-gap"],
+    radius: ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"],
+    shadow: ["box-shadow"],
+    family: ["font-family"],
+    size: ["font-size"],
+    weight: ["font-weight"],
+    leading: ["line-height"],
+    tracking: ["letter-spacing"],
+  };
+  // A computed colour, `rgb(…)`, as the core writes one: `#rrggbb`, with alpha when not opaque.
+  const hexOf = (text) => {
+    const found = /^rgba?\(([^)]+)\)$/.exec(text.trim());
+    if (!found) return text.trim().toLowerCase();
+    const [r = 0, g = 0, b = 0, a = 1] = found[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    const hex = (n) => Math.round(Math.min(255, Math.max(0, n))).toString(16).padStart(2, "0");
+    return `#${hex(r)}${hex(g)}${hex(b)}${a < 1 ? hex(a * 255) : ""}`;
+  };
+  const lengthsOf = (text) => [...text.replace(/[a-z]+\([^)]*\)/gi, " ").matchAll(/-?\d*\.?\d+(?:px)?/g)].map((each) => parseFloat(each[0]));
+  const plainFamily = (text) => text.replace(/["']/g, "").replace(/\s*,\s*/g, ",").trim().toLowerCase();
+  const usesValue = (style, property, category, kind, value) => {
+    const computed = style.getPropertyValue(property);
+    if (!computed) return false;
+    if (category === "colour") return hexOf(computed) === value.toLowerCase();
+    if (category === "shadow") {
+      if (computed === "none") return false;
+      const [one, other] = [lengthsOf(computed), lengthsOf(value)];
+      return other.length > 0 && other.every((length, at) => Math.abs((one[at] ?? 0) - length) < 0.5);
+    }
+    if (kind === "family") return plainFamily(computed) === plainFamily(value);
+    if (kind === "weight") return computed === value;
+    const size = parseFloat(style.fontSize) || 16;
+    const wanted = value.endsWith("em") ? parseFloat(value) * size : /^-?[\d.]+$/.test(value) ? parseFloat(value) * size : parseFloat(value);
+    return Math.abs(parseFloat(computed) - wanted) < 0.5;
+  };
+  const MOST_HIGHLIGHTED = 5000;
+  const highlight = ({ category, kind, value }) => {
+    clearTimeout(tokenTimer);
+    for (const element of document.querySelectorAll("[data-mergetray-token]")) element.removeAttribute("data-mergetray-token");
+    const properties = TOKEN_PROPERTIES[category === "typography" ? kind : category] ?? [];
+    if (!properties.length || typeof value !== "string") return 0;
+    if (!tokenStyle) {
+      tokenStyle = document.createElement("style");
+      tokenStyle.textContent = "[data-mergetray-token] { outline: 2px solid #f97316 !important; outline-offset: 1px !important; }";
+    }
+    if (!tokenStyle.isConnected) (document.head ?? root).append(tokenStyle);
+    let found = 0;
+    const every = [...(document.body?.querySelectorAll("*") ?? [])].slice(0, MOST_HIGHLIGHTED);
+    for (const element of every) {
+      const style = getComputedStyle(element);
+      if (!properties.some((property) => usesValue(style, property, category, kind, value))) continue;
+      element.setAttribute("data-mergetray-token", "");
+      found += 1;
+    }
+    document.querySelector("[data-mergetray-token]")?.scrollIntoView({ block: "center", behavior: "instant" });
+    tokenTimer = setTimeout(() => {
+      for (const element of document.querySelectorAll("[data-mergetray-token]")) element.removeAttribute("data-mergetray-token");
+    }, 4000);
+    return found;
+  };
   let full = 0; // the screen height to pretend, or 0 while off
   const pinned = new WeakSet();
   const pinSizes = () => {
@@ -1333,6 +1399,8 @@
     } else if (data.type === "wrote") {
       // The dev server may take a moment to send the page its new styles.
       for (const wait of [250, 900, 2500]) setTimeout(settle, wait);
+    } else if (data.type === "highlight") {
+      tell({ type: "highlighted", count: highlight(data) });
     } else if (data.type === "collapse") {
       opened = new WeakSet();
       select(marks.selected);

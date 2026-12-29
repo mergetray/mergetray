@@ -1270,6 +1270,11 @@ impl Core {
                 folder,
                 props,
             } => self.convert_draft(id, stream_id, sketch_id, &node, &name, &folder, &props),
+            Action::AddDesignTokens {
+                stream_id,
+                provider,
+                tokens,
+            } => self.add_design_tokens(id, stream_id, provider, &tokens),
             Action::SavePreviewSetup { stream_id, setup } => match approval_tx {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),

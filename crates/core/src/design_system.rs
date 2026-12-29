@@ -8,7 +8,7 @@
 
 use crate::Core;
 use crate::actions::ActionOutcome;
-use crate::design_progress::{DesignProgress, DesignState};
+use crate::design_progress::{DesignProgress, DesignState, DesignWorkKind};
 use crate::design_sniff::DesignSniff;
 use crate::domain::Repository;
 use crate::error::CoreError;
@@ -47,7 +47,7 @@ impl Core {
             stream_id,
             provider,
             &detect_prompt(&repository, &scoped),
-            false,
+            DesignWorkKind::Describe,
         )
     }
 
@@ -67,17 +67,19 @@ impl Core {
             stream_id,
             provider,
             &create_prompt(&repository, stack.as_deref()),
-            true,
+            DesignWorkKind::Create,
         )
     }
 
+    /// Starts the agent for design-system work, without Full Access, and
+    /// follows it for the canvas's progress.
     pub(crate) fn start_design_work(
         &self,
         id: ActionId,
         stream_id: StreamId,
         provider: Option<SessionProvider>,
         prompt: &str,
-        creating: bool,
+        kind: DesignWorkKind,
     ) -> Result<ActionOutcome, CoreError> {
         let provider = match provider {
             Some(provider) => provider,
@@ -109,7 +111,7 @@ impl Core {
         )?;
         // When it's done, the stream's servers restart to serve what it wrote.
         if let ActionOutcome::SessionStarted { session, .. } = &outcome {
-            self.register_design_work(session.id, stream_id, creating)?;
+            self.register_design_work(session.id, stream_id, kind)?;
         }
         Ok(outcome)
     }
@@ -168,7 +170,7 @@ impl Core {
             });
         Ok(Some(DesignProgress {
             session_id: session.id,
-            creating: work.creating,
+            kind: work.kind,
             state,
             line,
             error,

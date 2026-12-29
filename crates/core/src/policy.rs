@@ -227,6 +227,7 @@ impl Action {
             | Action::UndoDraft { stream_id, .. }
             | Action::StampDraftIds { stream_id, .. }
             | Action::ConvertDraft { stream_id, .. }
+            | Action::AddDesignTokens { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
