@@ -192,6 +192,10 @@ impl HeadlessProvider for ClaudeProcess {
         !self.has_output_schema
     }
 
+    fn has_background_tasks(&self) -> bool {
+        Self::has_background_tasks(self)
+    }
+
     fn approval_response(
         stored: &store::StoredApproval,
         decision: Option<super::ApprovalDecision>,
@@ -256,7 +260,13 @@ impl SessionRuntime {
                 .lock()
                 .map_or_default(|mut normalizer| normalizer.observe(&message))
                 .into_iter()
-                .try_for_each(|observation| self.apply_observation(session_id, observation)),
+                .try_for_each(|observation| {
+                    if let Observation::BackgroundTasks { count } = observation {
+                        process.set_background_tasks(count);
+                        return Ok(());
+                    }
+                    self.apply_observation(session_id, observation)
+                }),
             Incoming::Closed { reason } => self.claude_closed(process, &reason, normalizer),
         };
         if let Err(error) = result {
@@ -309,19 +319,20 @@ impl SessionRuntime {
             )?;
             return Ok(());
         }
-        let session = {
-            let Some(conn) = self.writable()? else {
-                return Ok(());
-            };
-            store::require_session(&conn, process.session_id)?
-        };
-        let Some(turn_id) = session.current_turn_id.as_deref() else {
+        let Some(turn_id) = self.active_or_autonomous_turn(process.session_id)? else {
             process.respond_error(
                 request_id,
                 "There is no active turn for this permission request.",
             )?;
             return Ok(());
         };
+        let session = {
+            let Some(conn) = self.writable()? else {
+                return Ok(());
+            };
+            store::require_session(&conn, process.session_id)?
+        };
+        let turn_id = turn_id.as_str();
         if session.execution_policy == super::ExecutionPolicy::WorktreeOnly {
             let response = self.automatic_claude_permission(&session, request)?;
             process.respond(request_id, &response)?;
@@ -417,12 +428,98 @@ impl SessionRuntime {
         Ok(())
     }
 
+    /// Returns the session's active turn, opening an autonomous turn for a live
+    /// Claude Code session (such as a `Monitor` or scheduled wakeup) that
+    /// started work after an earlier turn finished.
+    fn active_or_autonomous_turn(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<String>, CoreError> {
+        {
+            let Some(conn) = self.writable()? else {
+                return Ok(None);
+            };
+            let session = store::require_session(&conn, session_id)?;
+            if let Some(turn_id) = session.current_turn_id {
+                return Ok(Some(turn_id));
+            }
+            if !can_open_autonomous_turn(&session) {
+                return Ok(None);
+            }
+        }
+        let admission = self.follow_up_admission(session_id)?;
+        let admission_guard = admission.lock()?;
+        let (session, environment) = {
+            let Some(conn) = self.writable()? else {
+                return Ok(None);
+            };
+            let session = store::require_session(&conn, session_id)?;
+            if let Some(turn_id) = session.current_turn_id {
+                return Ok(Some(turn_id));
+            }
+            if !can_open_autonomous_turn(&session) {
+                return Ok(None);
+            }
+            let environment = db::environment_for_stream(&conn, session.stream_id)?
+                .filter(|environment| environment.id == session.environment_id);
+            (session, environment)
+        };
+        self.clear_suggestion(session_id);
+        self.clear_streaming(session_id);
+        if let Some(environment) = &environment {
+            self.begin_turn_diff(&session, environment, super::TurnPurpose::Message)?;
+        }
+        let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
+        let now = self.clock.now();
+        {
+            let Some(mut conn) = self.writable()? else {
+                return Ok(None);
+            };
+            let tx = conn.transaction()?;
+            let mut session = store::require_session(&tx, session_id)?;
+            if let Some(existing) = session.current_turn_id {
+                return Ok(Some(existing));
+            }
+            if !can_open_autonomous_turn(&session) {
+                return Ok(None);
+            }
+            if store::record_turn_started(&tx, session_id, &turn_id, now)? {
+                self.wake_for_turn(&tx, &session, None)?;
+                db::insert_event(
+                    &tx,
+                    &self.event(
+                        &session,
+                        EventPayload::SessionTurnStarted {
+                            session_id,
+                            turn_id: turn_id.clone(),
+                        },
+                    ),
+                )?;
+            }
+            super::results::bind_turn(&tx, &session, &turn_id)?;
+            if !session.state.is_active() {
+                crate::workflows::attached::clear_stopped_detail(&tx, session.stream_id, now)?;
+            }
+            session.state = SessionState::Working;
+            session.state_detail = None;
+            session.current_turn_id = Some(turn_id.clone());
+            session.updated_at = now;
+            store::settle_state(&tx, &mut session)?;
+            store::save_session_state(&tx, &session)?;
+            tx.commit()?;
+        }
+        drop(admission_guard);
+        self.changed(session_id);
+        Ok(Some(turn_id))
+    }
+
     pub(super) fn apply_observation(
         &self,
         session_id: SessionId,
         observation: Observation,
     ) -> Result<(), CoreError> {
         match observation {
+            Observation::BackgroundTasks { .. } => {}
             Observation::QuotaRejected { reset } => {
                 let Some(mut conn) = self.writable()? else {
                     return Ok(());
@@ -449,20 +546,26 @@ impl SessionRuntime {
                         store::save_session_identity(&conn, &session)?;
                     }
                 }
+                let _turn = self.active_or_autonomous_turn(session_id)?;
                 self.changed(session_id);
             }
             Observation::ItemStarted { item_id, item } => {
-                self.send(session_id, SessionEvent::ItemStarted { item_id, item });
+                if self.active_or_autonomous_turn(session_id)?.is_some() {
+                    self.send(session_id, SessionEvent::ItemStarted { item_id, item });
+                }
             }
             Observation::Delta { item_id, delta } => {
-                self.agent_delta(session_id, &json!({ "itemId": item_id, "delta": delta }));
+                if self.has_streaming_item(session_id, &item_id)
+                    || self.active_or_autonomous_turn(session_id)?.is_some()
+                {
+                    self.agent_delta(session_id, &json!({ "itemId": item_id, "delta": delta }));
+                }
             }
             Observation::Item { item_id, item } => {
-                let Some(conn) = self.writable()? else {
+                let Some(turn_id) = self.active_or_autonomous_turn(session_id)? else {
                     return Ok(());
                 };
-                let Some(turn_id) = store::require_session(&conn, session_id)?.current_turn_id
-                else {
+                let Some(conn) = self.writable()? else {
                     return Ok(());
                 };
                 let mut record = SessionItemRecord {
@@ -495,27 +598,36 @@ impl SessionRuntime {
                 self.finish_headless_turn(session_id, status, error.as_deref(), Some(&usage))?;
             }
             Observation::PromptSuggestion { text } => {
-                let turn_id = {
-                    let Some(conn) = self.writable()? else {
-                        return Ok(());
-                    };
-                    let session = store::require_session(&conn, session_id)?;
-                    if session.state != SessionState::Idle || session.ended_at.is_some() {
-                        return Ok(());
-                    }
-                    let turns = store::turns_for_session(&conn, session_id)?;
-                    let Some(last) = turns
-                        .last()
-                        .filter(|turn| turn.status == TurnStatus::Completed)
-                    else {
-                        return Ok(());
-                    };
-                    last.turn_id.clone()
-                };
-                self.record_suggestion(session_id, SessionSuggestion { turn_id, text });
-                self.changed(session_id);
+                self.record_prompt_suggestion(session_id, text)?;
             }
         }
+        Ok(())
+    }
+
+    fn record_prompt_suggestion(
+        &self,
+        session_id: SessionId,
+        text: String,
+    ) -> Result<(), CoreError> {
+        let turn_id = {
+            let Some(conn) = self.writable()? else {
+                return Ok(());
+            };
+            let session = store::require_session(&conn, session_id)?;
+            if session.state != SessionState::Idle || session.ended_at.is_some() {
+                return Ok(());
+            }
+            let turns = store::turns_for_session(&conn, session_id)?;
+            let Some(last) = turns
+                .last()
+                .filter(|turn| turn.status == TurnStatus::Completed)
+            else {
+                return Ok(());
+            };
+            last.turn_id.clone()
+        };
+        self.record_suggestion(session_id, SessionSuggestion { turn_id, text });
+        self.changed(session_id);
         Ok(())
     }
 
@@ -530,6 +642,7 @@ impl SessionRuntime {
     ) -> Result<(), CoreError> {
         let session = store::require_session(&*lock(&self.conn)?, session_id)?;
         let Some(turn_id) = session.current_turn_id.as_deref() else {
+            self.clear_streaming(session_id);
             return Ok(());
         };
         self.finish_turn_diff(&session, turn_id)?;
@@ -617,6 +730,12 @@ impl SessionRuntime {
             },
         )
     }
+}
+
+fn can_open_autonomous_turn(session: &Session) -> bool {
+    session.provider == SessionProvider::ClaudeCode
+        && session.ended_at.is_none()
+        && session.state != SessionState::Starting
 }
 
 const MAX_GLOB_BRACE_DEPTH: usize = 4;
@@ -1250,5 +1369,162 @@ mod tests {
             &worktree,
             &json!({"tool_name": "Bash", "input": {"command": "cat /etc/passwd"}})
         ));
+    }
+
+    fn idle_claude_session(dir: &Path) -> (Core, SessionId) {
+        use crate::actions::{Action, ActionOutcome, Actor};
+        use crate::domain::{EnvironmentKind, EnvironmentState, StreamKind};
+        use crate::ids::EnvironmentId;
+        use crate::tools::env::{PathSource, ToolPaths};
+
+        let tools = ToolPaths::from_path_env("/usr/bin:/bin", PathSource::Fallback, None);
+        let mut deps = crate::CoreDeps::system(tools, dir.join("worktrees"));
+        deps.chats_root = dir.join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+
+        let ActionOutcome::StreamCreated { stream } = core
+            .dispatch(
+                Actor::Human,
+                Action::CreateStream {
+                    title: "Autonomous race".to_owned(),
+                    intent: String::new(),
+                    repository_id: None,
+                    parent_id: None,
+                    source: None,
+                    local_checkout: false,
+                    kind: Some(StreamKind::Delivery),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected StreamCreated");
+        };
+
+        let now = core.now();
+        let environment = Environment {
+            id: EnvironmentId::generate(),
+            stream_id: stream.id,
+            repository_id: None,
+            kind: EnvironmentKind::Standalone,
+            path: dir.display().to_string(),
+            branch: String::new(),
+            base_ref: String::new(),
+            base_commit: String::new(),
+            state: EnvironmentState::Active,
+            created_at: now,
+            retired_at: None,
+        };
+        let session = Session {
+            id: SessionId::generate(),
+            stream_id: stream.id,
+            environment_id: environment.id,
+            provider: SessionProvider::ClaudeCode,
+            provider_thread_id: "claude-thread".to_owned(),
+            title: "Monitor session".to_owned(),
+            brief: String::new(),
+            state: SessionState::Idle,
+            state_detail: None,
+            current_turn_id: None,
+            model: None,
+            reasoning_effort: None,
+            execution_policy: super::super::ExecutionPolicy::Ordinary,
+            approval_level: None,
+            reviewed_turn_id: None,
+            ended_at: None,
+            task: None,
+            created_at: now,
+            updated_at: now,
+        };
+        {
+            let conn = core.lock().unwrap();
+            db::insert_environment(&conn, &environment).unwrap();
+            store::insert_session(&conn, &session).unwrap();
+        }
+        (core, session.id)
+    }
+
+    #[test]
+    fn active_or_autonomous_turn_waits_for_follow_up_admission() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (core, session_id) = idle_claude_session(dir.path());
+        let now = core.now();
+
+        // Hold follow_up_admission to simulate an in-flight follow-up turn startup.
+        let admission = core.sessions.follow_up_admission(session_id).unwrap();
+        let guard = admission.lock().unwrap();
+
+        let runtime = Arc::clone(&core.sessions);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = runtime.active_or_autonomous_turn(session_id);
+            done_tx.send(result).unwrap();
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "active_or_autonomous_turn must wait for follow_up_admission before opening a turn"
+        );
+
+        // Commit the follow-up turn while still holding follow_up_admission.
+        {
+            let conn = core.lock().unwrap();
+            assert!(
+                store::turns_for_session(&conn, session_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut updated = store::require_session(&conn, session_id).unwrap();
+            assert!(store::record_turn_started(&conn, session_id, "turn-followup", now).unwrap());
+            updated.state = SessionState::Working;
+            updated.current_turn_id = Some("turn-followup".to_owned());
+            store::save_session_state(&conn, &updated).unwrap();
+        }
+        drop(guard);
+
+        let observed = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(observed.as_deref(), Some("turn-followup"));
+        let turns = store::turns_for_session(&core.lock().unwrap(), session_id).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_id, "turn-followup");
+
+        // Now simulate end_session racing with an autonomous turn on an idle session.
+        {
+            let conn = core.lock().unwrap();
+            let mut updated = store::require_session(&conn, session_id).unwrap();
+            updated.state = SessionState::Idle;
+            updated.current_turn_id = None;
+            store::save_session_state(&conn, &updated).unwrap();
+        }
+        let guard = admission.lock().unwrap();
+        let runtime = Arc::clone(&core.sessions);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = runtime.active_or_autonomous_turn(session_id);
+            done_tx.send(result).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        {
+            let conn = core.lock().unwrap();
+            let mut updated = store::require_session(&conn, session_id).unwrap();
+            updated.ended_at = Some(now);
+            store::save_session_marks(&conn, &updated).unwrap();
+        }
+        drop(guard);
+
+        let observed = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(observed, None);
+        let turns = store::turns_for_session(&core.lock().unwrap(), session_id).unwrap();
+        assert_eq!(turns.len(), 1);
     }
 }

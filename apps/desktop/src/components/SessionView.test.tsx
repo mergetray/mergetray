@@ -1315,3 +1315,80 @@ it("does not re-render the transcript when typing in the composer", async () => 
     startsNewSittingSpy.mockRestore();
   }
 });
+
+it("clears stale live streaming text and running tools when a turn ends", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  fromCache = true;
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  const setDetail = (next: SessionDetail) => {
+    client.setQueryData(queryKeys.session("session"), next);
+  };
+  setDetail({
+    ...detail,
+    turns: [
+      { turnId: "turn-1", status: "in_progress", startedAt: 1, completedAt: null, error: null },
+    ],
+    summary: {
+      ...detail.summary,
+      session: { ...detail.summary.session, state: "working", currentTurnId: "turn-1" },
+    },
+  });
+  const play = stubFrames();
+  await mountSession(undefined, client);
+  await update(() => {
+    onSessionEvent?.({
+      type: "agent_delta",
+      itemId: "orphan-msg",
+      delta: "Orphaned output from turn 1",
+    });
+    onSessionEvent?.({
+      type: "item_started",
+      itemId: "orphan-cmd",
+      item: {
+        type: "command",
+        command: "stale-watch",
+        description: null,
+        cwd: "/",
+        status: "in_progress",
+        exitCode: null,
+        output: "",
+        outputTruncated: false,
+      },
+    });
+  });
+  await play(16);
+  expect(host.textContent).toContain("Orphaned output from turn 1");
+  expect(host.textContent).toContain("stale-watch");
+
+  // Turn 1 settles without item_completed for those live entries.
+  await update(() => {
+    setDetail({
+      ...detail,
+      turns: [{ turnId: "turn-1", status: "completed", startedAt: 1, completedAt: 5, error: null }],
+      summary: {
+        ...detail.summary,
+        session: { ...detail.summary.session, state: "idle", currentTurnId: null },
+      },
+    });
+  });
+
+  // Turn 2 starts: nothing from turn 1's live buffer may flash into turn 2.
+  await update(() => {
+    setDetail({
+      ...detail,
+      turns: [
+        { turnId: "turn-1", status: "completed", startedAt: 1, completedAt: 5, error: null },
+        { turnId: "turn-2", status: "in_progress", startedAt: 10, completedAt: null, error: null },
+      ],
+      summary: {
+        ...detail.summary,
+        session: { ...detail.summary.session, state: "working", currentTurnId: "turn-2" },
+      },
+    });
+  });
+  expect(host.textContent).not.toContain("Orphaned output from turn 1");
+  expect(host.textContent).not.toContain("stale-watch");
+  client.clear();
+});
