@@ -681,6 +681,23 @@ impl Git {
         Ok(Self::git_dir_has_operation_in_progress(&git_dir))
     }
 
+    /// Whether `repo` knows any remote branch, so commits can be compared
+    /// with what was pushed.
+    pub fn has_remote_refs(&self, repo: &Path) -> Result<bool, ToolError> {
+        Ok(!self
+            .stdout(
+                repo,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/remotes",
+                ],
+            )?
+            .trim()
+            .is_empty())
+    }
+
     /// `git rev-list --count` with the given arguments.
     pub fn count_commits(&self, repo: &Path, args: &[&str]) -> Result<u32, ToolError> {
         let mut full = vec!["rev-list", "--count"];

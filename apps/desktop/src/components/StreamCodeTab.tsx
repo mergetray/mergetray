@@ -651,8 +651,12 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
           <span className="code-unpushed">{unpushed} not pushed</span>
         </>
       )}
-      {/* The website's demo doesn't mention a pull request it hasn't got. */}
-      {!(WEBSITE_DEMO && pullRequest === undefined) && (
+      {/* The website's demo doesn't mention a pull request it hasn't got, and
+          a repository without a GitHub remote can't have one. */}
+      {!(
+        pullRequest === undefined &&
+        (WEBSITE_DEMO || detail.repository?.repository.repo === null)
+      ) && (
         <>
           {" · "}
           {pullRequest === undefined

@@ -775,6 +775,67 @@ fn build_it_in_the_header_is_the_workflows_build_step() {
 }
 
 #[test]
+fn repositories_without_a_github_remote_are_never_offered_pull_request_steps() {
+    let h = harness();
+    let dir = make_repo(None, false);
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    let repo = repository.id;
+    for (task, offered, stage) in [
+        (PersonTask::OpenPullRequest, "Create PR", Stage::LocalReview),
+        (
+            PersonTask::UpdatePullRequest,
+            "Update PR",
+            Stage::PullRequest,
+        ),
+    ] {
+        let workflow = approved(
+            &h,
+            repo,
+            line(vec![
+                your_turn("pr-step", task, stage, true),
+                // The Pull request stage starts at the step itself when it's there.
+                agent(
+                    "respond",
+                    "reply ok",
+                    Stage::PullRequest,
+                    stage == Stage::LocalReview,
+                    false,
+                ),
+            ]),
+        );
+        let stream = h.create("Local work", Some(repo), None);
+        attach(&h, stream, workflow).unwrap();
+        let at_planning = run(&h, stream);
+        choose(
+            &h,
+            &at_planning,
+            Choice::Move {
+                node_id: "pr-step".to_owned(),
+                agent: None,
+                start: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(run(&h, stream).cursor.as_deref(), Some("pr-step"), "{offered}");
+        let actions = h.detail(stream).attached_workflow.actions;
+        assert!(
+            actions.iter().all(|item| !matches!(
+                item.action,
+                CallToAction::PreparePullRequest | CallToAction::UpdatePullRequest
+            ) && !item.id.starts_with("flow:pr-step")),
+            "{offered}: {actions:?}"
+        );
+    }
+}
+
+#[test]
 fn create_pr_leaves_the_header_as_soon_as_the_pull_request_opens() {
     let h = harness();
     let fixture = h.register_clone("header-create-pr");

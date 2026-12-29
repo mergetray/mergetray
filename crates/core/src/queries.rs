@@ -768,11 +768,20 @@ impl Core {
         input: &str,
         context_repository: Option<RepositoryId>,
     ) -> Result<IssueRef, CoreError> {
-        let default_repo = match context_repository {
-            Some(repository_id) => db::require_repository(&*self.lock()?, repository_id)?.repo,
-            None => None,
+        let (has_repository, default_repo) = match context_repository {
+            Some(repository_id) => (
+                true,
+                db::require_repository(&*self.lock()?, repository_id)?.repo,
+            ),
+            None => (false, None),
         };
-        Ok(parse_reference(input, default_repo.as_ref())?)
+        match parse_reference(input, default_repo.as_ref()) {
+            // The stream has a repository; it just isn't on GitHub.
+            Err(crate::tools::github::SourceError::NeedsRepository) if has_repository => {
+                Err(crate::tools::github::SourceError::NoGithubRemote.into())
+            }
+            parsed => Ok(parsed?),
+        }
     }
 
     /// Resolves a pasted reference into source facts, without creating anything.
@@ -908,8 +917,12 @@ impl Core {
             let range = format!("{base_commit}..{branch}");
             inspection.commits_ahead_of_base =
                 Some(git.count_commits(clone, &["--end-of-options", &range, "--"])?);
-            inspection.unpushed_commits =
-                Some(git.count_commits(clone, &[&branch, "--not", "--remotes", "--"])?);
+            // With no remote branches there's nowhere it could have been pushed.
+            inspection.unpushed_commits = if git.has_remote_refs(clone)? {
+                Some(git.count_commits(clone, &[&branch, "--not", "--remotes", "--"])?)
+            } else {
+                None
+            };
         }
         let changed = self.update_git_observation_from_inspection(
             stream_id,
@@ -2012,6 +2025,8 @@ fn base_summaries(
             attention: stream.attention,
             repository_id: stream.repository_id,
             has_repository: false,
+            local_only: false,
+            default_branch: "",
             has_title: false,
             planning: readiness::Planning::No,
             intent: "",
@@ -2627,6 +2642,8 @@ impl ReadinessInputs {
             attention: summary.effective_attention,
             repository_id: stream.repository_id,
             has_repository: repository.is_some(),
+            local_only: repository.is_some_and(|repository| repository.repo.is_none()),
+            default_branch: repository.map_or("", |repository| &repository.default_branch),
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
             planning: if stream.kind == crate::domain::StreamKind::Issue {
