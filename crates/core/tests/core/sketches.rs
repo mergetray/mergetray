@@ -1,0 +1,393 @@
+//! Sketches belong to a repository, live in MergeTray's data folder, and are
+//! copied into the one stream that has each open, out of git.
+use super::*;
+use mergetray_core::ids::SketchId;
+use mergetray_core::sketches::{DraftKind, DraftOp, Sketch, SketchBoard};
+
+/// A stream whose worktree is a Next.js App Router app, committed so the
+/// worktree starts clean.
+pub(super) fn next_app(h: &Harness, fixture: &CloneFixture, title: &str) -> (StreamId, PathBuf) {
+    let stream = h.create(title, Some(fixture.repository), None);
+    let ActionOutcome::EnvironmentReady { environment, .. } = h
+        .dispatch(Action::EnsureEnvironment { stream_id: stream })
+        .unwrap()
+    else {
+        panic!("expected environment");
+    };
+    let root = PathBuf::from(environment.path);
+    if !root.join("package.json").exists() {
+        std::fs::write(
+            root.join("package.json"),
+            "{ \"dependencies\": { \"next\": \"15.0.0\" }, \"devDependencies\": { \"tailwindcss\": \"^4.1.0\" } }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src/app")).unwrap();
+        std::fs::write(root.join("src/app/layout.tsx"), "export default 1;\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "app"]);
+    }
+    (stream, root)
+}
+
+pub(super) fn sketches_of(outcome: ActionOutcome) -> (Vec<Sketch>, Option<SketchId>) {
+    match outcome {
+        ActionOutcome::SketchesChanged {
+            sketches,
+            sketch_id,
+            ..
+        } => (sketches, sketch_id),
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+pub(super) fn new_sketch(h: &Harness, stream: StreamId, name: &str) -> SketchId {
+    let (_, id) = sketches_of(
+        h.dispatch(Action::CreateSketch {
+            stream_id: stream,
+            name: name.to_owned(),
+        })
+        .unwrap(),
+    );
+    id.unwrap()
+}
+
+pub(super) fn edit_draft(
+    h: &Harness,
+    stream: StreamId,
+    sketch: SketchId,
+    ops: Vec<DraftOp>,
+) -> Result<(SketchBoard, Vec<String>), CoreError> {
+    match h.dispatch(Action::EditDraft {
+        stream_id: stream,
+        sketch_id: sketch,
+        ops,
+    })? {
+        ActionOutcome::DraftEdited { board, created, .. } => Ok((*board, created)),
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+pub(super) fn frame(name: &str, x: i32, y: i32) -> DraftOp {
+    DraftOp::CreateDraft {
+        kind: DraftKind::Frame,
+        name: name.to_owned(),
+        x,
+        y,
+        classes: vec!["w-[240px]".to_owned(), "h-[160px]".to_owned()],
+        text: None,
+    }
+}
+
+fn home(h: &Harness, fixture: &CloneFixture, sketch: SketchId) -> PathBuf {
+    h.worktrees
+        .path()
+        .join("sketches")
+        .join(fixture.repository.to_string())
+        .join(sketch.to_string())
+}
+
+fn status(root: &Path) -> String {
+    git_output(root, &["status", "--porcelain", "--untracked-files=all"])
+}
+
+#[test]
+fn a_new_sketch_is_kept_in_the_data_folder_and_copied_into_the_stream_out_of_git() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let (sketches, id) = sketches_of(
+        h.dispatch(Action::CreateSketch {
+            stream_id: stream,
+            name: "Pricing ideas".to_owned(),
+        })
+        .unwrap(),
+    );
+    let id = id.unwrap();
+    let [sketch] = sketches.as_slice() else {
+        panic!("expected one sketch, got {sketches:?}");
+    };
+    assert_eq!(sketch.name, "Pricing ideas");
+    assert_eq!(sketch.key, "pricing-ideas");
+    assert_eq!(sketch.made_in_stream_id, Some(stream));
+    assert_eq!(sketch.open_in_stream_id, Some(stream));
+    assert_eq!(sketch.made_in.as_deref(), Some("Pricing"));
+
+    assert!(home(&h, &fixture, id).join("board.json").is_file());
+    assert!(
+        root.join(".mergetray/drafts/pricing-ideas/board.json")
+            .is_file()
+    );
+    assert!(root.join(".mergetray/drafts/index.ts").is_file());
+    let route = root.join("src/app/mergetray/drafts/[[...entry]]/page.tsx");
+    let page = std::fs::read_to_string(&route).unwrap();
+    assert!(page.contains("../../../../../.mergetray/drafts"), "{page}");
+    assert!(page.contains("NODE_ENV"), "{page}");
+    let css = std::fs::read_to_string(route.with_file_name("drafts.css")).unwrap();
+    assert!(
+        css.contains("@source \"../../../../../.mergetray/drafts\""),
+        "{css}"
+    );
+
+    // Nothing shows in the diff, and .gitignore isn't touched.
+    assert_eq!(status(&root), "");
+    let exclude = git_output(
+        &root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let exclude = std::fs::read_to_string(Path::new(&exclude).join("info/exclude")).unwrap();
+    assert!(exclude.contains("/.mergetray/drafts/"), "{exclude}");
+    assert!(exclude.contains("/src/app/mergetray/drafts/"), "{exclude}");
+
+    let board = h.core.sketch_board(stream, id).unwrap();
+    assert_eq!(board.route, "/mergetray/drafts/pricing-ideas");
+    assert!(board.renderable);
+    assert!(board.drafts.is_empty());
+}
+
+#[test]
+fn sketches_are_renamed_reordered_and_deleted() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let first = new_sketch(&h, stream, "Sketch 1");
+    let second = new_sketch(&h, stream, "Sketch 1");
+    let names = |sketches: &[Sketch]| {
+        sketches
+            .iter()
+            .map(|sketch| (sketch.name.clone(), sketch.key.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (sketches, _) = sketches_of(
+        h.dispatch(Action::RenameSketch {
+            stream_id: stream,
+            sketch_id: second,
+            name: "Cards".to_owned(),
+        })
+        .unwrap(),
+    );
+    // The folder keeps the key it was made with.
+    assert_eq!(
+        names(&sketches),
+        [
+            ("Sketch 1".to_owned(), "sketch-1".to_owned()),
+            ("Cards".to_owned(), "sketch-1-2".to_owned())
+        ]
+    );
+    let (sketches, _) = sketches_of(
+        h.dispatch(Action::ReorderSketches {
+            stream_id: stream,
+            sketch_ids: vec![second, first],
+        })
+        .unwrap(),
+    );
+    assert_eq!(sketches[0].id, second);
+    assert!(
+        h.dispatch(Action::RenameSketch {
+            stream_id: stream,
+            sketch_id: first,
+            name: "  ".to_owned(),
+        })
+        .is_err()
+    );
+    let (sketches, _) = sketches_of(
+        h.dispatch(Action::DeleteSketch {
+            stream_id: stream,
+            sketch_id: second,
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        names(&sketches),
+        [("Sketch 1".to_owned(), "sketch-1".to_owned())]
+    );
+    assert!(!home(&h, &fixture, second).exists());
+    assert!(!root.join(".mergetray/drafts/sketch-1-2").exists());
+    let index = std::fs::read_to_string(root.join(".mergetray/drafts/index.ts")).unwrap();
+    assert!(!index.contains("sketch-1-2"), "{index}");
+
+    let mut kinds: Vec<_> = h
+        .detail(stream)
+        .events
+        .iter()
+        .map(|event| event.payload.kind())
+        .filter(|kind| kind.starts_with("sketch"))
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(
+        kinds,
+        [
+            "sketch_created",
+            "sketch_created",
+            "sketch_deleted",
+            "sketch_renamed",
+            "sketches_reordered"
+        ]
+    );
+}
+
+#[test]
+fn opening_in_another_stream_saves_back_and_moves_the_copy() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (first, first_root) = next_app(&h, &fixture, "First");
+    let (second, second_root) = next_app(&h, &fixture, "Second");
+    let id = new_sketch(&h, first, "Ideas");
+    let (_, created) = edit_draft(&h, first, id, vec![frame("Card", 0, 0)]).unwrap();
+    // An agent in the first stream edits the draft as a file.
+    let draft = first_root.join(format!(".mergetray/drafts/ideas/{}.draft.tsx", created[0]));
+    let edited = std::fs::read_to_string(&draft)
+        .unwrap()
+        .replace("w-[240px]", "w-[300px]");
+    std::fs::write(&draft, &edited).unwrap();
+
+    // Listed in every stream of the repository, saying where it was made.
+    let listed = h.core.sketches(second).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].made_in.as_deref(), Some("First"));
+    assert_eq!(listed[0].open_in.as_deref(), Some("First"));
+
+    let (sketches, _) = sketches_of(
+        h.dispatch(Action::OpenSketch {
+            stream_id: second,
+            sketch_id: id,
+        })
+        .unwrap(),
+    );
+    assert_eq!(sketches[0].open_in_stream_id, Some(second));
+    assert!(!first_root.join(".mergetray/drafts/ideas").exists());
+    let moved = second_root.join(format!(".mergetray/drafts/ideas/{}.draft.tsx", created[0]));
+    assert_eq!(std::fs::read_to_string(moved).unwrap(), edited);
+    let index = std::fs::read_to_string(first_root.join(".mergetray/drafts/index.ts")).unwrap();
+    assert!(!index.contains("ideas"), "{index}");
+    assert_eq!(status(&second_root), "");
+}
+
+#[test]
+fn save_back_picks_up_an_agents_edit() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let (_, created) = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let name = format!("{}.draft.tsx", created[0]);
+    let draft = root.join(".mergetray/drafts/ideas").join(&name);
+    let edited = std::fs::read_to_string(&draft)
+        .unwrap()
+        .replace("h-[160px]", "h-[90px]");
+    std::fs::write(&draft, &edited).unwrap();
+    std::fs::write(root.join(".mergetray/drafts/ideas/notes.md"), "hi\n").unwrap();
+
+    assert_eq!(h.core.save_sketches_back().unwrap(), 1);
+    let saved = home(&h, &fixture, id);
+    assert_eq!(std::fs::read_to_string(saved.join(&name)).unwrap(), edited);
+    assert_eq!(
+        std::fs::read_to_string(saved.join("notes.md")).unwrap(),
+        "hi\n"
+    );
+    // Nothing new: nothing saved.
+    assert_eq!(h.core.save_sketches_back().unwrap(), 0);
+}
+
+#[test]
+fn retiring_saves_sketches_first_and_a_failed_save_stops_it() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let (_, created) = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let name = format!("{}.draft.tsx", created[0]);
+    let draft = root.join(".mergetray/drafts/ideas").join(&name);
+    let edited = std::fs::read_to_string(&draft)
+        .unwrap()
+        .replace("h-[160px]", "h-[90px]");
+    std::fs::write(&draft, &edited).unwrap();
+
+    // The data folder can't be written: retiring stops, saying why.
+    let saved = home(&h, &fixture, id);
+    std::fs::remove_dir_all(&saved).unwrap();
+    std::fs::write(&saved, "in the way").unwrap();
+    let refused = h.dispatch(Action::RetireEnvironment {
+        stream_id: stream,
+        force: false,
+    });
+    std::fs::remove_file(&saved).unwrap();
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("“Ideas”"), "{message}");
+    assert!(root.exists());
+
+    // The excluded files aren't uncommitted changes, so it retires.
+    let _retired = h
+        .dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: false,
+        })
+        .unwrap();
+    assert!(!root.exists());
+    assert_eq!(std::fs::read_to_string(saved.join(&name)).unwrap(), edited);
+
+    // Still there for another stream of the repository.
+    let (other, other_root) = next_app(&h, &fixture, "Other");
+    let _opened = h
+        .dispatch(Action::OpenSketch {
+            stream_id: other,
+            sketch_id: id,
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(other_root.join(".mergetray/drafts/ideas").join(&name)).unwrap(),
+        edited
+    );
+}
+
+#[test]
+fn a_forced_retire_goes_ahead_without_saving() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let saved = home(&h, &fixture, id);
+    std::fs::write(root.join(".mergetray/drafts/ideas/new.md"), "x\n").unwrap();
+    std::fs::remove_dir_all(&saved).unwrap();
+    std::fs::write(&saved, "in the way").unwrap();
+    let _retired = h
+        .dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: true,
+        })
+        .unwrap();
+    assert!(!root.exists());
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "in the way");
+}
+
+#[test]
+fn only_a_person_changes_sketches() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, _root) = next_app(&h, &fixture, "Pricing");
+    let refused = h.core.dispatch(
+        Actor::Automation,
+        Action::CreateSketch {
+            stream_id: stream,
+            name: "Ideas".to_owned(),
+        },
+    );
+    assert!(refused.is_err());
+    assert!(h.core.sketches(stream).unwrap().is_empty());
+}
+
+#[test]
+fn a_next_app_without_tailwind_4_gets_no_route() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    std::fs::write(
+        root.join("package.json"),
+        "{ \"dependencies\": { \"next\": \"15.0.0\", \"tailwindcss\": \"^3.4.0\" } }\n",
+    )
+    .unwrap();
+    git(&root, &["commit", "-qam", "tailwind 3"]);
+    let id = new_sketch(&h, stream, "Ideas");
+    assert!(!root.join("src/app/mergetray/drafts").exists());
+    assert!(root.join(".mergetray/drafts/ideas/board.json").is_file());
+    assert!(!h.core.sketch_board(stream, id).unwrap().renderable);
+}

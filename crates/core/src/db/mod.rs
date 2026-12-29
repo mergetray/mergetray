@@ -62,6 +62,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_oracle_prompt_overrides.sql"),
     include_str!("migrations/0032_spoken_queued_messages.sql"),
     include_str!("migrations/0033_remove_voice_acknowledgements.sql"),
+    include_str!("migrations/0034_sketches.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

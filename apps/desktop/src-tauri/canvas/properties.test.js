@@ -150,3 +150,52 @@ describe("the list of a property's usual values", () => {
     });
   });
 });
+
+describe("how a layer in an auto layout frame is sized: Fixed, Hug or Fill", () => {
+  const mode = (axis, more) => window.sizeModeOf({ axis, sized: { width: "120px", height: "40px" }, grow: "0", alignSelf: "auto", parentDirection: "row", parentAlign: "normal", ...more });
+  it("reads Fill on the main axis from grow, and on the cross axis from stretch", () => {
+    expect(mode("width", { grow: "1" })).toBe("fill");
+    expect(mode("height", { alignSelf: "stretch", sized: { width: "120px", height: "auto" } })).toBe("fill");
+    expect(mode("height", { parentDirection: "column", grow: "1" })).toBe("fill");
+    expect(mode("width", { parentDirection: "column", sized: { width: "100%", height: "auto" } })).toBe("fill");
+  });
+  it("reads Hug from a size that follows the contents, and Fixed from a length", () => {
+    expect(mode("width", { sized: { width: "fit-content", height: "40px" } })).toBe("hug");
+    expect(mode("width", { sized: { width: "auto", height: "40px" } })).toBe("hug");
+    // Across, no size of its own: the frame's stretch fills it, unless it lines layers up.
+    expect(mode("height", { sized: { width: "1px", height: "auto" } })).toBe("fill");
+    expect(mode("height", { sized: { width: "1px", height: "auto" }, parentAlign: "center" })).toBe("hug");
+    expect(mode("width")).toBe("fixed");
+    expect(mode("height")).toBe("fixed");
+  });
+  it("writes each mode as CSS for the axis it's on", () => {
+    const css = (axis, chosen, parentDirection = "row") => window.sizeModeCss({ axis, mode: chosen, parentDirection, size: { width: 120.4, height: 40 } });
+    expect(css("width", "fill")).toEqual({ "flex-grow": "1", "flex-basis": "0%", width: null });
+    expect(css("height", "fill")).toEqual({ "align-self": "stretch", height: null });
+    expect(css("width", "fill", "column")).toEqual({ "align-self": "stretch", width: null });
+    expect(css("width", "hug")).toEqual({ width: "fit-content", "flex-grow": null, "flex-basis": null });
+    expect(css("height", "hug")).toEqual({ height: "fit-content", "align-self": null });
+    expect(css("width", "fixed")).toEqual({ width: "120px", "flex-grow": null, "flex-basis": null });
+  });
+});
+
+describe("editing several layers at once", () => {
+  const layer = (css, more = {}) => ({ id: 1, tag: "div", label: "A", words: false, text: null, parent: "block", sized: { width: "10px", height: "10px" }, changed: [], css, ...more });
+  it("shows a value every layer shares, and says Mixed where they differ", () => {
+    const merged = window.mergeProperties([
+      layer({ width: "40px", color: "rgb(0, 0, 0)", display: "block" }),
+      layer({ width: "40px", color: "rgb(255, 0, 0)", display: "block" }, { id: 2 }),
+    ]);
+    expect(merged.css.width).toBe("40px");
+    expect(merged.mixed).toEqual(["color"]);
+    expect(merged.count).toBe(2);
+  });
+  it("keeps a kind's own sections only when every layer is that kind", () => {
+    const words = window.mergeProperties([layer({}, { words: true, text: "Hi" }), layer({}, { words: true, text: "Yo", id: 2 })]);
+    expect(words.words).toBe(true);
+    expect(words.text).toBe(null);
+    expect(window.mergeProperties([layer({}, { words: true }), layer({}, { id: 2 })]).words).toBe(false);
+    // In its parent: only when they all sit in the same kind of frame.
+    expect(window.mergeProperties([layer({}, { parent: "flex" }), layer({}, { parent: "block", id: 2 })]).parent).toBe("");
+  });
+});

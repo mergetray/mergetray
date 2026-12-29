@@ -250,6 +250,16 @@ export function eventLabel(payload: EventPayload): string {
         : `Created ${payload.kind.replaceAll("_", " ")}: ${payload.branch}`;
     case "environment_retired":
       return "Environment retired";
+    case "sketch_created":
+      return `Added sketch “${payload.name}”`;
+    case "sketch_renamed":
+      return `Renamed a sketch to “${payload.name}”`;
+    case "sketches_reordered":
+      return "Reordered sketches";
+    case "sketch_deleted":
+      return `Deleted sketch “${payload.name}”`;
+    case "sketch_opened":
+      return payload.fromStreamId ? "Opened a sketch here from another stream" : "Opened a sketch";
     case "environment_recreated":
       return "Environment recreated";
     case "review_comments_cleared":

@@ -34,3 +34,22 @@ describe("hiding and locking a layer", () => {
     expect(source).toMatch(/rows\.push\(\{[^}]*\bhidden\b[^}]*\blocked\b/);
   });
 });
+
+describe("a sketch's board", () => {
+  // The dev server's own indicators change the page while it builds: only
+  // the board rendering again may take a gesture's preview off.
+  it("counts only changes on the board as its render", () => {
+    expect(source).toMatch(/if \(!onBoard\(change\)\) continue;/);
+    expect(source).toMatch(/const BOARD_ROOT = "\[data-mt-board\], \[data-mt-alone\]"/);
+  });
+});
+
+describe("several layers selected on a board", () => {
+  // A render can make a layer's element again: the inspector's next change
+  // must still reach every selected layer, so they're kept by id.
+  it("keeps the others selected by their layer ids, and finds them for each change", () => {
+    expect(source).toMatch(/const alsoElements = \(\) => alsoSelected\.map\(layerOf\)\.filter\(Boolean\);/);
+    expect(source).toMatch(/return \[element, \.\.\.alsoElements\(\)\];/);
+    expect(source).not.toMatch(/alsoSelected\.filter\(\(each\) => each\.isConnected\)/);
+  });
+});

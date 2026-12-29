@@ -14,6 +14,8 @@ import type { ContextCommentId } from "./ContextCommentId";
 import type { ContextEdit } from "./ContextEdit";
 import type { ContextProposalId } from "./ContextProposalId";
 import type { DeviceId } from "./DeviceId";
+import type { DraftOp } from "./DraftOp";
+import type { DraftProp } from "./DraftProp";
 import type { EnvironmentId } from "./EnvironmentId";
 import type { ExecutionPolicy } from "./ExecutionPolicy";
 import type { Involvement } from "./Involvement";
@@ -37,6 +39,7 @@ import type { SetupTarget } from "./SetupTarget";
 import type { SharedNodeId } from "./SharedNodeId";
 import type { SharedNodeSettings } from "./SharedNodeSettings";
 import type { SimulatorInput } from "./SimulatorInput";
+import type { SketchId } from "./SketchId";
 import type { SourceInput } from "./SourceInput";
 import type { StreamId } from "./StreamId";
 import type { StreamKind } from "./StreamKind";
@@ -103,7 +106,11 @@ commentId: string, dismissed: boolean, } | { "type": "ensure_environment", strea
 /**
  * A person's correction to this preview's saved cleanup command.
  */
-teardownCommand: string | null, } | { "type": "restart_preview", streamId: StreamId, serverId: ServerId | null, } | { "type": "simulator_input", streamId: StreamId, serverId: ServerId, input: SimulatorInput, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "detect_design_system", streamId: StreamId, provider?: SessionProvider | null, packages?: Array<string>, } | { "type": "create_design_system", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+teardownCommand: string | null, } | { "type": "restart_preview", streamId: StreamId, serverId: ServerId | null, } | { "type": "simulator_input", streamId: StreamId, serverId: ServerId, input: SimulatorInput, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "detect_design_system", streamId: StreamId, provider?: SessionProvider | null, packages?: Array<string>, } | { "type": "create_design_system", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "create_sketch", streamId: StreamId, name: string, } | { "type": "rename_sketch", streamId: StreamId, sketchId: SketchId, name: string, } | { "type": "reorder_sketches", streamId: StreamId, sketchIds: Array<SketchId>, } | { "type": "delete_sketch", streamId: StreamId, sketchId: SketchId, } | { "type": "open_sketch", streamId: StreamId, sketchId: SketchId, } | { "type": "edit_draft", streamId: StreamId, sketchId: SketchId, ops: Array<DraftOp>, } | { "type": "stamp_draft_ids", streamId: StreamId, sketchId: SketchId, } | { "type": "undo_draft", streamId: StreamId, sketchId: SketchId, redo: boolean, } | { "type": "convert_draft", streamId: StreamId, sketchId: SketchId, node: string, name: string, 
+/**
+ * Where under `components/` it goes, such as `ui`.
+ */
+folder: string, props: Array<DraftProp>, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */

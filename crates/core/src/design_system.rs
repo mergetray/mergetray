@@ -71,7 +71,7 @@ impl Core {
         )
     }
 
-    fn start_design_work(
+    pub(crate) fn start_design_work(
         &self,
         id: ActionId,
         stream_id: StreamId,
@@ -224,6 +224,33 @@ fn create_prompt(repository: &Repository, stack: Option<&str>) -> String {
 First, search the repository (including any workspace packages) for existing UI components. If the repository already has UI components, stop without adding starter components and report where you found them.\n\n\
 Only if no UI components exist, add a small starter set that's idiomatic for its stack and uses the styling it already has (its CSS approach, tokens or utility classes; with Tailwind and React, shadcn-style components): Button (with a few variants and sizes), Input, Card and Badge, each in its own file in the usual place for the stack (for example `src/components/ui/`). Keep them plain and accessible, and don't change existing pages. Don't commit or push: your changes are reviewed as a diff.\n\n\
 Then describe them for MergeTray's Design canvas:\n\n{LAYOUT}\n\n{CHECK}\n\nThen summarize what you added in one line."
+    )
+}
+
+/// What the agent is asked after a sketch's frame became a component.
+pub(crate) fn convert_prompt(
+    repository: &Repository,
+    component: &str,
+    file: &str,
+    props: &[String],
+) -> String {
+    let props = if props.is_empty() {
+        String::new()
+    } else {
+        let listed = props
+            .iter()
+            .map(|prop| format!("`{prop}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            " Its text props are {listed}, each `{{ type: \"text\", default }}` with the default it has in the file."
+        )
+    };
+    format!(
+        "Add the new component `{component}` to the design system in {repository}\n\n\
+MergeTray just wrote `{file}` from a frame drawn on a sketch in the Design canvas.{props} Keep its markup and classes as they are: the person drew them. Only fix what doesn't type-check, and don't commit or push: your changes are reviewed as a diff.\n\n\
+Beside it, add `{}.design.tsx` with `meta` and one example (`Default`), the way the other components' `*.design.tsx` files do, and add it to `.mergetray/library.ts` with the others in its folder.\n\n{CHECK}\n\nThen say in one line what you added.",
+        file.trim_end_matches(".tsx")
     )
 }
 

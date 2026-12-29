@@ -511,6 +511,7 @@
       .row[aria-expanded="true"] .turn svg { transform: rotate(90deg); }
       .row:not([aria-expanded]) .turn svg { display: none; }
       .row .kind { display: grid; color: var(--quiet); transition: color 140ms; }
+      #what .kind { display: inline-grid; margin-right: 6px; vertical-align: -2px; color: var(--quiet); }
       .row[data-kind="component"] .kind, .row[data-kind="component"] b { color: var(--component); }
       .row b { font-weight: 450; }
       .row i { flex: 1; overflow: hidden; text-overflow: ellipsis; font-style: normal; color: var(--quiet); font-size: 12px; }
@@ -730,6 +731,9 @@
       </button>
     </div>
     <p id="note" role="status" hidden>This page didn't load on the canvas. It may not allow being embedded.</p>
+    <!-- Sketches: free boards to draw on, in the left panel (sketches.js, board.js). -->
+    <script src="/board.js"></script>
+    <script src="/sketches.js"></script>
     <script>
       (() => {
         // What the helper in the page signs its messages with, and what the app
@@ -742,8 +746,14 @@
         // shows by the time it arrives.
         let pageOrigin = null;
         const edits = createEdits();
-        const toPage = (message) =>
-          pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message, edit: edits.ask(message) }, pageOrigin);
+        // While a sketch is open, the inspector and Layers are its board's
+        // (sketches.js): what they ask goes to the board frame instead.
+        let board = null;
+        let boardOrigin = null;
+        const toPage = (message) => {
+          if (board) return boardOrigin && board.contentWindow?.postMessage({ canvas: true, ...message }, boardOrigin);
+          return pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message, edit: edits.ask(message) }, pageOrigin);
+        };
         // The sizes each device comes in. The first is the one it starts at.
         const SIZES = {
           desktop: [
@@ -1400,7 +1410,14 @@
           list: "M6 4h7.500M6 8h7.500M6 12h7.500M2.750 4h.01M2.750 8h.01M2.750 12h.01",
           embed: "M5.500 5 2.500 8l3 3M10.500 5l3 3-3 3",
           component: "M8 2 14 8 8 14 2 8z",
+          // A sketch's layers (board.js layerIcon): shapes, and auto layout frames by direction.
+          rect: "M3 4.5h10v7H3z",
+          ellipse: "M8 3.5c3.040 0 5.500 2.010 5.500 4.500S11.040 12.500 8 12.500 2.500 10.490 2.500 8 4.960 3.500 8 3.500z",
+          "frame-row": "M2.500 4.500h11v7h-11zM6.170 4.500v7M9.830 4.500v7",
+          "frame-column": "M3.500 2.500h9v11h-9zM3.500 6.170h9M3.500 9.830h9",
         };
+        // Lets sketches.js draw a layer's icon like Layers does.
+        window.mergetrayLayerIcon = (kind) => picture(ICONS[kind] ?? ICONS.frame);
         // A main component, as design tools draw it: four diamonds in a diamond.
         // Row actions: locked or not, showing or hidden.
         const VIEW_ICONS = {
@@ -1466,15 +1483,21 @@
             next.set(each.id, row);
             drawn.delete(each.id);
             row.className = `row${each.unseen ? " unseen" : ""}`;
+            // A sketch's layers move by dragging their rows (sketches.js).
+            row.draggable = Boolean(board);
+            if (each.node) row.dataset.node = each.node;
             row.style.setProperty("--depth", each.depth);
             row.style.transform = `translateY(${index * ROW}px)`;
             row.setAttribute("aria-level", String(each.depth + 1));
             row.setAttribute("aria-selected", String(each.id === selected?.id));
             if (each.kids) row.setAttribute("aria-expanded", String(each.open));
             else row.removeAttribute("aria-expanded");
-            if (row.dataset.kind !== each.kind) {
+            // A sketch's layer shows what was drawn: a rectangle, an ellipse, an auto layout frame's direction.
+            const icon = each.drawn ? sketchBoard.layerIcon({ kind: each.drawn, layout: each.layout }) : each.kind;
+            if (row.dataset.kind !== each.kind || row.dataset.icon !== icon) {
               row.dataset.kind = each.kind;
-              row.children[2].replaceChildren(picture(ICONS[each.kind] ?? ICONS.frame));
+              row.dataset.icon = icon;
+              row.children[2].replaceChildren(picture(ICONS[icon] ?? ICONS.frame));
             }
             row.children[3].textContent = each.name;
             row.children[4].textContent = each.label;
@@ -2329,6 +2352,12 @@
             // Nothing to pick up.
           }
         }
+        // Convert on a sketch starts an agent that writes the new component's
+        // design file; Design system follows it like one started here.
+        window.mergetrayFollowDesign = () => {
+          progressResumedFor = "";
+          resumeProgress();
+        };
         function openDesignSession() {
           if (!progress?.sessionId) return;
           fetch("/design-system", {
@@ -2895,6 +2924,9 @@
 
         /* What the page says, from helper.js inside it */
         addEventListener("message", ({ source, origin, data }) => {
+          if (board && KEY !== null && source === board.contentWindow && data?.canvas === true && data.board === true && data.key === KEY) {
+            return fromBoard(origin, data);
+          }
           // Only the helper knows the key; the page's own scripts post from here too.
           if (KEY === null || source !== page.contentWindow || data?.canvas !== true || data.key !== KEY) return;
           // A page that refused to be embedded is empty and has no origin, but
@@ -2988,32 +3020,69 @@
             if (changes.length) remember(changes);
           }
           else if (data.type === "history") stepBack(data.way);
-          else if (data.type === "properties") {
-            $("sections").hidden = !data.properties;
-            if (!data.properties) {
-              $("what").replaceChildren(component ?? "Properties");
-              $("undo-all").hidden = true;
-            }
-            inspector.show(data.properties);
-            code.about(data.properties?.id ?? null);
-          } else if (data.type === "tree") {
-            const opening = !shown;
-            shown = data.rows;
-            if (shown) panels.selected();
-            if (!shown) chosen = null;
-            if (opening) {
-              for (const row of drawn.values()) row.remove();
-              drawn.clear();
-            }
-            showLayers();
-            drawTree(true);
-          } else if (data.type === "cursor") {
+          else if (data.type === "properties") showProperties(data.properties);
+          else if (data.type === "tree") showTree(data.rows); else if (data.type === "cursor") {
             pageCursor = data.cursor;
             const box = page.getBoundingClientRect();
             mouse = { x: box.x + data.x * view.zoom, y: box.y + data.y * view.zoom };
             pointed();
           }
         });
+        function showProperties(properties) {
+          $("sections").hidden = !properties;
+          if (!properties) {
+            $("what").replaceChildren(board ? "Properties" : (component ?? "Properties"));
+            $("undo-all").hidden = true;
+          }
+          inspector.show(properties);
+          code.about(properties?.id ?? null);
+        }
+        function showTree(next) {
+          const opening = !shown;
+          shown = next;
+          if (shown) panels.selected();
+          if (!shown) chosen = null;
+          if (opening) {
+            for (const row of drawn.values()) row.remove();
+            drawn.clear();
+          }
+          showLayers();
+          drawTree(true);
+        }
+        /** The board frame's helper: its layers and the selected one's properties, nothing of the page's. */
+        function fromBoard(origin, data) {
+          boardOrigin = origin;
+          if (data.type === "ready") inspector.want();
+          else if (data.type === "properties") showProperties(data.properties);
+          else if (data.type === "tree") showTree(data.rows);
+          else if (data.type === "mark" && data.mark in marks) {
+            const same = marks[data.mark]?.id === data.box?.id && marks[data.mark]?.row === data.box?.row;
+            marks[data.mark] = data.box;
+            if (data.mark === "over") lightRow();
+            else if (!same) drawTree(false);
+          }
+          // Its writes are the draft's classes (sketches.js has its steps), never the page's CSS.
+        }
+        /** Shows a sketch's board in the inspector and Layers, or with null the page again. */
+        window.mergetrayCanvas = {
+          useBoard(frame) {
+            if (frame === board) return;
+            board = frame;
+            boardOrigin = null;
+            document.body.classList.toggle("sketching-board", Boolean(frame));
+            marks.over = marks.selected = null;
+            showProperties(null);
+            showTree(null);
+            if (!frame) {
+              // The page's own layers, as they are now.
+              inspector.want();
+              inspect("selected", null);
+            }
+          },
+          // The inspector's own color control, for a sketch's board (sketches.js).
+          colorSection: (...asked) => inspector.colorSection(...asked),
+          node: (id) => shown?.find((each) => each.id === Number(id) || String(each.id) === String(id))?.node ?? null,
+        };
         page.addEventListener("load", () => {
           // Also for a page the helper isn't in. Not the empty document the
           // frame starts with, which can load before anything is asked of it.

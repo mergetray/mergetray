@@ -218,6 +218,15 @@ impl Action {
             | Action::SetUpPreview { stream_id, .. }
             | Action::DetectDesignSystem { stream_id, .. }
             | Action::CreateDesignSystem { stream_id, .. }
+            | Action::CreateSketch { stream_id, .. }
+            | Action::RenameSketch { stream_id, .. }
+            | Action::ReorderSketches { stream_id, .. }
+            | Action::DeleteSketch { stream_id, .. }
+            | Action::OpenSketch { stream_id, .. }
+            | Action::EditDraft { stream_id, .. }
+            | Action::UndoDraft { stream_id, .. }
+            | Action::StampDraftIds { stream_id, .. }
+            | Action::ConvertDraft { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
