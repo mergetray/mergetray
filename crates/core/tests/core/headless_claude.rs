@@ -5,7 +5,7 @@ use mergetray_core::ids::SessionId;
 use mergetray_core::queries::SessionDetail;
 use mergetray_core::sessions::{
     ApprovalDecision, ApprovalKind, ApprovalStatus, ExecutionPolicy, Session, SessionItem,
-    SessionProvider, SessionState, TurnStatus,
+    SessionProvider, SessionState, TurnStatus, policy::SessionCommands,
 };
 
 use super::*;
@@ -90,6 +90,37 @@ fn transcript(detail: &SessionDetail) -> Vec<String> {
             SessionItem::Reasoning { summary } => Some(format!("thinking: {summary}")),
             _ => None,
         })
+        .collect()
+}
+
+/// Starts an automatic (`WorktreeOnly`) Claude Code session, as a workflow step would.
+fn start_automatic(h: &Harness, stream_id: StreamId, prompt: &str) -> Session {
+    match h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: ExecutionPolicy::WorktreeOnly,
+            provider: SessionProvider::ClaudeCode,
+            stream_id,
+            prompt: prompt.to_owned(),
+            spoken: false,
+            files: Vec::new(),
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    {
+        ActionOutcome::SessionStarted { session, .. } => *session,
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+/// The tools Claude Code was told it has, from `--tools`.
+fn offered_tools(args: &[String]) -> Vec<String> {
+    let at = args.iter().position(|arg| arg == "--tools").unwrap();
+    args.get(at + 1)
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
         .collect()
 }
 
@@ -389,6 +420,57 @@ fn follow_ups_reuse_the_process_and_resume_after_it_stops() {
         (tokens.input, tokens.cached_input, tokens.output),
         (4000, 2400, 160)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_claude_sessions_run_commands_confined_to_their_worktree() {
+    let h = harness();
+    let (_fixture, stream) = headless_stream(&h, "Sandboxed commands");
+    let outside = h.worktrees.path().join("outside.txt");
+    let command = format!(
+        "touch inside.txt; echo \"$TMPDIR\" > tmpdir.txt; touch '{}'",
+        outside.display()
+    );
+    let session = start_automatic(&h, stream, &format!("ask {command}"));
+    let done = h.wait_for_turns(session.id, 1);
+    assert_eq!(done.commands, SessionCommands::Available);
+    // MergeTray answers for the step: nobody is asked.
+    assert!(done.approvals.is_empty());
+    assert!(offered_tools(&launches(&session)[0]).contains(&"Bash".to_owned()));
+    let worktree = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    assert!(worktree.join("inside.txt").exists());
+    assert!(!outside.exists());
+    // Commands get the session's own temporary folder, outside the worktree.
+    let tmpdir = std::fs::read_to_string(worktree.join("tmpdir.txt")).unwrap();
+    assert!(Path::new(tmpdir.trim()).is_dir(), "{tmpdir}");
+    assert!(!Path::new(tmpdir.trim()).starts_with(&worktree), "{tmpdir}");
+    // The transcript shows the command the agent ran, not the sandbox around it.
+    assert!(
+        transcript(&done).contains(&format!("command (completed): {command}")),
+        "{:?}",
+        transcript(&done)
+    );
+}
+
+#[test]
+fn automatic_claude_sessions_without_the_sandbox_say_up_front_they_cannot_run_commands() {
+    let h = harness_with_tools(|tools| tools.sandbox_exec = None);
+    let (_fixture, stream) = headless_stream(&h, "No sandbox");
+    let session = start_automatic(&h, stream, "ask touch ran.txt");
+    let SessionCommands::Unavailable { reason } = h.headless(session.id).commands else {
+        panic!("expected no commands");
+    };
+    assert!(reason.contains("Claude Code"), "{reason}");
+    let done = h.wait_for_turns(session.id, 1);
+    assert!(done.approvals.is_empty());
+    assert!(!offered_tools(&launches(&session)[0]).contains(&"Bash".to_owned()));
+    let worktree = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    assert!(!worktree.join("ran.txt").exists());
+
+    // Ordinary sessions run commands with the person's approval, sandbox or not.
+    let ordinary = h.start_headless(stream, "reply hi").unwrap();
+    assert_eq!(h.headless(ordinary.id).commands, SessionCommands::Available);
 }
 
 #[test]

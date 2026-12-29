@@ -290,6 +290,9 @@ export function SessionsPanel({
             onShowComment={onShowComment}
             targetTurn={selected.kind === "session" ? selected : undefined}
             onShowInCode={onShowInCode}
+            onNewSession={() => {
+              onSelect({ kind: "new" });
+            }}
           />
         )}
       </div>

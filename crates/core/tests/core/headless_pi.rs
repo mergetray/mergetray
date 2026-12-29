@@ -5,7 +5,7 @@ use mergetray_core::ids::SessionId;
 use mergetray_core::queries::SessionDetail;
 use mergetray_core::sessions::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalStatus, ExecutionPolicy, Session,
-    SessionItem, SessionProvider, SessionState, TurnStatus,
+    SessionItem, SessionProvider, SessionState, TurnStatus, policy::SessionCommands,
 };
 use serde_json::Value;
 
@@ -599,4 +599,73 @@ fn idle_pi_process_is_reaped_after_timeout_and_resumes_on_follow_up() {
         .collect();
     assert!(!kinds.contains(&"session_failed"), "{kinds:?}");
     assert!(!kinds.contains(&"session_reopened"), "{kinds:?}");
+}
+
+#[test]
+fn automatic_pi_sessions_run_commands_through_mergetrays_sandbox() {
+    let start = |h: &Harness, stream| match h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: ExecutionPolicy::WorktreeOnly,
+            provider: SessionProvider::Pi,
+            stream_id: stream,
+            prompt: "reply done".to_owned(),
+            spoken: false,
+            files: Vec::new(),
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    {
+        ActionOutcome::SessionStarted { session, .. } => *session,
+        other => panic!("unexpected outcome {other:?}"),
+    };
+    let tools = |launch: &Value| {
+        flag(&args_of(launch), "--tools")
+            .unwrap()
+            .split(',')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let h = harness_with_tools(|tools| {
+        tools.sandbox_exec = Some("/usr/bin/sandbox-exec".into());
+    });
+    let fixture = h.register_clone("pi-sandbox");
+    let stream = h.create("Sandboxed Pi", Some(fixture.repository), None);
+    let session = start(&h, stream);
+    let detail = h.wait_for_pi_turns(session.id, 1);
+    assert_eq!(detail.commands, SessionCommands::Available);
+    let launch = &pi_launches(&session)[0];
+    let offered = tools(launch);
+    assert!(offered.contains(&"mergetray_run".to_owned()), "{offered:?}");
+    assert!(!offered.contains(&"bash".to_owned()), "{offered:?}");
+    let prefix: Vec<String> = serde_json::from_value(launch["sandbox"].clone()).unwrap();
+    // A shell outside the sandbox reports the exit code; `sandbox-exec` runs
+    // the rest.
+    assert_eq!(prefix.first().map(String::as_str), Some("/bin/zsh"));
+    assert!(
+        prefix.iter().any(|arg| arg == "/usr/bin/sandbox-exec"),
+        "{prefix:?}"
+    );
+    assert_eq!(prefix.last().map(String::as_str), Some("mergetray-sandbox"));
+    let brief = flag(&args_of(launch), "--append-system-prompt").unwrap();
+    assert!(
+        std::fs::read_to_string(brief)
+            .unwrap()
+            .contains("MergeTray's sandbox")
+    );
+
+    let h = harness_with_tools(|tools| tools.sandbox_exec = None);
+    let fixture = h.register_clone("pi-no-sandbox");
+    let stream = h.create("Pi without a sandbox", Some(fixture.repository), None);
+    let session = start(&h, stream);
+    let detail = h.wait_for_pi_turns(session.id, 1);
+    assert!(matches!(
+        detail.commands,
+        SessionCommands::Unavailable { .. }
+    ));
+    let launch = &pi_launches(&session)[0];
+    assert!(!tools(launch).contains(&"mergetray_run".to_owned()));
+    assert!(launch["sandbox"].is_null());
 }

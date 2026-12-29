@@ -35,22 +35,43 @@ const subscribe = (listener: () => void) => {
   };
 };
 
+/** Changes the draft at `key`, as a composer's own edits do. */
+export function updateSessionDraft(key: string, change: (current: SessionDraft) => SessionDraft) {
+  const next = change(drafts.get(key) ?? empty);
+  if (
+    next.draft === "" &&
+    next.files.length === 0 &&
+    next.choice === null &&
+    next.agent === undefined
+  ) {
+    drafts.delete(key);
+  } else {
+    drafts.set(key, next);
+  }
+  for (const listener of listeners) listener();
+}
+
+/**
+ * Hands what was typed at `from` to the composer at `to`, for `agent`: a
+ * follow-up that this session can't do goes to a new one that can.
+ */
+export function moveSessionDraft(from: string, to: string, agent: SessionProvider) {
+  const { draft, files } = readSessionDraft(from);
+  // A choice (approval level, model, effort) belongs to the agent it was
+  // picked for, so it doesn't carry over to another one.
+  updateSessionDraft(to, (current) =>
+    draft === "" && files.length === 0
+      ? { ...current, agent, choice: current.agent === agent ? current.choice : null }
+      : { agent, draft, files, choice: null },
+  );
+  updateSessionDraft(from, () => empty);
+}
+
 export function useSessionDraft(key: string) {
   const value = useSyncExternalStore(subscribe, () => drafts.get(key) ?? empty);
   const update = useCallback(
     (change: (current: SessionDraft) => SessionDraft) => {
-      const next = change(drafts.get(key) ?? empty);
-      if (
-        next.draft === "" &&
-        next.files.length === 0 &&
-        next.choice === null &&
-        next.agent === undefined
-      ) {
-        drafts.delete(key);
-      } else {
-        drafts.set(key, next);
-      }
-      for (const listener of listeners) listener();
+      updateSessionDraft(key, change);
     },
     [key],
   );

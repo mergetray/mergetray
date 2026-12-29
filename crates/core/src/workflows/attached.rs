@@ -1219,7 +1219,7 @@ pub(crate) fn settle_for_session(
         && unfinished.is_none()
         && invalid_result.is_none()
         && let Some(node) = run.active_node()?
-        && let Some(provider) = shell_free_fix_provider(conn, session_id, node)?
+        && let Some(provider) = unchecked_fix_provider(conn, session_id, turn_id.as_deref(), node)?
     {
         run.unchecked_fixes = Some(provider);
     }
@@ -1243,11 +1243,14 @@ pub(crate) fn settle_for_session(
     settle(conn, &mut run, None, now)
 }
 
-/// Shell-free automatic fix steps (Claude Code / Pi) can't run repository
-/// checks, so the run remembers to remind the person before the pull request.
-fn shell_free_fix_provider(
+/// The agent of an automatic Claude Code or Pi fix step whose last turn
+/// doesn't show the repository's checks passing on what it left behind: they
+/// failed, never ran, or couldn't (no command sandbox on this computer). The
+/// run then reminds the person before the pull request.
+fn unchecked_fix_provider(
     conn: &Connection,
     session_id: SessionId,
+    turn_id: Option<&str>,
     node: &WorkflowNode,
 ) -> Result<Option<SessionProvider>, CoreError> {
     if !matches!(
@@ -1260,15 +1263,15 @@ fn shell_free_fix_provider(
         return Ok(None);
     }
     let session = crate::sessions::store::require_session(conn, session_id)?;
-    if session.execution_policy == ExecutionPolicy::WorktreeOnly
-        && matches!(
-            session.provider,
-            SessionProvider::ClaudeCode | SessionProvider::Pi
-        )
-    {
-        return Ok(Some(session.provider));
+    if !crate::sessions::policy::sandboxes_commands(&session.execution_policy, session.provider) {
+        return Ok(None);
     }
-    Ok(None)
+    let items = crate::sessions::store::items_for_session(conn, session_id)?;
+    let turn = items
+        .iter()
+        .filter(|record| Some(record.turn_id.as_str()) == turn_id)
+        .map(|record| &record.item);
+    Ok((!crate::sessions::checks::passed(turn)).then_some(session.provider))
 }
 
 /// Ends the stream's run when the stream closes (Done, cancelled or

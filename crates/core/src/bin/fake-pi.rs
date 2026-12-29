@@ -122,10 +122,15 @@ fn main() {
             });
             let inline_mcp = std::env::var_os("MERGETRAY_PI_MCP").is_some();
             let agent_dir = std::env::var("PI_CODING_AGENT_DIR").ok();
+            // The extension's sandboxed-command prefix, as MergeTray passed it.
+            let sandbox = std::env::var("MERGETRAY_PI_SANDBOX")
+                .ok()
+                .and_then(|prefix| serde_json::from_str::<Value>(&prefix).ok());
             let _written = writeln!(
                 launches,
                 "{}",
-                json!({ "args": args, "mcp": mcp, "inlineMcp": inline_mcp, "agentDir": agent_dir })
+                json!({ "args": args, "mcp": mcp, "inlineMcp": inline_mcp, "agentDir": agent_dir,
+                    "sandbox": sandbox })
             );
         }
         let history = dir.join(format!("{id}.history"));
@@ -490,6 +495,19 @@ impl Pi {
         ));
     }
 
+    /// Waits for the gate file, then runs its command if it's `run <command>`.
+    fn wait_turn(&mut self, rest: &str) {
+        let gate = rest.lines().next().unwrap_or_default();
+        while !Path::new(gate).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let script = std::fs::read_to_string(gate).unwrap_or_default();
+        match script.strip_prefix("run ") {
+            Some(command) => self.run(command),
+            None => self.say("ok"),
+        }
+    }
+
     fn steer_turn(&mut self, lines: &mut impl Iterator<Item = String>) {
         let id = self.call("read", &json!({ "path": "slow.txt" }));
         let Some(line) = lines.next() else {
@@ -589,18 +607,7 @@ impl Pi {
                 self.say("Recovered");
             }
             "steer" => self.steer_turn(lines),
-            text if text.starts_with("wait ") => {
-                let gate = text
-                    .strip_prefix("wait ")
-                    .unwrap_or_default()
-                    .lines()
-                    .next()
-                    .unwrap_or_default();
-                while !Path::new(gate).exists() {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                self.say("ok");
-            }
+            "wait" => self.wait_turn(rest),
             "hang" => {
                 let _id = self.call("read", &json!({ "path": "forever.txt" }));
                 loop {

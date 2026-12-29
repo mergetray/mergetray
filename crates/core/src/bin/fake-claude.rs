@@ -329,6 +329,29 @@ mod stream {
                 "thinkingTokens": 0 } })
         }
 
+        /// Like Claude Code, a tool left out of `--tools` doesn't exist: the
+        /// call fails and the turn ends.
+        fn offered(&self, args: &[String], name: &str, tool: &str) -> bool {
+            let offered = args
+                .iter()
+                .position(|arg| arg == "--tools")
+                .and_then(|at| args.get(at + 1))
+                .is_none_or(|tools| {
+                    name.starts_with("mcp__") || tools.split(',').any(|tool| tool == name)
+                });
+            if !offered {
+                self.tool_result(
+                    tool,
+                    &format!("No such tool available: {name}"),
+                    true,
+                    &Value::Null,
+                );
+                self.say("I couldn't run it", 2);
+                self.result(None, &json!([]));
+            }
+            offered
+        }
+
         fn permission_turn(
             &self,
             verb: &str,
@@ -348,6 +371,9 @@ mod stream {
                 _ => ("Bash", json!({"command":rest})),
             };
             let tool = self.tool(name, &input, 1);
+            if !self.offered(args, name, &tool) {
+                return;
+            }
             let request_id = self.id("permission", 1);
             let can_prompt = args
                 .windows(2)
@@ -391,16 +417,14 @@ mod stream {
                 );
             }
             let allowed = response.get("behavior").and_then(Value::as_str) == Some("allow");
-            if allowed && response.get("updatedInput") != Some(&input) {
-                fail_process("permission response changed tool input", 4);
-            }
+            let command = Self::updated_command(&response, name, rest, &input, allowed);
             let output = if allowed && name == "Bash" {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "Simulate a Claude tool in the fake agent process group"
                 )]
                 let output = std::process::Command::new("/bin/sh")
-                    .args(["-c", rest])
+                    .args(["-c", &command])
                     .output()
                     .unwrap_or_else(|error| fail_process(&error.to_string(), 4));
                 String::from_utf8_lossy(&output.stdout).into_owned()
@@ -433,6 +457,38 @@ mod stream {
                 }
             }
             self.result(None, &denials);
+        }
+
+        /// The command Claude Code runs: what the answer's `updatedInput`
+        /// says. Only a command, its timeout, and running in the background
+        /// may be rewritten (MergeTray's sandbox wraps it, in the foreground);
+        /// anything else fails the fake.
+        fn updated_command(
+            response: &Value,
+            name: &str,
+            rest: &str,
+            input: &Value,
+            allowed: bool,
+        ) -> String {
+            let updated = response.get("updatedInput").cloned().unwrap_or_default();
+            let command = updated
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or(rest)
+                .to_owned();
+            let mut unchanged = updated;
+            if let (Some(unchanged), true) = (unchanged.as_object_mut(), name == "Bash") {
+                let _command = unchanged.insert("command".to_owned(), json!(rest));
+                let _background = unchanged.remove("run_in_background");
+                let _timeout = match input.get("timeout") {
+                    Some(timeout) => unchanged.insert("timeout".to_owned(), timeout.clone()),
+                    None => unchanged.remove("timeout"),
+                };
+            }
+            if allowed && unchanged != *input {
+                fail_process("permission response changed tool input", 4);
+            }
+            command
         }
 
         /// `question`: `AskUserQuestion`, answered through `can_use_tool` like
@@ -562,12 +618,17 @@ mod stream {
             }
         }
 
+        /// Waits for the gate file, then runs its command if it's `run <command>`.
         fn wait_turn(&self, rest: &str) {
             let gate = rest.lines().next().unwrap_or_default();
             while !std::path::Path::new(gate).exists() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            self.say("ok", 1);
+            let script = std::fs::read_to_string(gate).unwrap_or_default();
+            match script.strip_prefix("run ") {
+                Some(command) => self.run_turn(command),
+                None => self.say("ok", 1),
+            }
             self.result(None, &json!([]));
         }
 

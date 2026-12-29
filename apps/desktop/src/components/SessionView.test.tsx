@@ -13,6 +13,7 @@ import { pendingMessages } from "../lib/pendingMessages";
 import * as transcript from "../lib/transcript";
 import { queryKeys } from "../api/queries";
 import { SessionView } from "./SessionView";
+import { readSessionDraft, updateSessionDraft } from "./useSessionDraft";
 
 const mutate = vi.fn<(action: Action) => void>();
 const mutateAsync = vi.fn<(action: Action) => Promise<unknown>>();
@@ -66,6 +67,7 @@ const detail: SessionDetail = {
   queuedMessages: [],
   taskResult: null,
   suggestion: null,
+  commands: { kind: "available" },
   summary: {
     lastMessage: null,
     changedFiles: [],
@@ -125,6 +127,7 @@ async function mountSession(
   sessions = [detail.summary.session],
   client = new QueryClient(),
   chat = false,
+  onNewSession?: () => void,
 ) {
   root = createRoot(host);
   await update(() => {
@@ -136,6 +139,7 @@ async function mountSession(
           reviewCode={null}
           onShowComment={() => undefined}
           chat={chat}
+          onNewSession={onNewSession}
         />
       </QueryClientProvider>,
     );
@@ -184,6 +188,7 @@ afterEach(async () => {
   detail.approvals = [];
   detail.queuedMessages = [];
   detail.suggestion = null;
+  detail.commands = { kind: "available" };
   detail.summary.session.provider = "codex";
   detail.summary.session.state = "working";
   detail.summary.session.currentTurnId = null;
@@ -480,6 +485,37 @@ it.each([
   expect(work.contains(image)).toBe(false);
   expect(image.compareDocumentPosition(work) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(work.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("says up front when a session can't run commands and hands the follow-up to a new one", async () => {
+  expect(host.textContent).not.toContain("Can't run commands");
+  await update(() => {
+    root.unmount();
+  });
+  detail.summary.session.provider = "claude_code";
+  detail.summary.session.state = "idle";
+  detail.commands = {
+    kind: "unavailable",
+    reason: "Automatic Claude Code steps can't run commands on this computer.",
+  };
+  updateSessionDraft("session", () => ({ draft: "Run cargo fmt", files: [], choice: null }));
+  const onNewSession = vi.fn();
+  await mountSession([detail.summary.session], new QueryClient(), false, onNewSession);
+  expect(host.textContent).toContain(
+    "Can't run commands. Automatic Claude Code steps can't run commands on this computer.",
+  );
+  const button = [...host.querySelectorAll("button")].find(
+    (candidate) => candidate.textContent === "New session",
+  );
+  await update(() => {
+    button?.click();
+  });
+  expect(onNewSession).toHaveBeenCalledOnce();
+  expect(readSessionDraft("new:stream")).toMatchObject({
+    agent: "claude_code",
+    draft: "Run cargo fmt",
+  });
+  expect(readSessionDraft("session").draft).toBe("");
 });
 
 it("shows why a queued message wasn't sent and sends it again", async () => {
