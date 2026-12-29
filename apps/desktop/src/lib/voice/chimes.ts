@@ -1,17 +1,19 @@
 /**
- * The mic's two chimes: the same two soft notes, going up as it comes on and down as
- * it goes off. They play through their own audio context, kept for the window's
- * lifetime, so "off" still plays after the conversation has closed his voice.
+ * Voice's chimes. The mic's two are the same two soft notes, going up as it comes on and
+ * down as it goes off; "got it" is two quick, quieter ticks in the same key, once what they
+ * said is heard and on its way to him. They play through their own audio context, kept for
+ * the window's lifetime, so "off" still plays after the conversation has closed his voice.
  */
 
-export type Chime = "on" | "off";
+export type Chime = "on" | "off" | "gotIt";
 
-/** Their level next to his voice; the files peak near full scale. */
+/** Their level next to his voice; the mic's files peak near full scale. */
 const VOLUME = 0.5;
 /** Fetched from the app's own origin, so its CSP needs 'self' in `connect-src`. */
 export const CHIME_FILES: Record<Chime, string> = {
   on: "/sfx/mic-on.m4a",
   off: "/sfx/mic-off.m4a",
+  gotIt: "/sfx/got-it.m4a",
 };
 
 let context: AudioContext | null = null;
@@ -45,13 +47,13 @@ function skipped(what: string): (error: unknown) => void {
 }
 
 /**
- * Wakes chime audio and loads both chimes. Call it from the click: WebKit only lets
+ * Wakes chime audio and loads every chime. Call it from the click: WebKit only lets
  * audio start from one, and a context woken then can play later on its own.
  */
 export function primeChimes(): void {
   const chimes = audio();
   if (chimes.state !== "running") void chimes.resume().catch(skipped("resume"));
-  for (const chime of ["on", "off"] as const) void load(chime).catch(skipped(chime));
+  for (const chime of ["on", "off", "gotIt"] as const) void load(chime).catch(skipped(chime));
 }
 
 /**

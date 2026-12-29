@@ -124,9 +124,6 @@ function createConversation(
   setStarted: (id: SessionId) => void,
 ): VoiceConversation {
   return new VoiceConversation({
-    warm: () => backend.voiceWarm(),
-    prepareAck: (sessionId, words) => backend.voicePrepareAck(sessionId, words),
-    cancelAck: () => backend.voiceCancelAck(),
     primeChimes,
     chime: playChime,
     listen: (onEvent) => backend.voiceListen(onEvent),
@@ -805,18 +802,10 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
       </IconButton>
       {/* The meter and the drop zone share a place: the bars fold into the zone. */}
       <div className="oracle-voice-stage">
-        {snapshot.notice !== null ? (
-          <span className="oracle-voice-label oracle-voice-warning" title={snapshot.notice}>
-            {snapshot.notice}
-          </span>
-        ) : (
-          <>
-            <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
-            <span className="sr-only" aria-live="polite">
-              {muted ? "Mic muted" : PHASE_LABEL[snapshot.phase]}
-            </span>
-          </>
-        )}
+        <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
+        <span className="sr-only" aria-live="polite">
+          {muted ? "Mic muted" : PHASE_LABEL[snapshot.phase]}
+        </span>
         {dropTarget && (
           <div className="oracle-voice-dropzone" role="status">
             <ImageIcon />

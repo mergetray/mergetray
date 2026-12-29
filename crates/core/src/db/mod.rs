@@ -61,7 +61,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0030_pull_request_event_projections.sql"),
     include_str!("migrations/0031_oracle_prompt_overrides.sql"),
     include_str!("migrations/0032_spoken_queued_messages.sql"),
-    include_str!("migrations/0033_promote_voice_for_dingus.sql"),
+    include_str!("migrations/0033_remove_voice_acknowledgements.sql"),
+    include_str!("migrations/0034_promote_voice_for_dingus.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2119,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_0033_drops_only_the_voice_for_dingus_alpha_feature() {
+    fn migration_0034_drops_only_the_voice_for_dingus_alpha_feature() {
         for (before, after) in [
             (
                 r#"["expand_build_preview","voice_for_dingus","split_attention_by_phase"]"#,
@@ -2128,7 +2129,7 @@ mod tests {
             (r#"["voice_for_dingus"]"#, "[]"),
             ("[]", "[]"),
         ] {
-            let mut conn = connection_at_version(32);
+            let mut conn = connection_at_version(33);
             let _changed = conn
                 .execute("UPDATE settings SET alpha_features = ?1", [before])
                 .unwrap();
@@ -2243,6 +2244,66 @@ mod tests {
         assert_eq!(reviewed("cursor").as_deref(), Some("t2"));
         assert_eq!(reviewed("ended"), None);
         assert_eq!(reviewed("working").as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn migration_0033_removes_dingus_quick_reactions_from_chats() {
+        let mut conn = connection_at_version(32);
+        let _stream = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES ('s', 's', '', 'user', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let _environment = conn
+            .execute(
+                "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                 VALUES ('s', 's', NULL, 'standalone', 's', '', '', '', 'active', 0)",
+                [],
+            )
+            .unwrap();
+        let _session = conn
+            .execute(
+                "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                     title, brief, state, created_at, updated_at)
+                 VALUES ('s', 's', 's', 'codex', 's', '', '', 'idle', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let items = [
+            (
+                "user",
+                serde_json::json!({ "type": "user_message", "text": "Check payments" }),
+            ),
+            (
+                "ack-1",
+                serde_json::json!({ "type": "acknowledgement", "text": "On it." }),
+            ),
+            (
+                "reply",
+                serde_json::json!({ "type": "agent_message", "text": "Done.", "finalAnswer": true }),
+            ),
+        ];
+        for (seq, (item_id, item)) in (1_i64..).zip(items) {
+            let _item = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                     VALUES ('s', ?1, 't1', ?2, ?3, ?2)",
+                    params![item_id, seq, item.to_string()],
+                )
+                .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let mut kept = conn
+            .prepare("SELECT item_id FROM session_items ORDER BY seq")
+            .unwrap();
+        let kept: Vec<String> = kept
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, ["user", "reply"]);
     }
 
     #[test]
