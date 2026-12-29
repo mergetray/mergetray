@@ -41,6 +41,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import { ArrowUpIcon, ImageIcon, MicrophoneIcon, MicrophoneMutedIcon, PlusIcon } from "./Icons";
 import { Dingus } from "./Dingus";
+import { Modal } from "./Modal";
 import { defaultOracleConfig } from "./OracleSettings";
 import { useAttachments } from "./useAttachments";
 
@@ -52,7 +53,6 @@ const INTERACTIVE =
 const WORKING: readonly SessionState[] = ["starting", "working", "waiting_for_approval"];
 
 export interface OracleVoice {
-  enabled: boolean;
   snapshot: VoiceSnapshot;
   conversation: VoiceConversation;
   start: () => void;
@@ -63,7 +63,8 @@ export interface OracleVoice {
   setSession: (sessionId: SessionId | null) => void;
   /** A session voice started from a new chat, for the panel to show. */
   started: SessionId | null;
-  onOpenSettings: () => void;
+  /** Takes the person to the OpenAI key field in Settings. */
+  onAddKey: () => void;
   /** Dingus's stream, which attached files upload to; null until it has loaded. */
   streamId: StreamId | null;
   /** The files that go with the next spoken turn (`snapshot.files`). */
@@ -160,17 +161,14 @@ function createConversation(
 }
 
 export function OracleVoiceProvider({
-  enabled,
   settings,
   detail,
-  onOpenSettings,
+  onAddKey,
   children,
 }: {
-  /** The "Voice for Dingus" alpha feature is on. */
-  enabled: boolean;
   settings: Settings;
   detail: StreamDetail | null;
-  onOpenSettings: () => void;
+  onAddKey: () => void;
   children: ReactNode;
 }) {
   const checkKey = useCheckVoiceKey();
@@ -215,10 +213,7 @@ export function OracleVoiceProvider({
     );
   }, [conversation, session]);
 
-  // Off with the feature, and when the panel's owner goes away (Dingus hidden, or quitting).
-  useEffect(() => {
-    if (!enabled) conversation.stop();
-  }, [conversation, enabled]);
+  // Off when the panel's owner goes away (Dingus hidden, or quitting).
   useEffect(
     () => () => {
       conversation.stop();
@@ -258,7 +253,6 @@ export function OracleVoiceProvider({
 
   const value = useMemo<OracleVoice>(
     () => ({
-      enabled,
       snapshot,
       conversation,
       start,
@@ -266,13 +260,12 @@ export function OracleVoiceProvider({
       fromHeight,
       setSession,
       started,
-      onOpenSettings,
+      onAddKey,
       streamId,
       setFiles,
       attaching,
     }),
     [
-      enabled,
       snapshot,
       conversation,
       start,
@@ -280,7 +273,7 @@ export function OracleVoiceProvider({
       fromHeight,
       setSession,
       started,
-      onOpenSettings,
+      onAddKey,
       streamId,
       setFiles,
       attaching,
@@ -288,8 +281,8 @@ export function OracleVoiceProvider({
   );
   const active = snapshot.phase !== "off";
   const composer = useMemo<ComposerVoice | null>(
-    () => (enabled ? { onVoice: startFrom, active } : null),
-    [enabled, startFrom, active],
+    () => ({ onVoice: startFrom, active }),
+    [startFrom, active],
   );
 
   return (
@@ -562,28 +555,15 @@ function VoiceMeter({
 /** Takes the composer's place while the mic is on, and shows why voice stopped. */
 export function OracleVoiceBar() {
   const voice = useOracleVoice();
-  if (!voice?.enabled) return null;
+  if (voice === null) return null;
   const { problem, phase } = voice.snapshot;
   if (phase !== "off") return <LiveVoiceBar voice={voice} />;
   if (problem === null) return null;
+  if (problem.kind === "no_key") return <AddKeyDialog voice={voice} />;
   return (
     <div className="oracle-voice-notice" role="alert">
-      <span className="oracle-voice-notice-text">
-        {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
-      </span>
+      <span className="oracle-voice-notice-text">{problem.message}</span>
       <div className="oracle-voice-notice-actions">
-        {problem.kind === "no_key" && (
-          <Button
-            size="standard"
-            variant="outline"
-            onClick={() => {
-              voice.conversation.dismiss();
-              voice.onOpenSettings();
-            }}
-          >
-            Open Settings
-          </Button>
-        )}
         {problem.kind === "microphone" && (
           <Button
             size="standard"
@@ -606,6 +586,37 @@ export function OracleVoiceBar() {
         </Button>
       </div>
     </div>
+  );
+}
+
+/** What the mic needs before it can turn on; OK goes to the key field in Settings. */
+function AddKeyDialog({ voice }: { voice: OracleVoice }) {
+  const close = () => {
+    voice.conversation.dismiss();
+  };
+  return (
+    <Modal
+      open
+      title="Add an OpenAI API key"
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close}>Cancel</Button>
+          <Button
+            variant="solid"
+            className="button-primary"
+            onClick={() => {
+              close();
+              voice.onAddKey();
+            }}
+          >
+            OK
+          </Button>
+        </>
+      }
+    >
+      <p>Voice uses OpenAI for hearing and speaking, so add an OpenAI API key to turn it on.</p>
+    </Modal>
   );
 }
 

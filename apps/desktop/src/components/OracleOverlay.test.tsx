@@ -12,6 +12,7 @@ import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mockBackend } from "../api/mock";
 import { PREVIEW_FADE } from "../lib/previewBounds";
+import { useComposerVoice } from "./composerVoice";
 import { OracleOverlay } from "./OracleOverlay";
 import { TextArea } from "./TextArea";
 
@@ -141,9 +142,21 @@ vi.mock("./SessionComposer", () => ({
       <button type="button" data-testid="send-chat" onClick={onSubmit}>
         Send
       </button>
+      <ComposerMic />
     </div>
   ),
 }));
+
+/** The composer's mic, there whenever the panel offers voice. */
+function ComposerMic() {
+  const voice = useComposerVoice();
+  if (voice === null) return null;
+  return (
+    <button type="button" title="Talk to Dingus">
+      Talk
+    </button>
+  );
+}
 
 function makeSession(id: string, title: string, state: SessionState = "idle"): Session {
   return {
@@ -364,7 +377,7 @@ describe("OracleOverlay", () => {
 
   function renderOverlay() {
     act(() => {
-      root.render(<OracleOverlay onOpenSettings={() => undefined} />);
+      root.render(<OracleOverlay onAddVoiceKey={() => undefined} />);
     });
   }
 
@@ -759,7 +772,7 @@ describe("OracleOverlay", () => {
           <OracleOverlay
             sidebarWidth={560}
             onSidebarLimit={onSidebarLimit}
-            onOpenSettings={() => undefined}
+            onAddVoiceKey={() => undefined}
           />,
         );
       });
@@ -1726,6 +1739,15 @@ describe("OracleOverlay", () => {
       root = createRoot(host);
       renderOverlay();
       expect(out()).toEqual({ dingus: true, chat: false });
+    });
+
+    it("offers the mic in his chat with no alpha features on or settings of his own", () => {
+      mockSettings = { ...mockSettings, alphaFeatures: [], oracle: null };
+      mockDetail = makeDetail(baseDetail, [], "Saved memory", 1);
+      renderOverlay();
+      pressShiftD();
+      expect(host.querySelector('[data-testid="new-chat-composer"]')).not.toBeNull();
+      expect(host.querySelector('button[title="Talk to Dingus"]')).not.toBeNull();
     });
 
     it("is there with no alpha features on or settings of his own", () => {

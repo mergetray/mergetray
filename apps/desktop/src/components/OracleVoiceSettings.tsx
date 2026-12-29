@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, useVoiceStatus } from "../api/queries";
 import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
 import type { OracleVoicePause } from "../bindings/OracleVoicePause";
+import { clearSettingsFocus, useSettingsFocus } from "../lib/settingsFocus";
 import { playSample } from "../lib/voice/player";
 import { VOICE_PAUSE_TIMINGS } from "../lib/voice/turnDetection";
 import { Button } from "./Button";
@@ -55,6 +56,9 @@ async function playVoiceSample(voice: string, speed: number): Promise<void> {
   });
 }
 
+/** Voice sections on screen, so a pending focus request is dropped once none are. */
+let mountedSections = 0;
+
 /** The OpenAI key and the voice Dingus speaks in. */
 export function OracleVoiceSettings({
   disabled,
@@ -74,6 +78,32 @@ export function OracleVoiceSettings({
   const saved = status.data?.key === "saved";
   const voices = status.data?.voices ?? [];
   const voice = status.data?.voice ?? null;
+  const section = useRef<HTMLDivElement>(null);
+  const keyInput = useRef<HTMLInputElement>(null);
+  const focusRequest = useSettingsFocus();
+  const loaded = status.data !== undefined;
+
+  // Sent here from a mic click without a key: show the section and put the cursor in the key.
+  // Disabled only lasts until Dingus's agent tools first load or a save finishes, so it waits
+  // for that and the status; leaving Settings first drops the request (below).
+  useEffect(() => {
+    if (focusRequest !== "openai-key" || !loaded || disabled) return;
+    section.current?.scrollIntoView({ block: "center" });
+    keyInput.current?.focus({ preventScroll: true });
+    clearSettingsFocus();
+  }, [focusRequest, loaded, disabled]);
+
+  // Leaving Settings before the request is handled drops it too. Deferred so StrictMode's
+  // remount, or the section moving between parents, doesn't count as leaving.
+  useEffect(() => {
+    mountedSections += 1;
+    return () => {
+      mountedSections -= 1;
+      queueMicrotask(() => {
+        if (mountedSections === 0) clearSettingsFocus();
+      });
+    };
+  }, []);
 
   const submit = () => {
     const trimmed = key.trim();
@@ -89,11 +119,14 @@ export function OracleVoiceSettings({
   };
 
   return (
-    <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
+    <div ref={section} className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
       <div className="flex items-center gap-2">
         <MicrophoneIcon className="text-[var(--text-muted)]" />
         <span className="text-sm font-medium">Voice</span>
       </div>
+      <p className="text-xs text-[var(--text-muted)]">
+        Talk to Dingus and hear him answer. OpenAI hears and speaks for him, so voice needs a key.
+      </p>
       <Field label="OpenAI API key">
         {saved ? (
           <div className="flex items-center gap-2">
@@ -113,6 +146,7 @@ export function OracleVoiceSettings({
         ) : (
           <div className="flex items-center gap-2">
             <TextInput
+              ref={keyInput}
               size="large"
               fill
               type="password"

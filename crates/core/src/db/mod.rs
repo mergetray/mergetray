@@ -61,6 +61,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0030_pull_request_event_projections.sql"),
     include_str!("migrations/0031_oracle_prompt_overrides.sql"),
     include_str!("migrations/0032_spoken_queued_messages.sql"),
+    include_str!("migrations/0033_promote_voice_for_dingus.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -2106,6 +2107,28 @@ mod tests {
             ("[]", "[]"),
         ] {
             let mut conn = connection_at_version(25);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
+    }
+
+    #[test]
+    fn migration_0033_drops_only_the_voice_for_dingus_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","voice_for_dingus","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            (r#"["voice_for_dingus"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(32);
             let _changed = conn
                 .execute("UPDATE settings SET alpha_features = ?1", [before])
                 .unwrap();
