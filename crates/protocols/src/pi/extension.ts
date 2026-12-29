@@ -518,10 +518,13 @@ export default function mergetray(pi: ExtensionAPI) {
     pi.registerTool({
       name: "mergetray_run",
       label: "Run a command",
+      // Pi runs a message's tools together otherwise, so a check could read
+      // files an edit beside it was still changing.
+      executionMode: "sequential",
       description:
         "Run a shell command from the worktree, in MergeTray's sandbox: it can write only " +
-        "inside the worktree (not .git) and $TMPDIR, can't use the network, and can't read " +
-        "most of the home folder. Use it for builds, tests, formatters, and linters. " +
+        "inside the worktree (not .git) and $TMPDIR, can't use the network, and can read " +
+        "only this project, the system, and installed toolchains. Use it for builds, tests, formatters, and linters. " +
         "Returns the end of the combined output and the exit code.",
       parameters: Type.Object({
         command: Type.String(),

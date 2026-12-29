@@ -96,8 +96,17 @@ const INERT: &[&str] = &[
     "-h",
 ];
 
-/// Arguments with which a check edits what it checks.
-const EDITS: &[&str] = &["--fix", "--update-snapshots", "--updateSnapshot", "--write"];
+/// Arguments with which a check edits what it checks, or the results it
+/// compares with.
+const EDITS: &[&str] = &[
+    "--fix",
+    "--snapshot-update",
+    "--update",
+    "--update-snapshots",
+    "--updateSnapshot",
+    "--write",
+    "-u",
+];
 
 /// Programs that only read, unless they write to a file.
 const READERS: &[&str] = &[
@@ -374,11 +383,29 @@ fn split(line: &str) -> Vec<Part> {
     let mut quote = None;
     // The next word is where output goes.
     let mut target = false;
+    // What ends the command being run inside this one, and how many
+    // parentheses are open in it. All of it belongs to this command.
+    let mut inside: Option<(char, u32)> = None;
     let mut chars = line.trim().chars().peekable();
     while let Some(c) = chars.next() {
         let next = chars.peek().copied();
+        if let Some((end, open)) = &mut inside {
+            match c {
+                '(' => *open = open.saturating_add(1),
+                ')' => *open = open.saturating_sub(1),
+                _ => {}
+            }
+            if c == *end && (c == '`' || *open == 0) {
+                inside = None;
+            }
+            word.get_or_insert_default().push(c);
+            continue;
+        }
         if quote != Some('\'') && (c == '`' || (c == '$' && next == Some('('))) {
             part.substitutes = true;
+            inside = Some((if c == '`' { c } else { ')' }, 0));
+            word.get_or_insert_default().push(c);
+            continue;
         }
         match (quote, c) {
             (Some(open), _) if c == open => quote = None,
@@ -530,6 +557,15 @@ mod tests {
             // These change what they check.
             "cargo clippy --fix",
             "eslint --fix .",
+            // These write the results they compare with.
+            "jest -u",
+            "npx vitest run --update",
+            "npm test -- -u",
+            "pytest --snapshot-update",
+            // What runs inside another command can fail unseen.
+            "echo $(true; cargo test)",
+            "echo \"$(true && (cd app; cargo test))\"",
+            "echo `true; cargo test`",
         ] {
             assert!(!passed(&[ok(command)]), "{command}");
         }

@@ -7,8 +7,8 @@
 //! - write only inside the worktree (not its `.git`), a private temporary
 //!   folder for the session, and Cargo's lock files in its own Cargo home;
 //! - read the system, the worktree, its repository's Git folder, and the
-//!   toolchains under the home folder (Cargo, rustup, Node managers…), but not
-//!   the rest of the home folder or the shared temporary folders;
+//!   toolchains (Cargo, rustup, Node managers, `PATH` folders…), and nothing
+//!   else: not the rest of the home folder, other drives, logs, or caches;
 //! - not inherit environment variables that look like secrets. It can still
 //!   ask macOS for another process's (`kern.procargs2`), which `sandbox-exec`
 //!   has no rule for;
@@ -174,7 +174,53 @@ const HOME_TOOLCHAINS: &[&str] = &[
     "Library/pnpm",
     ".gitconfig",
     ".config/git",
+    // The package managers Corepack downloaded, which its `pnpm` and `yarn` run.
+    ".cache/node/corepack",
 ];
+
+/// Variables naming a toolchain's folder, for one kept outside the home folder.
+const TOOLCHAIN_VARS: &[&str] = &[
+    "RUSTUP_HOME",
+    "COREPACK_HOME",
+    "DEVELOPER_DIR",
+    "GOPATH",
+    "GOROOT",
+    "JAVA_HOME",
+    "NVM_DIR",
+    "PNPM_HOME",
+    "VOLTA_HOME",
+];
+
+/// Where macOS and what's installed for everyone live. Commands read these,
+/// and of the rest only what a session's [`SandboxPaths`] name, so a place
+/// nobody thought of stays unreadable.
+const SYSTEM_READS: &[&str] = &[
+    "/Applications",
+    "/Library/Apple",
+    "/Library/Developer",
+    "/Library/Frameworks",
+    "/Library/Java",
+    "/Library/Perl",
+    "/Library/Preferences",
+    "/Library/Python",
+    "/Library/Ruby",
+    "/System",
+    "/bin",
+    "/dev",
+    "/nix/store",
+    "/opt",
+    "/private/etc",
+    "/private/var/db/dyld",
+    "/private/var/db/oah",
+    "/private/var/db/timezone",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select",
+    "/sbin",
+    "/usr",
+];
+
+/// What services installed there keep, such as local databases.
+const SYSTEM_DATA: &[&str] = &["/opt/homebrew/var", "/opt/local/var", "/usr/local/var"];
 
 /// Credentials inside those toolchains, which stay unreadable. The last is
 /// where Git's `store` helper can save passwords.
@@ -210,7 +256,7 @@ const BASE: &str = r#"(version 1)
   (regex #"^/dev/fd/")
   (regex #"^/dev/ttys[0-9]+$"))
 (allow file-read-metadata)
-(allow file-read*)
+(allow file-read* (literal "/"))
 "#;
 
 /// No symlinks or hard links: creating one, copying one in, or renaming an
@@ -230,8 +276,10 @@ pub(crate) struct SandboxPaths<'a> {
     pub(crate) home: Option<&'a Path>,
     /// `CARGO_HOME`, when it's set; otherwise `.cargo` in the home folder.
     pub(crate) cargo_home: Option<&'a Path>,
-    /// The `PATH` commands get: its folders under the home folder stay readable.
+    /// The `PATH` commands get, whose folders are readable.
     pub(crate) path_env: &'a str,
+    /// Toolchain folders named by [`TOOLCHAIN_VARS`], also readable.
+    pub(crate) toolchains: &'a [PathBuf],
     /// Temporary folders other programs share, kept unreadable.
     pub(crate) shared_temp: &'a [PathBuf],
 }
@@ -263,13 +311,19 @@ impl Sandbox {
                     .iter()
                     .filter_map(|dir| home.join(dir).canonicalize().ok()),
             );
-            readable.extend(
-                std::env::split_paths(paths.path_env)
-                    .filter_map(|dir| dir.canonicalize().ok())
-                    .filter(|dir| dir.starts_with(home) && dir != home),
-            );
             secrets.extend(HOME_SECRETS.iter().map(|file| home.join(file)));
         }
+        // One as broad as the home folder, or that holds it, opens too much.
+        readable.extend(
+            std::env::split_paths(paths.path_env)
+                .chain(paths.toolchains.iter().cloned())
+                .filter(|dir| dir.is_absolute())
+                .filter_map(|dir| dir.canonicalize().ok())
+                .filter(|dir| {
+                    dir.parent().is_some()
+                        && home.as_ref().is_none_or(|home| !home.starts_with(dir))
+                }),
+        );
         let cargo_home = paths
             .cargo_home
             .map(Path::to_path_buf)
@@ -293,6 +347,9 @@ impl Sandbox {
             .collect();
         secrets.extend(targets);
         let mut profile = BASE.to_owned();
+        hidden.extend(SYSTEM_DATA.iter().map(PathBuf::from));
+        let system: Vec<PathBuf> = SYSTEM_READS.iter().map(PathBuf::from).collect();
+        rule(&mut profile, "allow file-read*", "subpath", &system)?;
         rule(&mut profile, "deny file-read*", "subpath", &hidden)?;
         rule(&mut profile, "allow file-read*", "subpath", &readable)?;
         rule(&mut profile, "deny file-read*", "literal", &secrets)?;
@@ -397,6 +454,11 @@ impl Core {
         crate::fs_security::ensure_private_dir(&temp)?;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        let toolchains: Vec<PathBuf> = TOOLCHAIN_VARS
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect();
         let shared = [std::env::temp_dir(), PathBuf::from("/private/tmp")];
         Sandbox::new(
             exe,
@@ -406,6 +468,7 @@ impl Core {
                 home: home.as_deref(),
                 cargo_home: cargo_home.as_deref(),
                 path_env: &self.deps.tools.path_env,
+                toolchains: &toolchains,
                 shared_temp: &shared,
             },
         )
@@ -563,6 +626,9 @@ mod tests {
         worktree: PathBuf,
         temp: PathBuf,
         shared: PathBuf,
+        /// Somewhere else on the computer, such as an external drive, with
+        /// a `PATH` folder in it.
+        drive: PathBuf,
     }
 
     /// A home folder with a secret, a toolchain, a worktree whose Git folder
@@ -575,6 +641,7 @@ mod tests {
         let worktree = home.join("worktrees").join("feature");
         let temp = home.join("data").join("sandbox").join("session");
         let shared = root_path.join("shared-tmp");
+        let drive = root_path.join("drive");
         for dir in [
             &clone.join(".git").join("worktrees").join("feature"),
             &worktree,
@@ -583,6 +650,8 @@ mod tests {
             &home.join(".ssh"),
             &home.join(".cargo").join("bin"),
             &home.join("tools").join("bin"),
+            &home.join(".cache").join("node").join("corepack"),
+            &drive.join("bin"),
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -593,6 +662,8 @@ mod tests {
         std::fs::write(home.join(".cargo").join(".global-cache"), "").unwrap();
         std::fs::write(home.join("tools").join("bin").join("tool"), "tool").unwrap();
         std::fs::write(shared.join("other-app"), "private").unwrap();
+        std::fs::write(drive.join("photo"), "private").unwrap();
+        std::fs::write(drive.join("bin").join("tool"), "drive tool").unwrap();
         let gitdir = clone.join(".git").join("worktrees").join("feature");
         std::fs::write(gitdir.join("commondir"), "../..").unwrap();
         std::fs::write(clone.join(".git").join("config"), "[core]").unwrap();
@@ -608,13 +679,15 @@ mod tests {
             worktree,
             temp,
             shared,
+            drive,
         }
     }
 
     fn sandbox(fixture: &Fixture, exe: &Path) -> Sandbox {
         let path_env = format!(
-            "{}:/usr/bin:/bin",
-            fixture.home.join("tools").join("bin").display()
+            "{}:{}:/usr/bin:/bin",
+            fixture.home.join("tools").join("bin").display(),
+            fixture.drive.join("bin").display()
         );
         Sandbox::new(
             exe,
@@ -624,6 +697,7 @@ mod tests {
                 home: Some(&fixture.home),
                 cargo_home: None,
                 path_env: &path_env,
+                toolchains: &[],
                 shared_temp: std::slice::from_ref(&fixture.shared),
             },
         )
@@ -690,6 +764,8 @@ mod tests {
             profile.contains(&format!("(subpath \"{}\")", git.display())),
             "{profile}"
         );
+        // Reads are allowed only by place.
+        assert!(!profile.contains("(allow file-read*)"), "{profile}");
         // Nothing in Cargo's real home is writable, not even its lock files.
         let cargo = fixture.home.join(".cargo").display().to_string();
         assert!(
@@ -769,6 +845,7 @@ mod tests {
                 home: Some(&fixture.home),
                 cargo_home: None,
                 path_env: "/usr/bin",
+                toolchains: &[],
                 shared_temp: &[],
             },
         )
@@ -990,6 +1067,7 @@ mod tests {
                 home: Some(&home),
                 cargo_home: cargo_home.as_deref(),
                 path_env: &path_env,
+                toolchains: &[],
                 shared_temp: &[],
             },
         )
@@ -1255,6 +1333,75 @@ mod tests {
             let output = run(&fixture, &format!("cat '{}'", secret.display()));
             assert!(!output.success, "read {}", secret.display());
             assert!(output.stdout.is_empty());
+        }
+    }
+
+    /// Reads are allowed place by place, so somewhere nobody thought of is
+    /// unreadable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn commands_read_only_the_system_the_project_and_toolchains() {
+        let fixture = fixture();
+        std::fs::write(fixture.home.join(".cache").join("app"), "private").unwrap();
+        let corepack = fixture.home.join(".cache").join("node").join("corepack");
+        std::fs::write(corepack.join("lastKnownGood.json"), "{}").unwrap();
+        for private in [
+            fixture.drive.join("photo"),
+            fixture.home.join(".cache").join("app"),
+        ] {
+            let output = run(&fixture, &format!("cat '{}'", private.display()));
+            assert!(!output.success, "read {}", private.display());
+            assert!(output.stdout.is_empty(), "{output:?}");
+        }
+        for folder in ["/Users", "/Volumes", "/private/var/log", "/private/var/tmp"] {
+            let output = run(&fixture, &format!("/bin/ls {folder}"));
+            assert!(!output.success, "listed {folder}");
+        }
+        for (readable, text) in [
+            (fixture.drive.join("bin").join("tool"), "drive tool"),
+            (corepack.join("lastKnownGood.json"), "{}"),
+        ] {
+            let output = run(&fixture, &format!("cat '{}'", readable.display()));
+            assert_eq!(output.stdout, text, "{output:?}");
+        }
+        let system = run(
+            &fixture,
+            "/bin/ls / /usr/lib >/dev/null && /bin/cat /etc/hosts >/dev/null && \
+             /usr/bin/head -c 4 /dev/urandom >/dev/null && /usr/bin/perl -MPOSIX -e 'print 1'",
+        );
+        assert_eq!(system.stdout, "1", "{system:?}");
+    }
+
+    /// A `PATH` that names the home folder, or one holding it, opens neither.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_broad_path_folder_does_not_open_the_home_folder() {
+        let fixture = fixture();
+        let path_env = format!(
+            "/:{}:{}:.",
+            fixture.home.display(),
+            fixture.home.parent().unwrap().display()
+        );
+        let sandbox = Sandbox::new(
+            Path::new("/usr/bin/sandbox-exec"),
+            &SandboxPaths {
+                worktree: &fixture.worktree,
+                temp: &fixture.temp,
+                home: Some(&fixture.home),
+                cargo_home: None,
+                path_env: &path_env,
+                toolchains: &[],
+                shared_temp: &[],
+            },
+        )
+        .unwrap();
+        for private in [
+            fixture.home.join(".ssh").join("id_ed25519"),
+            fixture.drive.join("photo"),
+        ] {
+            let command = format!("cat '{}'", private.display());
+            let output = run_in(&sandbox, &fixture.worktree, "/usr/bin:/bin", 20, &command);
+            assert!(!output.success, "read {}", private.display());
         }
     }
 

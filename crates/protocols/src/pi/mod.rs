@@ -881,6 +881,8 @@ const failures = [];
 const run = tools.get("mergetray_run");
 if (process.env.MERGETRAY_PI_SANDBOX) {
   if (!run) failures.push("mergetray_run isn't registered");
+  // Otherwise Pi runs it alongside an edit in the same message.
+  if (run?.executionMode !== "sequential") failures.push("mergetray_run runs alongside other tools");
   if (await blocked("mergetray_run")) failures.push("mergetray_run is blocked");
   if (!(await blocked("bash"))) failures.push("bash isn't blocked");
   const result = await run.execute("tc", { command: "pwd; echo out; echo err >&2; exit 3" }, undefined, undefined, ctx);
