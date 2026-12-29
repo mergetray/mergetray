@@ -696,15 +696,55 @@ impl SessionRuntime {
         Ok(true)
     }
 
+    /// Whether `item_id` already has buffered live streaming text for this session.
+    pub(super) fn has_streaming_item(&self, session_id: SessionId, item_id: &str) -> bool {
+        self.streaming.lock().is_ok_and(|streaming| {
+            streaming
+                .get(&session_id)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.item_id == item_id))
+        })
+    }
+
+    /// Drops buffered streaming text and per-item voice splitters without
+    /// changing whether the incoming turn is spoken.
+    pub(super) fn clear_streaming_buffers(&self, session_id: SessionId) {
+        if let Ok(mut streaming) = self.streaming.lock() {
+            let had_entries = streaming
+                .remove(&session_id)
+                .is_some_and(|entries| !entries.is_empty());
+            if let Ok(mut voices) = self.voices.lock() {
+                voices.retain(|(id, _), _| *id != session_id);
+            }
+            if had_entries {
+                self.send(
+                    session_id,
+                    SessionEvent::Snapshot {
+                        streaming: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
     /// Forgets text being written for a session (its turn ended), and whether
     /// that turn was spoken: the next turn is typed unless a person says it.
     pub(crate) fn clear_streaming(&self, session_id: SessionId) {
         if let Ok(mut streaming) = self.streaming.lock() {
-            let _cleared = streaming.remove(&session_id);
+            let had_entries = streaming
+                .remove(&session_id)
+                .is_some_and(|entries| !entries.is_empty());
             if let Ok(mut voices) = self.voices.lock() {
                 voices.retain(|(id, _), _| *id != session_id);
             }
             let _typed = self.set_spoken(session_id, false);
+            if had_entries {
+                self.send(
+                    session_id,
+                    SessionEvent::Snapshot {
+                        streaming: Vec::new(),
+                    },
+                );
+            }
         }
     }
 

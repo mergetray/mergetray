@@ -32,6 +32,10 @@ pub enum Observation {
         conversation_id: String,
         model: Option<String>,
     },
+    /// Active background tasks (such as `Monitor` watches) in this process.
+    BackgroundTasks {
+        count: usize,
+    },
     QuotaRejected {
         reset: Timestamp,
     },
@@ -153,6 +157,12 @@ impl Normalizer {
                     .into_iter()
                     .collect()
             }
+            "system" if text(message, "/subtype") == Some("background_tasks_changed") => message
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|tasks| Observation::BackgroundTasks { count: tasks.len() })
+                .into_iter()
+                .collect(),
             "system" if text(message, "/subtype") == Some("task_progress") => {
                 self.task_progress(message).into_iter().collect()
             }
@@ -1020,6 +1030,37 @@ mod tests {
                 }
             )),
             "errored tool result must not emit ToolImage: {observations:?}"
+        );
+    }
+
+    #[test]
+    fn background_tasks_changed_reports_active_task_count() {
+        let mut n = Normalizer::new("/w");
+        assert_eq!(
+            n.observe(&json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [
+                    { "task_id": "t1", "task_type": "local_bash", "description": "Watch deploy" }
+                ]
+            })),
+            [Observation::BackgroundTasks { count: 1 }]
+        );
+        assert_eq!(
+            n.observe(&json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": []
+            })),
+            [Observation::BackgroundTasks { count: 0 }]
+        );
+        assert!(
+            n.observe(&json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": "unexpected"
+            }))
+            .is_empty()
         );
     }
 }

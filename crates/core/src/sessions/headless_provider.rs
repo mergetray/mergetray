@@ -73,6 +73,9 @@ pub(super) trait HeadlessProvider: Supervised + ApprovalResponder + Sized {
     fn can_follow_up(&self) -> bool {
         true
     }
+    fn has_background_tasks(&self) -> bool {
+        false
+    }
     fn interrupt(runtime: &SessionRuntime, session_id: SessionId) -> bool {
         Self::processes(runtime).stop(session_id)
     }
@@ -294,6 +297,7 @@ impl Core {
         let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
         let session_id = session.id;
         self.sessions.clear_suggestion(session_id);
+        self.sessions.clear_streaming_buffers(session_id);
         self.sessions
             .begin_turn_diff(session, environment, purpose)?;
         let now = self.now();
@@ -413,6 +417,13 @@ impl Core {
         let Ok(_admission) = admission.try_lock() else {
             return false;
         };
+        if P::processes(&self.sessions)
+            .running(session_id)
+            .filter(|process| process.generation() == generation)
+            .is_some_and(|process| process.has_background_tasks())
+        {
+            return false;
+        }
         let should_reap = {
             let Ok(conn) = self.lock() else {
                 return false;

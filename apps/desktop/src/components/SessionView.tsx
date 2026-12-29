@@ -134,6 +134,7 @@ interface LiveStore {
   subscribe: (listener: () => void) => () => void;
   snapshot: () => Live;
   update: (transform: (current: Live) => Live) => void;
+  reset: () => void;
 }
 
 function createLiveStore(): LiveStore {
@@ -153,6 +154,11 @@ function createLiveStore(): LiveStore {
       current = next;
       for (const listener of listeners) listener();
     },
+    reset: () => {
+      if (current === EMPTY_LIVE) return;
+      current = EMPTY_LIVE;
+      for (const listener of listeners) listener();
+    },
   };
 }
 
@@ -161,14 +167,25 @@ const EMPTY_LIVE_STORE: LiveStore = {
   subscribe: () => () => undefined,
   snapshot: () => EMPTY_LIVE,
   update: () => undefined,
+  reset: () => undefined,
 };
 
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
   const deviceId = useSessionDevice(sessionId);
+  const clearPendingRef = useRef<() => void>(() => undefined);
   // One store per sessionId so streaming updates only re-render subscribed turns.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const store = useMemo(() => createLiveStore(), [sessionId]);
+  const store = useMemo(() => {
+    const base = createLiveStore();
+    return {
+      ...base,
+      reset: () => {
+        clearPendingRef.current();
+        base.reset();
+      },
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
 
   useEffect(() => {
     let disposed = false;
@@ -180,6 +197,10 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
         cancelAnimationFrame(frame);
         frame = null;
       }
+    };
+    clearPendingRef.current = () => {
+      cancelFlush();
+      pendingDeltas.clear();
     };
     const flushDeltas = () => {
       cancelFlush();
@@ -287,6 +308,7 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
       .catch(() => undefined);
     return () => {
       disposed = true;
+      clearPendingRef.current = () => undefined;
       cancelFlush();
       pendingDeltas.clear();
       if (token !== null) {
@@ -523,6 +545,18 @@ function SessionContent({
   );
   const sending = sentMessages.some((message) => message.acceptedAt === null);
   const { data: transcript, dataUpdatedAt: fetchedAt } = detail;
+  const sessionActive = transcript !== undefined && isActive(transcript.summary.session.state);
+  const prevLiveRef = useRef<{ store: LiveStore; active: boolean }>({
+    store: liveStore,
+    active: false,
+  });
+  useEffect(() => {
+    const prev = prevLiveRef.current;
+    if (prev.store === liveStore && prev.active && !sessionActive) {
+      liveStore.reset();
+    }
+    prevLiveRef.current = { store: liveStore, active: sessionActive };
+  }, [liveStore, sessionActive]);
   const waiting = useMemo(
     () =>
       transcript === undefined
