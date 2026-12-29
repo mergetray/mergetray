@@ -131,6 +131,19 @@ globalThis.checkLibrary = (components) =>
       const folder = typeof entry.folder === "string" ? entry.folder : "";
       return { ...entry, folder, props: propsProblem ? {} : (entry.props ?? {}), propsProblem };
     });
+/** The library as `/mergetray/library.json` answers it: checked components, or
+ * empty when the body isn't a component list (`null`, another JSON shape, or
+ * non-JSON such as a fallback HTML page), treated as no design system. */
+globalThis.parseLibrary = (body) => {
+  if (typeof body !== "string") return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  return isRecord(parsed) ? globalThis.checkLibrary(parsed.components) : [];
+};
 globalThis.propControl = (prop) => {
   if (prop?.type === "boolean") return "switch";
   if (prop?.type !== "select") return "text";

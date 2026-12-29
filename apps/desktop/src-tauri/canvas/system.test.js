@@ -299,6 +299,42 @@ describe("a component's props as the library describes them", () => {
     expect(globalThis.checkLibrary({ name: "Card" })).toEqual([]);
   });
 
+  it("reads a library answer and treats null or anything without a component list as no design system", () => {
+    const bad = { size: { type: "select", options: { sm: "Small" } } };
+    expect(
+      globalThis.parseLibrary(
+        JSON.stringify({
+          components: [
+            { name: "Button", folder: "ui", props: good },
+            { name: "Badge", folder: "ui", props: bad },
+          ],
+        }),
+      ),
+    ).toEqual([
+      { name: "Button", folder: "ui", props: good, propsProblem: "" },
+      { name: "Badge", folder: "ui", props: {}, propsProblem: "size: options should be a list of text." },
+    ]);
+    for (const answer of [
+      "null",
+      "true",
+      "42",
+      '"not a library"',
+      "[]",
+      '[{"name":"Button"}]',
+      "{}",
+      '{"components":null}',
+      '{"components":"Button"}',
+      '{"components":{}}',
+      "",
+      "<!doctype html><html><body>Not found</body></html>",
+      "{not json",
+      null,
+      undefined,
+    ]) {
+      expect(globalThis.parseLibrary(answer)).toEqual([]);
+    }
+  });
+
   it("doesn't throw on malformed props in its other helpers", () => {
     const options = { sm: "Small" };
     expect(globalThis.propControl({ type: "select", options })).toBe("segmented");
@@ -351,8 +387,8 @@ describe("focus after a prop's control is drawn again", () => {
 
 describe("the library as the canvas reads it", () => {
   const page = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "canvas.html"), "utf8");
-  it("checks every component's props as it loads", () => {
-    expect(page).toMatch(/library = checkLibrary\(found\);/);
+  it("parses and checks the library body without failing on non-library answers", () => {
+    expect(page).toMatch(/if \(answer\.ok\) found = parseLibrary\(await answer\.text\(\)\);/);
   });
   it("says what's wrong with props it set aside, in their place", () => {
     expect(page).toMatch(/if \(entry\.propsProblem\)[\s\S]{0,200}"props-problem"/);

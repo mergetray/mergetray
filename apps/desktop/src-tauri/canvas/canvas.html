@@ -2175,14 +2175,14 @@
           let failed = false;
           try {
             const answer = await fetch(`/library?page=${encodeURIComponent(route)}`, { headers: HEADERS });
-            if (answer.ok) found = (await answer.json()).components ?? [];
+            // Non-library answers (null, non-JSON, missing components) mean no design system, not a dead server.
+            if (answer.ok) found = parseLibrary(await answer.text());
             else failed = answer.status !== 404;
           } catch {
             failed = true;
           }
           if (libraryFor !== site) return; // another site since
-          // Each component's props checked once, here: what can't be shown is set aside (system.js).
-          library = checkLibrary(found);
+          library = found;
           libraryFailed = failed;
           // Nothing described yet: Design system opens, so Find components is in view.
           if (!systemChosen && !library.length && !failed) $("system-list").hidden = false;
