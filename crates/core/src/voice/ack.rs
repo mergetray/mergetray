@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::ids::SessionId;
+
 use super::provider::VoiceProvider;
 
 /// How long a spoken turn waits for a reaction asked for when it arrives.
@@ -24,14 +26,46 @@ pub const EARLY_BUDGET: Duration = Duration::from_millis(2500);
 
 /// The longest line kept, in characters.
 const MAX_ACK_CHARS: usize = 120;
+/// How many recent conversation messages go into a quick reaction.
+pub(crate) const MAX_CONTEXT_TURNS: usize = 6;
+/// The longest single conversation message kept, in characters.
+const MAX_TURN_CHARS: usize = 400;
+/// The total character budget for recent conversation context.
+const MAX_CONTEXT_CHARS: usize = 1_600;
+
+/// Who said a recent message in Dingus's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speaker {
+    User,
+    Dingus,
+}
+
+impl Speaker {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::User => "User",
+            Self::Dingus => "Dingus",
+        }
+    }
+}
+
+/// One recent message from Dingus's conversation, for keeping the quick
+/// reaction in context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextTurn {
+    pub speaker: Speaker,
+    pub text: String,
+}
 
 pub(crate) const INSTRUCTIONS: &str = "You give the very first spoken reaction of Dingus, a calm, friendly assistant who oversees a person's coding projects, the moment the person finishes speaking. Someone else does the actual work and answers afterwards.
 
+When Recent conversation is given, use it to understand what Latest message refers to (answers to Dingus's question, confirmations, follow-ups, or corrections), and react only to Latest message.
+
 Sort what they said, and give the line to say:
-- request: they asked you to do, check, find, or explain something, or to get to work or suggest what to do, even if it starts with a greeting or thanks. Line: a short reaction (at most six words) that shows what you heard, without promising anything.
-- small_talk: greetings, thanks, chit-chat, or mic checks, with nothing to do. Line: a short, natural reply in kind (at most eight words).
-- navigation: they asked to open, show, or go to something (\"take me to…\"). Line: null.
-- stop: they told you to stop, wait, hold on, or never mind. Line: null.
+- request: they asked you to do, check, find, or explain something, answered a question Dingus just asked, confirmed or redirected a suggested next step, or asked to get to work or suggest what to do—even if it is short (\"yeah, please\", \"sounds good\", \"the first one\") or starts with a greeting or thanks. Line: a short reaction (at most six words) that fits the conversation and shows what you heard, without promising anything.
+- small_talk: greetings, thanks, chit-chat, or mic checks, with nothing to do and not answering a question or confirming a suggestion from Dingus. Line: a short, natural reply in kind (at most eight words).
+- navigation: they asked to open, show, or go to something (\"take me to…\"), or said yes to Dingus's offer to open or show something. Line: null.
+- stop: they told you to stop, wait, hold on, or never mind, without redirecting to something else. Line: null.
 
 Examples:
 \"Hey, check the payments stream.\" → {\"kind\":\"request\",\"line\":\"Checking the payments stream.\"}
@@ -43,8 +77,14 @@ Examples:
 \"Wait, hold on.\" → {\"kind\":\"stop\",\"line\":null}
 \"Can you see why the build is slow?\" → {\"kind\":\"request\",\"line\":\"Good question, the build.\"}
 \"Ready to get some work done. Let's do it.\" → {\"kind\":\"request\",\"line\":\"Let's see what's open.\"}
+Recent: Dingus: \"Auth has a failing check. Want me to look into it?\" / Latest: \"Yeah, please.\" → {\"kind\":\"request\",\"line\":\"Looking into Auth.\"}
+Recent: Dingus: \"Payments is ready to review. Want me to open it?\" / Latest: \"Yes, go ahead.\" → {\"kind\":\"navigation\",\"line\":null}
+Recent: Dingus: \"Should we use Postgres or SQLite?\" / Latest: \"SQLite.\" → {\"kind\":\"request\",\"line\":\"SQLite it is.\"}
+Recent: Dingus: \"Payments has a failing test.\" / Latest: \"No, check Auth instead.\" → {\"kind\":\"request\",\"line\":\"Checking Auth instead.\"}
+Recent: Dingus: \"All merged, nothing else needs you.\" / Latest: \"Awesome, thanks!\" → {\"kind\":\"small_talk\",\"line\":\"Anytime!\"}
 
 Rules for lines:
+- React only to Latest message; never answer a question from earlier or repeat what Dingus already said.
 - Never start with \"Got it\", and vary how you start.
 - Never promise or commit to anything: no \"I'll\", \"I will\", or \"let me\".
 - Never say whether something can or can't be done, and never give an answer or a fact.
@@ -268,6 +308,78 @@ pub fn clean(line: &str) -> Option<String> {
     Some(line.to_owned())
 }
 
+/// Collapses whitespace into a single line and clips the middle when long,
+/// keeping both the opening summary and any closing question.
+fn clip_middle(text: &str, max_chars: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = compact.chars().collect();
+    if chars.len() <= max_chars {
+        return compact;
+    }
+    let budget = max_chars.saturating_sub(3);
+    let head_len = budget / 2;
+    let tail_len = budget.saturating_sub(head_len);
+    let tail_start = chars.len().saturating_sub(tail_len);
+    let mut head: String = chars.get(..head_len).unwrap_or_default().iter().collect();
+    if chars.get(head_len).is_some_and(|c| *c != ' ')
+        && let Some(space) = head.rfind(' ')
+        && space >= head.len() / 2
+    {
+        head.truncate(space);
+    }
+    let mut tail: String = chars.get(tail_start..).unwrap_or_default().iter().collect();
+    if tail_start
+        .checked_sub(1)
+        .and_then(|idx| chars.get(idx))
+        .is_some_and(|c| *c != ' ')
+        && let Some(space) = tail.find(' ')
+        && space <= tail.len() / 2
+    {
+        tail = tail
+            .get(space.saturating_add(1)..)
+            .unwrap_or_default()
+            .to_owned();
+    }
+    format!("{} … {}", head.trim_end(), tail.trim_start())
+}
+
+/// Formats `words` with recent conversation turns when any exist, keeping the
+/// newest turns within the turn and character limits.
+#[must_use]
+pub fn format_input(words: &str, context: &[ContextTurn]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_chars: usize = 0;
+    for turn in context.iter().rev() {
+        let clipped = clip_middle(&turn.text, MAX_TURN_CHARS);
+        if clipped.is_empty() {
+            continue;
+        }
+        if lines.len() >= MAX_CONTEXT_TURNS {
+            break;
+        }
+        let line = format!("{}: {clipped}", turn.speaker.label());
+        let line_chars = line.chars().count();
+        let added = if lines.is_empty() {
+            line_chars
+        } else {
+            line_chars.saturating_add(1)
+        };
+        if !lines.is_empty() && total_chars.saturating_add(added) > MAX_CONTEXT_CHARS {
+            break;
+        }
+        total_chars = total_chars.saturating_add(added);
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return words.to_owned();
+    }
+    lines.reverse();
+    format!(
+        "Recent conversation:\n{}\n\nLatest message:\n{words}",
+        lines.join("\n")
+    )
+}
+
 /// The instructions, naming the last few lines so the next one starts
 /// differently.
 #[must_use]
@@ -293,10 +405,11 @@ pub enum Ack {
     Failed(String),
 }
 
-/// A reaction on its way, asked for on `words` at `started`. Dropping it
-/// lets the request finish unheard.
+/// A reaction on its way, asked for on `words` in `session_id` at `started`.
+/// Dropping it lets the request finish unheard.
 #[derive(Debug)]
 pub(crate) struct Asking {
+    pub(crate) session_id: SessionId,
     pub(crate) words: String,
     pub(crate) started: Instant,
     answer: mpsc::Receiver<Result<String, String>>,
@@ -317,23 +430,26 @@ impl Asking {
     }
 }
 
-/// Asks for a reaction to `words` in the background.
+/// Asks for a reaction to `words` in the background, with recent conversation
+/// `context`.
 pub(crate) fn ask(
     provider: &Arc<dyn VoiceProvider>,
     key: &str,
+    session_id: SessionId,
     words: &str,
+    context: &[ContextTurn],
     recent: &[String],
 ) -> Option<Asking> {
     let (sender, answer) = mpsc::channel();
     let provider = Arc::clone(provider);
     let key = key.to_owned();
-    let asked = words.to_owned();
+    let input = format_input(words, context);
     let instructions = instructions_avoiding(recent);
     let started = Instant::now();
     let spawned = thread::Builder::new()
         .name("dingus-ack".to_owned())
         .spawn(move || {
-            let reply = provider.respond(&key, &instructions, &asked, &schema());
+            let reply = provider.respond(&key, &instructions, &input, &schema());
             let ok = reply.is_ok();
             // Nobody waits for a late or cancelled one; it's only logged.
             let unheard = sender.send(reply).is_err();
@@ -345,6 +461,7 @@ pub(crate) fn ask(
             );
         });
     spawned.ok().map(|_thread| Asking {
+        session_id,
         words: words.to_owned(),
         started,
         answer,
@@ -527,5 +644,102 @@ mod tests {
             clean("Hmm, the last word.").as_deref(),
             Some("Hmm, the last word.")
         );
+    }
+
+    #[test]
+    fn format_input_returns_plain_words_when_context_is_empty() {
+        assert_eq!(format_input("Check payments.", &[]), "Check payments.");
+        let blank = [ContextTurn {
+            speaker: Speaker::User,
+            text: "   \n\t  ".to_owned(),
+        }];
+        assert_eq!(format_input("Check payments.", &blank), "Check payments.");
+    }
+
+    #[test]
+    fn format_input_includes_recent_conversation_in_order_before_latest_message() {
+        let context = [
+            ContextTurn {
+                speaker: Speaker::User,
+                text: "What needs my attention?".to_owned(),
+            },
+            ContextTurn {
+                speaker: Speaker::Dingus,
+                text: "Payments has a failing check.\n\nWant me to look into it?".to_owned(),
+            },
+        ];
+        let input = format_input("Yeah, please.", &context);
+        assert_eq!(
+            input,
+            "Recent conversation:\n\
+             User: What needs my attention?\n\
+             Dingus: Payments has a failing check. Want me to look into it?\n\n\
+             Latest message:\n\
+             Yeah, please."
+        );
+    }
+
+    #[test]
+    fn format_input_clips_long_turns_preserving_head_and_tail_and_caps_history() {
+        let mut context = Vec::new();
+        for i in 1..=8 {
+            context.push(ContextTurn {
+                speaker: if i % 2 == 1 {
+                    Speaker::User
+                } else {
+                    Speaker::Dingus
+                },
+                text: format!("Turn {i}"),
+            });
+        }
+        let long_reply = format!(
+            "Opening summary about Payments. {} Want me to check CI?",
+            "detail ".repeat(80)
+        );
+        context.push(ContextTurn {
+            speaker: Speaker::Dingus,
+            text: long_reply,
+        });
+
+        let input = format_input("Yes, go ahead.", &context);
+        // Only the newest MAX_CONTEXT_TURNS (6) turns are kept.
+        assert!(!input.contains("Turn 1"), "{input}");
+        assert!(!input.contains("Turn 3"), "{input}");
+        assert!(input.contains("Turn 4"), "{input}");
+        assert!(input.contains("Turn 8"), "{input}");
+        // Long reply keeps both its opening summary and its closing question.
+        assert!(input.contains("Opening summary about Payments."), "{input}");
+        assert!(input.contains("…"), "{input}");
+        assert!(input.contains("Want me to check CI?"), "{input}");
+        assert!(input.ends_with("\n\nLatest message:\nYes, go ahead."));
+    }
+
+    #[test]
+    fn format_input_caps_total_context_budget_keeping_newest_turns() {
+        let context: Vec<ContextTurn> = (1..=6)
+            .map(|i| ContextTurn {
+                speaker: if i % 2 == 1 {
+                    Speaker::User
+                } else {
+                    Speaker::Dingus
+                },
+                text: format!("msg{i} {}", "x".repeat(380)),
+            })
+            .collect();
+        let input = format_input("Sounds good.", &context);
+        // 6 × ~390 chars would exceed MAX_CONTEXT_CHARS; oldest are dropped while newest stay.
+        assert!(input.contains("msg6"), "{input}");
+        assert!(input.contains("msg5"), "{input}");
+        assert!(!input.contains("msg1"), "{input}");
+        assert!(input.ends_with("\n\nLatest message:\nSounds good."));
+    }
+
+    #[test]
+    fn instructions_guide_contextual_reactions_to_the_latest_message() {
+        assert!(
+            INSTRUCTIONS.contains("Recent conversation"),
+            "{INSTRUCTIONS}"
+        );
+        assert!(INSTRUCTIONS.contains("Latest message"), "{INSTRUCTIONS}");
     }
 }

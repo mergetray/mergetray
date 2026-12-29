@@ -1180,12 +1180,12 @@ fn starting_the_mic_warms_the_connection_to_openai() {
 /// What Dingus received for a spoken turn, from Antigravity's `echo`.
 fn echoed_note(h: &Harness, voice: &FakeVoice, ack: &str, delay: Duration) -> String {
     voice.acknowledges(ack, delay);
-    echoed(h, "Check payments\necho", || {})
+    echoed(h, "Check payments\necho", |_| {})
 }
 
 /// What Dingus received for spoken `words` (their last line `echo`), after
 /// `before` runs once his session is ready.
-fn echoed(h: &Harness, words: &str, before: impl FnOnce()) -> String {
+fn echoed(h: &Harness, words: &str, before: impl FnOnce(SessionId)) -> String {
     let _saved = h
         .dispatch(Action::SetOpenAiKey {
             key: GOOD_KEY.to_owned(),
@@ -1196,7 +1196,7 @@ fn echoed(h: &Harness, words: &str, before: impl FnOnce()) -> String {
         .start_with(oracle, SessionProvider::Antigravity, "reply ready", false)
         .unwrap();
     let _first = h.after_turns(session.id, 1);
-    before();
+    before(session.id);
     h.tell(session.id, words, true).unwrap();
     let detail = h.after_turns(session.id, 2);
     agent_messages(&detail).last().cloned().unwrap()
@@ -1239,7 +1239,7 @@ fn small_talk_gets_a_real_reply_that_dingus_carries_on_from() {
         Some("Hey! Not much, what's up?"),
         Duration::ZERO,
     );
-    let note = echoed(&h, "Yo Dingus, what's going on my G?\necho", || {});
+    let note = echoed(&h, "Yo Dingus, what's going on my G?\necho", |_| {});
     assert!(
         note.contains("already said aloud for you: \"Hey! Not much, what's up?\""),
         "{note}"
@@ -1252,7 +1252,7 @@ fn navigation_and_stop_say_nothing_first() {
     for kind in ["navigation", "stop"] {
         let (h, voice) = voiced();
         voice.replies(kind, None, Duration::ZERO);
-        let note = echoed(&h, "Take me to the payments stream.\necho", || {});
+        let note = echoed(&h, "Take me to the payments stream.\necho", |_| {});
         assert!(note.contains("<voice-turn>"), "{kind}: {note}");
         assert!(!note.contains("already said aloud"), "{kind}: {note}");
     }
@@ -1281,31 +1281,68 @@ fn a_request_that_opens_with_a_greeting_still_goes_to_the_model() {
         h.tell(session.id, said, true).unwrap();
     }
     let _done = h.after_turns(session.id, words.len() + 1);
-    assert_eq!(*voice.acks_asked.lock().unwrap(), words);
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), words.len(), "{asked:?}");
+    for (input, said) in asked.iter().zip(words) {
+        assert!(
+            input.ends_with(&format!("Latest message:\n{said}")),
+            "expected latest message {said:?} in {input:?}"
+        );
+    }
+    // Later turns include earlier messages from the conversation.
+    assert!(
+        asked[1].contains("User: Hey, check the payments stream."),
+        "{}",
+        asked[1]
+    );
+    assert!(
+        asked[2].contains("User: Morning, what's failing on CI?"),
+        "{}",
+        asked[2]
+    );
 }
 
 #[test]
 fn an_acknowledgement_started_on_the_live_words_is_used_when_they_match() {
     let (h, voice) = voiced();
     voice.acknowledges("Checking payments.", Duration::ZERO);
-    let note = echoed(&h, "Check payments\necho", || {
-        h.core.prepare_ack("Check payments");
+    let note = echoed(&h, "Check payments\necho", |session_id| {
+        h.core.prepare_ack(session_id, "Check payments");
     });
     assert!(note.contains("\"Checking payments.\""), "{note}");
-    // Asked once, on the live words, ahead of the turn.
-    assert_eq!(*voice.acks_asked.lock().unwrap(), ["Check payments"]);
+    // Asked once, on the live words, ahead of the turn, with conversation context.
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("User: reply ready"), "{}", asked[0]);
+    assert!(asked[0].contains("Dingus: ready"), "{}", asked[0]);
+    assert!(
+        asked[0].ends_with("Latest message:\nCheck payments"),
+        "{}",
+        asked[0]
+    );
 }
 
 #[test]
 fn an_acknowledgement_for_other_words_is_asked_again() {
     let (h, voice) = voiced();
     voice.acknowledges("Checking payments.", Duration::ZERO);
-    let _note = echoed(&h, "Check payments\necho", || {
-        h.core.prepare_ack("Take me to the settings");
+    let _note = echoed(&h, "Check payments\necho", |session_id| {
+        h.core.prepare_ack(session_id, "Take me to the settings");
+        wait_until("the early reaction to be asked for", || {
+            !voice.acks_asked.lock().unwrap().is_empty()
+        });
     });
-    assert_eq!(
-        *voice.acks_asked.lock().unwrap(),
-        ["Take me to the settings", "Check payments\necho"]
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].ends_with("Latest message:\nTake me to the settings"),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[1].ends_with("Latest message:\nCheck payments\necho"),
+        "{}",
+        asked[1]
     );
 }
 
@@ -1313,14 +1350,25 @@ fn an_acknowledgement_for_other_words_is_asked_again() {
 fn talking_again_cancels_the_early_acknowledgement() {
     let (h, voice) = voiced();
     voice.acknowledges("Checking payments.", Duration::ZERO);
-    let _note = echoed(&h, "Check payments\necho", || {
-        h.core.prepare_ack("Check payments");
+    let _note = echoed(&h, "Check payments\necho", |session_id| {
+        h.core.prepare_ack(session_id, "Check payments");
+        wait_until("the early reaction to be asked for", || {
+            !voice.acks_asked.lock().unwrap().is_empty()
+        });
         h.core.cancel_ack();
     });
     // The cancelled answer isn't used; the turn asks for its own.
-    assert_eq!(
-        *voice.acks_asked.lock().unwrap(),
-        ["Check payments", "Check payments\necho"]
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].ends_with("Latest message:\nCheck payments"),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[1].ends_with("Latest message:\nCheck payments\necho"),
+        "{}",
+        asked[1]
     );
 }
 
@@ -1330,17 +1378,183 @@ fn an_early_small_talk_reply_is_not_used_for_words_that_went_on() {
     // keeps Dingus quiet: only a reply to exactly those words will do.
     let (h, voice) = voiced();
     voice.replies("small_talk", Some("Anytime!"), Duration::ZERO);
-    let _note = echoed(&h, "Thanks\necho", || {
-        h.core.prepare_ack("Thanks");
+    let _note = echoed(&h, "Thanks\necho", |session_id| {
+        h.core.prepare_ack(session_id, "Thanks");
         wait_until("the early reaction to be asked for", || {
             !voice.acks_asked.lock().unwrap().is_empty()
         });
         voice.acknowledges("Hmm, okay.", Duration::ZERO);
     });
-    assert_eq!(
-        *voice.acks_asked.lock().unwrap(),
-        ["Thanks", "Thanks\necho"]
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[0].ends_with("Latest message:\nThanks"),
+        "{}",
+        asked[0]
     );
+    assert!(
+        asked[1].ends_with("Latest message:\nThanks\necho"),
+        "{}",
+        asked[1]
+    );
+}
+
+#[test]
+fn quick_reactions_include_recent_conversation_and_small_talk_replies_without_filler() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(
+            oracle,
+            SessionProvider::Codex,
+            "reply Want me to check Payments CI?",
+            false,
+        )
+        .unwrap();
+    let _first = h.after_turns(session.id, 1);
+
+    // Turn 2: normal request whose acknowledgement is followed by Dingus's real reply.
+    voice.acknowledges("Checking Payments CI.", Duration::ZERO);
+    h.tell(
+        session.id,
+        "speak CI is green. | CI is green. Anything else?",
+        true,
+    )
+    .unwrap();
+    let _second = h.after_turns(session.id, 2);
+
+    // Turn 3: small talk answered solely by the quick reaction (empty agent reply).
+    voice.replies("small_talk", Some("Anytime! What next?"), Duration::ZERO);
+    h.tell(session.id, "speak  | ", true).unwrap();
+    let _third = h.after_turns(session.id, 3);
+
+    // Turn 4: follow-up sees Dingus's real reply from turn 2 (not its filler ack) and
+    // Dingus's small-talk reply from turn 3.
+    voice.acknowledges("Checking Auth.", Duration::ZERO);
+    h.tell(session.id, "reply Checking Auth.", true).unwrap();
+    let _fourth = h.after_turns(session.id, 4);
+
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked[0].contains("Dingus: Want me to check Payments CI?"),
+        "{}",
+        asked[0]
+    );
+    assert!(asked[2].contains("Dingus: CI is green."), "{}", asked[2]);
+    assert!(
+        !asked[2].contains("Checking Payments CI."),
+        "filler ack should be omitted once Dingus replied: {}",
+        asked[2]
+    );
+    assert!(
+        asked[2].contains("Dingus: Anytime! What next?"),
+        "small-talk reply should remain in context: {}",
+        asked[2]
+    );
+}
+
+#[test]
+fn quick_reaction_while_steering_includes_live_streaming_text() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    voice.acknowledges("Focusing on Auth.", Duration::ZERO);
+    let oracle = h.oracle();
+    let session = h
+        .start_with(
+            oracle,
+            SessionProvider::Codex,
+            "speak_hang Looking at Payments. | Checking Auth next",
+            true,
+        )
+        .unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    wait_until("streaming text to arrive", || {
+        let (token, events) = h.watch(session.id);
+        h.core.detach_session(session.id, token).unwrap();
+        events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::Snapshot { streaming }
+                    if streaming
+                        .iter()
+                        .any(|entry| entry.text.contains("Checking Auth next"))
+            )
+        })
+    });
+
+    let _steered = spoken_steer(&h, session.id, "Just check Auth.").unwrap();
+    let _stopped = h.dispatch(Action::InterruptSession {
+        session_id: session.id,
+    });
+
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("Dingus: Looking at Payments. Checking Auth next"),
+        "{}",
+        asked[0]
+    );
+    assert!(
+        asked[0].ends_with("Latest message:\nJust check Auth."),
+        "{}",
+        asked[0]
+    );
+}
+
+#[test]
+fn an_early_acknowledgement_for_another_session_is_not_reused() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    let oracle = h.oracle();
+    let first = h
+        .start_with(
+            oracle,
+            SessionProvider::Antigravity,
+            "reply Payments",
+            false,
+        )
+        .unwrap();
+    let _done = h.after_turns(first.id, 1);
+    let second = h
+        .start_with(oracle, SessionProvider::Antigravity, "reply Auth", false)
+        .unwrap();
+    let _done = h.after_turns(second.id, 1);
+
+    voice.acknowledges("Checking Payments.", Duration::ZERO);
+    h.core.prepare_ack(first.id, "Yeah, go ahead");
+    wait_until("the early reaction for first session", || {
+        !voice.acks_asked.lock().unwrap().is_empty()
+    });
+    voice.acknowledges("Checking Auth.", Duration::ZERO);
+    h.tell(second.id, "Yeah, go ahead\necho", true).unwrap();
+    let detail = h.after_turns(second.id, 2);
+    let note = agent_messages(&detail).last().cloned().unwrap();
+    assert!(note.contains("\"Checking Auth.\""), "{note}");
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("Dingus: Payments"), "{}", asked[0]);
+    assert!(asked[1].contains("Dingus: Auth"), "{}", asked[1]);
+}
+
+#[test]
+fn prepare_ack_never_includes_context_from_non_dingus_sessions() {
+    let (h, voice) = voiced();
+    save_key(&h);
+    let fixture = h.register_clone("voice-non-dingus-ack");
+    let stream = h.create("Regular", Some(fixture.repository), None);
+    let (regular, _) = h
+        .start_session(stream, "reply secret regular session text")
+        .unwrap();
+    let _done = h.after_turns(regular.id, 1);
+
+    h.core.prepare_ack(regular.id, "Check payments");
+    wait_until("the reaction to be asked", || {
+        !voice.acks_asked.lock().unwrap().is_empty()
+    });
+    let asked = voice.acks_asked.lock().unwrap();
+    assert_eq!(asked.as_slice(), ["Check payments"]);
 }
 
 /// The quick reactions kept in the chat after `words` are said to him.
@@ -1395,7 +1609,7 @@ fn when_the_model_fails_a_mic_check_still_gets_an_answer() {
 fn when_the_model_fails_a_request_still_reaches_dingus() {
     let (h, voice) = voiced();
     *voice.ack_error.lock().unwrap() = Some("Rate limit reached.".to_owned());
-    let note = echoed(&h, "Thanks, run the testing workflow.\necho", || {});
+    let note = echoed(&h, "Thanks, run the testing workflow.\necho", |_| {});
     assert!(note.contains("<voice-turn>"), "{note}");
     assert!(!note.contains("already said aloud"), "{note}");
 }
