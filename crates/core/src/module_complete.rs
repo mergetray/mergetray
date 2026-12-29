@@ -275,52 +275,54 @@ impl Scanner {
                     self.take_while(|each| each.is_alphanumeric() || each == '.' || each == '_');
                 self.push(Token::Value);
             }
-            _ => {
-                let operator = OPERATORS
-                    .iter()
-                    .find(|operator| {
-                        operator
-                            .chars()
-                            .enumerate()
-                            .all(|(ahead, wanted)| self.peek(ahead) == Some(wanted))
-                    })
-                    .map_or_else(|| letter.to_string(), |operator| (*operator).to_owned());
-                // Type arguments follow their name with no space, `Name<`;
-                // a comparison's `a < b` doesn't count as one.
-                let after_name = matches!(self.last, Some(Token::Word(_)))
-                    && self
-                        .at
-                        .checked_sub(1)
-                        .and_then(|before| self.chars.get(before))
-                        .is_some_and(|before| {
-                            before.is_alphanumeric() || *before == '_' || *before == '$'
-                        });
-                self.advance(operator.chars().count());
-                let closes = match operator.as_str() {
-                    ">" => 1,
-                    ">>" => 2,
-                    ">>>" => 3,
-                    _ => 0,
-                };
-                match operator.as_str() {
-                    "++" | "--" => self.push(Token::Value),
-                    _ if closes > 0 && self.angles >= closes => {
-                        self.angles = self.angles.saturating_sub(closes);
-                        self.push(Token::Value);
-                    }
-                    "<" if after_name => {
-                        self.angles = self.angles.saturating_add(1);
-                        self.push(Token::Punct(operator));
-                    }
-                    ";" => {
-                        self.angles = 0;
-                        self.push(Token::Punct(operator));
-                    }
-                    _ => self.push(Token::Punct(operator)),
-                }
-            }
+            _ => self.operator(letter),
         }
         true
+    }
+
+    /// Reads an operator or other punctuation, keeping count of the type
+    /// arguments' angle brackets so their `>` doesn't read as greater-than.
+    fn operator(&mut self, letter: char) {
+        let operator = OPERATORS
+            .iter()
+            .find(|operator| {
+                operator
+                    .chars()
+                    .enumerate()
+                    .all(|(ahead, wanted)| self.peek(ahead) == Some(wanted))
+            })
+            .map_or_else(|| letter.to_string(), |operator| (*operator).to_owned());
+        // Type arguments follow their name with no space, `Name<`;
+        // a comparison's `a < b` doesn't count as one.
+        let after_name = matches!(self.last, Some(Token::Word(_)))
+            && self
+                .at
+                .checked_sub(1)
+                .and_then(|before| self.chars.get(before))
+                .is_some_and(|before| before.is_alphanumeric() || *before == '_' || *before == '$');
+        self.advance(operator.chars().count());
+        let closes = match operator.as_str() {
+            ">" => 1,
+            ">>" => 2,
+            ">>>" => 3,
+            _ => 0,
+        };
+        match operator.as_str() {
+            "++" | "--" => self.push(Token::Value),
+            _ if closes > 0 && self.angles >= closes => {
+                self.angles = self.angles.saturating_sub(closes);
+                self.push(Token::Value);
+            }
+            "<" if after_name => {
+                self.angles = self.angles.saturating_add(1);
+                self.push(Token::Punct(operator));
+            }
+            ";" => {
+                self.angles = 0;
+                self.push(Token::Punct(operator));
+            }
+            _ => self.push(Token::Punct(operator)),
+        }
     }
 
     /// Whether the `<` just read opens a generic's type parameters,
