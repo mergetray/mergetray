@@ -5,7 +5,8 @@ on:
     paths:
       - apps/docs/**
       - apps/website/**
-      # The site builds through the app's Vite config.
+      # The site builds through the app's Vite config and bundles the exploded module.
+      - apps/desktop/src/lib/explodedModule/**
       - apps/desktop/vite.website.config.ts
       - apps/desktop/vite.config.ts
       - scripts/build-website.mjs
@@ -17,12 +18,22 @@ on:
       - package.json
       - pnpm-lock.yaml
       - .github/workflows/website.yml
-  # Docs changes go live when they merge. The deploy republishes the app update
-  # that is already live, exactly as a manual run does.
+  # Website and docs changes go live when they merge. The deploy republishes
+  # the app update that is already live, exactly as a manual run does.
   push:
     branches: [main]
     paths:
       - apps/docs/**
+      - apps/website/**
+      - apps/desktop/src/lib/explodedModule/**
+      - apps/desktop/vite.website.config.ts
+      - apps/desktop/vite.config.ts
+      - scripts/build-website.mjs
+      - scripts/publish-update.mjs
+      - scripts/update-build.mjs
+      - package.json
+      - pnpm-lock.yaml
+      - .github/workflows/website.yml
   workflow_run:
     workflows: [Build macOS app]
     types: [completed]
