@@ -2286,7 +2286,7 @@ function ApprovalCard({
         )}
         {request.configuration !== null && (
           <details>
-            <summary>Review change</summary>
+            <summary className="cursor-pointer">Review change</summary>
             <pre className="approval-command">{JSON.stringify(request.configuration, null, 2)}</pre>
           </details>
         )}
