@@ -547,14 +547,25 @@ impl RemoteHostManager {
         retry_interval: Duration,
         binder: RemoteBinder,
     ) -> io::Result<Self> {
+        struct ManagerRunningGuard(Arc<Core>);
+        impl Drop for ManagerRunningGuard {
+            fn drop(&mut self) {
+                self.0.remote_hub.set_host_manager_running(false);
+            }
+        }
+
         let mut active: Option<(u16, RemoteHost)> = None;
+        let initial_version = core.remote_hub.config_version();
         let mut mode = reconcile_once(&core, &binder, &mut active, false);
+        core.remote_hub.mark_reconciled(initial_version);
+        core.remote_hub.set_host_manager_running(true);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_core = Arc::clone(&core);
         let worker_stopping = Arc::clone(&stopping);
-        let thread = thread::Builder::new()
+        let spawn_result = thread::Builder::new()
             .name("remote-host-manager".to_owned())
             .spawn(move || {
+                let _running_guard = ManagerRunningGuard(Arc::clone(&worker_core));
                 while !worker_stopping.load(Ordering::Acquire) && !worker_core.is_stopping() {
                     let wait = match mode {
                         ReconcileMode::Idle => IDLE_RECONCILE_WAIT,
@@ -564,7 +575,9 @@ impl RemoteHostManager {
                     if worker_stopping.load(Ordering::Acquire) || worker_core.is_stopping() {
                         break;
                     }
+                    let version = worker_core.remote_hub.config_version();
                     mode = reconcile_once(&worker_core, &binder, &mut active, true);
+                    worker_core.remote_hub.mark_reconciled(version);
                 }
                 if let Some((_, mut host)) = active.take() {
                     host.stop_with(
@@ -573,7 +586,14 @@ impl RemoteHostManager {
                     );
                 }
                 let _changed = worker_core.set_remote_host_status(RemoteHostStatus::Disabled);
-            })?;
+            });
+        let thread = match spawn_result {
+            Ok(thread) => thread,
+            Err(error) => {
+                core.remote_hub.set_host_manager_running(false);
+                return Err(error);
+            }
+        };
         Ok(Self {
             stopping,
             core,

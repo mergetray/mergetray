@@ -3,6 +3,7 @@
 use std::fs::{DirBuilder, Permissions};
 use std::io::{self, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{Incoming, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -198,8 +199,22 @@ impl BoundUnixListener {
         self.listener.incoming()
     }
 
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
+    }
+
+    pub fn accept(&self) -> io::Result<UnixStream> {
+        self.listener.accept().map(|(stream, _addr)| stream)
+    }
+
     pub fn socket_guard(&self) -> SocketGuard {
         self.guard.clone()
+    }
+}
+
+impl AsFd for BoundUnixListener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
     }
 }
 

@@ -524,6 +524,111 @@ fn remote_host_credentials_from_row(row: &Row<'_>) -> rusqlite::Result<RemoteHos
     })
 }
 
+/// Probes live Tailscale availability and tailnet peers using `tools`, without
+/// requiring an open [`Core`] database.
+pub fn tailscale_discovery_for_tools(tools: &crate::tools::env::ToolPaths) -> TailscaleDiscovery {
+    let tailscale = match tools.tailscale() {
+        Ok(tailscale) => tailscale,
+        Err(ToolError::Missing { .. }) => return TailscaleDiscovery::NotInstalled,
+        Err(error) => {
+            return TailscaleDiscovery::Error {
+                message: format!("Tailscale is unavailable: {error}"),
+            };
+        }
+    };
+    let status = match tailscale.status() {
+        Ok(status) => status,
+        Err(ToolError::Missing { .. }) => return TailscaleDiscovery::NotInstalled,
+        Err(ToolError::Output { detail, .. }) => {
+            return TailscaleDiscovery::Error {
+                message: format!("Tailscale did not return a usable status: {detail}"),
+            };
+        }
+        Err(error) => {
+            return TailscaleDiscovery::Error {
+                message: format!("Tailscale is unavailable: {error}"),
+            };
+        }
+    };
+    if !status.is_running() {
+        let (backend_state, message) = match status.backend_state {
+            TailscaleBackendState::NeedsLogin => (
+                "NeedsLogin".to_owned(),
+                "Tailscale is installed, but you need to sign in.".to_owned(),
+            ),
+            TailscaleBackendState::NeedsMachineAuth => (
+                "NeedsMachineAuth".to_owned(),
+                "This computer needs approval in your Tailscale admin console.".to_owned(),
+            ),
+            TailscaleBackendState::Stopped => (
+                "Stopped".to_owned(),
+                "Tailscale is stopped. Start Tailscale to use tailnet discovery and hosting."
+                    .to_owned(),
+            ),
+            TailscaleBackendState::Starting => (
+                "Starting".to_owned(),
+                "Tailscale is starting up.".to_owned(),
+            ),
+            TailscaleBackendState::NoState => (
+                "NoState".to_owned(),
+                "Tailscale is not connected yet.".to_owned(),
+            ),
+            TailscaleBackendState::Running => {
+                ("Running".to_owned(), "Tailscale is running.".to_owned())
+            }
+            TailscaleBackendState::Other { state } => {
+                let message = format!("Tailscale is not running ({state}).");
+                (state, message)
+            }
+        };
+        return TailscaleDiscovery::NotRunning {
+            backend_state,
+            message,
+        };
+    }
+
+    let tailnet_name = status
+        .tailnet
+        .as_ref()
+        .map(|tailnet| tailnet.name.trim())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned);
+    let self_name = status
+        .self_node
+        .as_ref()
+        .map(|node| node.short_name().to_owned())
+        .filter(|name| !name.is_empty());
+    let self_ip = status.self_bind_ip().map(|ip| ip.to_string());
+    let peers = status
+        .peers
+        .into_iter()
+        .filter(|peer| !peer.id.trim().is_empty())
+        .map(|peer| {
+            let name = peer.short_name().to_owned();
+            let ip = peer.preferred_ip().map(|addr| addr.to_string());
+            DiscoveredTailscalePeer {
+                node_id: peer.id,
+                name,
+                host_name: peer.host_name,
+                dns_name: peer.dns_name,
+                os: peer.os,
+                ip,
+                online: peer.online,
+                active: peer.active,
+                last_seen: peer.last_seen,
+            }
+        })
+        .collect();
+
+    TailscaleDiscovery::Running {
+        tailnet_name,
+        self_name,
+        self_ip,
+        health: status.health,
+        peers,
+    }
+}
+
 impl Core {
     /// Combined snapshot of host config, live listener status, active pairing
     /// code metadata, paired client devices, and client-side saved remote hosts.
@@ -547,108 +652,27 @@ impl Core {
             .map_or_default(|status| status.clone())
     }
 
+    /// Monotonic configuration version bumped whenever `SetRemoteAccessConfig`
+    /// commits, used with [`Core::wait_for_remote_host_reconcile`].
+    pub fn remote_host_config_version(&self) -> u64 {
+        self.remote_hub.config_version()
+    }
+
+    /// Waits up to `timeout` for the running [`crate::remote::RemoteHostManager`]
+    /// to finish reconciling `expected_version`. Returns immediately if no host
+    /// manager is active.
+    pub fn wait_for_remote_host_reconcile(
+        &self,
+        expected_version: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        self.remote_hub
+            .wait_for_reconcile(expected_version, timeout)
+    }
+
     /// Live Tailscale availability and discovered peers on this machine's tailnet.
     pub fn tailscale_discovery(&self) -> TailscaleDiscovery {
-        let tailscale = match self.deps.tools.tailscale() {
-            Ok(tailscale) => tailscale,
-            Err(ToolError::Missing { .. }) => return TailscaleDiscovery::NotInstalled,
-            Err(error) => {
-                return TailscaleDiscovery::Error {
-                    message: format!("Tailscale is unavailable: {error}"),
-                };
-            }
-        };
-        let status = match tailscale.status() {
-            Ok(status) => status,
-            Err(ToolError::Missing { .. }) => return TailscaleDiscovery::NotInstalled,
-            Err(ToolError::Output { detail, .. }) => {
-                return TailscaleDiscovery::Error {
-                    message: format!("Tailscale did not return a usable status: {detail}"),
-                };
-            }
-            Err(error) => {
-                return TailscaleDiscovery::Error {
-                    message: format!("Tailscale is unavailable: {error}"),
-                };
-            }
-        };
-        if !status.is_running() {
-            let (backend_state, message) = match status.backend_state {
-                TailscaleBackendState::NeedsLogin => (
-                    "NeedsLogin".to_owned(),
-                    "Tailscale is installed, but you need to sign in.".to_owned(),
-                ),
-                TailscaleBackendState::NeedsMachineAuth => (
-                    "NeedsMachineAuth".to_owned(),
-                    "This computer needs approval in your Tailscale admin console.".to_owned(),
-                ),
-                TailscaleBackendState::Stopped => (
-                    "Stopped".to_owned(),
-                    "Tailscale is stopped. Start Tailscale to use tailnet discovery and hosting."
-                        .to_owned(),
-                ),
-                TailscaleBackendState::Starting => (
-                    "Starting".to_owned(),
-                    "Tailscale is starting up.".to_owned(),
-                ),
-                TailscaleBackendState::NoState => (
-                    "NoState".to_owned(),
-                    "Tailscale is not connected yet.".to_owned(),
-                ),
-                TailscaleBackendState::Running => {
-                    ("Running".to_owned(), "Tailscale is running.".to_owned())
-                }
-                TailscaleBackendState::Other { state } => {
-                    let message = format!("Tailscale is not running ({state}).");
-                    (state, message)
-                }
-            };
-            return TailscaleDiscovery::NotRunning {
-                backend_state,
-                message,
-            };
-        }
-
-        let tailnet_name = status
-            .tailnet
-            .as_ref()
-            .map(|tailnet| tailnet.name.trim())
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned);
-        let self_name = status
-            .self_node
-            .as_ref()
-            .map(|node| node.short_name().to_owned())
-            .filter(|name| !name.is_empty());
-        let self_ip = status.self_bind_ip().map(|ip| ip.to_string());
-        let peers = status
-            .peers
-            .into_iter()
-            .filter(|peer| !peer.id.trim().is_empty())
-            .map(|peer| {
-                let name = peer.short_name().to_owned();
-                let ip = peer.preferred_ip().map(|addr| addr.to_string());
-                DiscoveredTailscalePeer {
-                    node_id: peer.id,
-                    name,
-                    host_name: peer.host_name,
-                    dns_name: peer.dns_name,
-                    os: peer.os,
-                    ip,
-                    online: peer.online,
-                    active: peer.active,
-                    last_seen: peer.last_seen,
-                }
-            })
-            .collect();
-
-        TailscaleDiscovery::Running {
-            tailnet_name,
-            self_name,
-            self_ip,
-            health: status.health,
-            peers,
-        }
+        tailscale_discovery_for_tools(&self.deps.tools)
     }
 
     /// Updates the live host listener status, returning whether it changed.
@@ -1179,5 +1203,14 @@ mod tests {
                 .unwrap()
         );
         core.shutdown();
+    }
+
+    #[test]
+    fn tailscale_discovery_for_tools_reports_not_installed_when_missing() {
+        let tools = ToolPaths::from_path_env("", crate::tools::env::PathSource::Fallback, None);
+        assert_eq!(
+            tailscale_discovery_for_tools(&tools),
+            TailscaleDiscovery::NotInstalled
+        );
     }
 }

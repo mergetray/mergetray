@@ -1,4 +1,5 @@
-//! A foreground engine with a local JSON-lines interface over stdio.
+//! A headless MergeTray engine: interactive JSON-lines over stdio, always-on
+//! `serve` mode for background services, and local CLI subcommands.
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,8 @@ use std::thread;
 
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::SessionId;
+use mergetray_core::remote::cli::{AdminServer, admin_socket_path};
+use mergetray_core::remote_access::{DEFAULT_REMOTE_ACCESS_PORT, RemoteHostStatus};
 use mergetray_core::runtime::Runtime;
 use mergetray_core::sessions::ViewerGone;
 use mergetray_core::signals::AgentSignals;
@@ -19,7 +22,22 @@ use tokio::sync::{mpsc as input_channel, oneshot, watch};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "Usage: mergetray-headless --data-dir DIR\n       mergetray-headless --data-dir DIR hook <trigger id> --token <token> [key=value ...] [--body <json> | --body -]\n\nRuns in the foreground. Send JSON requests, one per stdin line.\nEOF, SIGINT or SIGTERM stops the engine. The hook command delivers to a\ntrigger of the engine running in DIR. See https://mergetray.com/docs/integrations/run-the-headless-engine/.";
+const USAGE: &str = "Usage: mergetray-headless --data-dir DIR
+       mergetray-headless --data-dir DIR serve
+       mergetray-headless --data-dir DIR hook <trigger id> --token <token> [key=value ...] [--body <json> | --body -]
+       mergetray-headless --data-dir DIR remote <status|enable|disable|pair|devices|revoke> ...
+
+Without a subcommand, runs in the foreground reading JSON requests one per stdin line;
+EOF, SIGINT or SIGTERM stops the engine. With `serve`, runs without stdio JSON I/O
+(for background services like launchd or systemd) until SIGINT or SIGTERM.
+The `hook` command delivers to a trigger of the engine running in DIR.
+The `remote` command manages remote access for DIR.
+See https://mergetray.com/docs/integrations/run-the-headless-engine/.";
+
+enum RunMode {
+    Stdio,
+    Serve,
+}
 
 /// Requests that attach live stdio event streams rather than returning a single
 /// [`Core::handle`] reply.
@@ -89,7 +107,9 @@ fn command() -> Result<(), Error> {
         mergetray_core::external_actions::forward_mcp_from_env()?;
         return Ok(());
     }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--help")) {
+    if first.as_deref() == Some(std::ffi::OsStr::new("--help"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("-h"))
+    {
         writeln!(io::stdout(), "{USAGE}")?;
         return Ok(());
     }
@@ -102,11 +122,13 @@ fn command() -> Result<(), Error> {
         .map(std::ffi::OsString::into_string)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_not_utf8| "Arguments must be UTF-8 text.")?;
-    match rest.first().map(String::as_str) {
-        None => {}
+    let mode = match rest.first().map(String::as_str) {
+        None => RunMode::Stdio,
+        Some("serve") if rest.len() == 1 => RunMode::Serve,
         Some("hook") => return hook(&directory, &rest),
+        Some("remote") => return remote(&directory, rest.get(1..).unwrap_or(&[])),
         Some(_) => return Err(USAGE.into()),
-    }
+    };
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(
@@ -117,7 +139,7 @@ fn command() -> Result<(), Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?
-        .block_on(run(directory))
+        .block_on(run(directory, mode))
 }
 
 /// Debug and release builds keep separate databases, as on desktop.
@@ -141,13 +163,109 @@ fn hook(directory: &Path, args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-async fn run(directory: PathBuf) -> Result<(), Error> {
+/// `remote …`, managing remote access for `directory` (live via `admin.sock`
+/// when running, or offline against the data directory when stopped).
+fn remote(directory: &Path, args: &[String]) -> Result<(), Error> {
+    let directory = directory
+        .canonicalize()
+        .unwrap_or_else(|_missing| directory.to_owned());
+    let db = database(&directory);
+    let message = mergetray_core::remote::cli::run_command(args, &directory, &db)?;
+    writeln!(io::stdout(), "{message}")?;
+    Ok(())
+}
+
+fn start_engine(
+    directory: &Path,
+    on_change: Option<ChangeNotifier>,
+) -> Result<(PathBuf, Runtime, AdminServer), Error> {
+    mergetray_core::fs_security::ensure_private_dir(directory)?;
+    let directory = directory.canonicalize()?;
+    let database = database(&directory);
+    let mut deps = CoreDeps::system(ToolPaths::resolve(), directory.join("worktrees"));
+    let executable = std::env::current_exe()?.to_string_lossy().into_owned();
+    deps.signals = Some(AgentSignals {
+        socket: database.with_extension("control.sock"),
+        // Command trigger sources name this engine's directory, so the
+        // command reaches it rather than a desktop app.
+        hook: vec![
+            executable.clone(),
+            "--data-dir".to_owned(),
+            directory.to_string_lossy().into_owned(),
+        ],
+        forwarder: executable,
+    });
+    deps.on_change = on_change;
+    let runtime = Runtime::start_in_data_dir(&database, deps, 0)?;
+    let admin = AdminServer::start(Arc::clone(runtime.core()), admin_socket_path(&database))?;
+    log_startup(&database, runtime.core(), runtime.webhook_error());
+    Ok((database, runtime, admin))
+}
+
+fn log_startup(database: &Path, core: &Core, webhook_error: Option<&io::Error>) {
+    if let Some(error) = webhook_error {
+        tracing::error!(%error, "could not open the HTTP trigger port");
+    }
+    let identity = core.device_identity().ok();
+    let device_name = identity
+        .as_ref()
+        .map_or("unknown", |device| device.name.as_str());
+    let port = core
+        .remote_access_config()
+        .map_or(DEFAULT_REMOTE_ACCESS_PORT, |config| config.port);
+    match core.remote_host_status() {
+        RemoteHostStatus::Listening { address } => {
+            tracing::info!(
+                database = %database.display(),
+                device = device_name,
+                %address,
+                "headless engine ready; remote access listening on Tailscale"
+            );
+        }
+        RemoteHostStatus::Error { message } => {
+            tracing::error!(
+                database = %database.display(),
+                device = device_name,
+                port,
+                error = %message,
+                "could not start the remote access listener; retrying until Tailscale is available"
+            );
+        }
+        RemoteHostStatus::Disabled => {
+            tracing::info!(
+                database = %database.display(),
+                device = device_name,
+                "headless engine ready; remote access is disabled"
+            );
+        }
+    }
+}
+
+async fn run(directory: PathBuf, mode: RunMode) -> Result<(), Error> {
     // Install signal handling before starting any engine processes.
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    mergetray_core::fs_security::ensure_private_dir(&directory)?;
-    let directory = directory.canonicalize()?;
-    let database = database(&directory);
+    match mode {
+        RunMode::Serve => {
+            let (_database, mut runtime, admin) = start_engine(&directory, None)?;
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            drop(admin);
+            runtime.shutdown();
+            drop(runtime);
+            Ok(())
+        }
+        RunMode::Stdio => run_stdio(&directory, &mut interrupt, &mut terminate).await,
+    }
+}
+
+async fn run_stdio(
+    directory: &Path,
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+) -> Result<(), Error> {
     let (messages, receiver) = mpsc::sync_channel(256);
     let (failed, mut failure) = watch::channel(false);
     let output = Output {
@@ -164,30 +282,11 @@ async fn run(directory: PathBuf) -> Result<(), Error> {
             }
             let _sent = finished.send(result);
         })?;
-    let mut deps = CoreDeps::system(ToolPaths::resolve(), directory.join("worktrees"));
-    let executable = std::env::current_exe()?.to_string_lossy().into_owned();
-    deps.signals = Some(AgentSignals {
-        socket: database.with_extension("control.sock"),
-        // Command trigger sources name this engine's directory, so the
-        // command reaches it rather than a desktop app.
-        hook: vec![
-            executable.clone(),
-            "--data-dir".to_owned(),
-            directory.to_string_lossy().into_owned(),
-        ],
-        forwarder: executable,
-    });
     let notifications = output.clone();
-    deps.on_change = Some(ChangeNotifier(Arc::new(move || {
+    let on_change = Some(ChangeNotifier(Arc::new(move || {
         let _sent = notifications.send(json!({"event":"changed"}));
     })));
-    let mut runtime = Runtime::start_in_data_dir(&database, deps, 0)?;
-    if let Some(error) = runtime.webhook_error() {
-        tracing::error!(%error, "could not open the HTTP trigger port");
-    }
-    if let Some(error) = runtime.remote_host_error() {
-        tracing::error!(%error, "could not start the remote access listener");
-    }
+    let (database, mut runtime, admin) = start_engine(directory, on_change)?;
     let (input, requests) = input_channel::channel(1);
     // This thread owns no engine state. A signal can stop the engine even
     // when the client leaves stdin open without completing its next line.
@@ -200,7 +299,11 @@ async fn run(directory: PathBuf) -> Result<(), Error> {
                 }
             }
         })?;
-    output.send(json!({"event":"ready","database":database}))?;
+    output.send(json!({
+        "event": "ready",
+        "database": database,
+        "remoteHost": runtime.core().remote_host_status(),
+    }))?;
     let mut active_request = None;
     let result = tokio::select! {
         result = serve(Arc::clone(runtime.core()), requests, output.clone(), &mut active_request) => result.map(|()| true),
@@ -208,6 +311,7 @@ async fn run(directory: PathBuf) -> Result<(), Error> {
         _ = terminate.recv() => Ok(false),
         _ = failure.changed() => Err(io::Error::other("Headless output closed or the client could not keep up.").into()),
     };
+    drop(admin);
     runtime.shutdown();
     if let Some(request) = active_request {
         let _finished = request.await?;

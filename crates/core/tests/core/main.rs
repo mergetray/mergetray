@@ -51,6 +51,7 @@ mod pull_request_tasks;
 mod pulls;
 mod reading;
 mod remote_access;
+mod remote_cli;
 mod remote_client;
 mod remote_host;
 mod repositories;

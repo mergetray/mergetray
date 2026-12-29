@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -447,6 +447,13 @@ impl ConnectionControl {
     }
 }
 
+#[derive(Debug, Default)]
+struct ReconcileState {
+    config_version: u64,
+    reconciled_version: u64,
+    manager_running: bool,
+}
+
 /// Core-owned hub for pushing notices to remote connections, kicking revoked
 /// devices, and waking the host listener reconciler on config changes.
 #[derive(Debug, Default)]
@@ -454,6 +461,8 @@ pub(crate) struct RemoteHostHub {
     connections: Mutex<HashMap<u64, Arc<ConnectionControl>>>,
     config_signal: RunnerSignal,
     hosts_signal: RunnerSignal,
+    reconcile: Mutex<ReconcileState>,
+    reconcile_wake: Condvar,
 }
 
 impl RemoteHostHub {
@@ -529,7 +538,50 @@ impl RemoteHostHub {
     }
 
     pub(crate) fn notify_config_changed(&self) {
+        if let Ok(mut state) = self.reconcile.lock() {
+            state.config_version = state.config_version.saturating_add(1);
+        }
         self.config_signal.notify();
+    }
+
+    pub(crate) fn config_version(&self) -> u64 {
+        self.reconcile
+            .lock()
+            .map_or(0, |state| state.config_version)
+    }
+
+    pub(crate) fn set_host_manager_running(&self, running: bool) {
+        if let Ok(mut state) = self.reconcile.lock() {
+            state.manager_running = running;
+            self.reconcile_wake.notify_all();
+        }
+    }
+
+    pub(crate) fn mark_reconciled(&self, version: u64) {
+        if let Ok(mut state) = self.reconcile.lock() {
+            state.reconciled_version = state.reconciled_version.max(version);
+            self.reconcile_wake.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for [`crate::remote::RemoteHostManager`] to
+    /// complete a reconcile pass that covers `expected_version`. Returns
+    /// immediately if no manager is running.
+    pub(crate) fn wait_for_reconcile(&self, expected_version: u64, timeout: Duration) -> bool {
+        let Ok(state) = self.reconcile.lock() else {
+            return false;
+        };
+        if state.reconciled_version >= expected_version {
+            return true;
+        }
+        if !state.manager_running {
+            return false;
+        }
+        self.reconcile_wake
+            .wait_timeout_while(state, timeout, |current| {
+                current.manager_running && current.reconciled_version < expected_version
+            })
+            .is_ok_and(|(current, _)| current.reconciled_version >= expected_version)
     }
 
     pub(crate) fn wait_for_config_change(&self, timeout: Duration) {
@@ -791,5 +843,40 @@ mod tests {
         }
         assert!(exited);
         assert_eq!(received, output);
+    }
+
+    #[test]
+    fn reconcile_wait_tracks_config_versions_and_stops_when_manager_exits() {
+        let hub = Arc::new(RemoteHostHub::default());
+        assert_eq!(hub.config_version(), 0);
+        // When no manager is running, waiting returns false right away.
+        assert!(!hub.wait_for_reconcile(1, Duration::from_secs(5)));
+
+        hub.set_host_manager_running(true);
+        hub.notify_config_changed();
+        let expected = hub.config_version();
+        assert_eq!(expected, 1);
+
+        let worker = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker.mark_reconciled(expected);
+        });
+        assert!(hub.wait_for_reconcile(expected, Duration::from_secs(2)));
+        handle.join().unwrap();
+
+        // Already-reconciled version returns immediately.
+        assert!(hub.wait_for_reconcile(expected, Duration::from_millis(10)));
+
+        // If the manager stops while a newer version is pending, waiters wake immediately.
+        hub.notify_config_changed();
+        let next = hub.config_version();
+        let stopper = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            stopper.set_host_manager_running(false);
+        });
+        assert!(!hub.wait_for_reconcile(next, Duration::from_secs(2)));
+        handle.join().unwrap();
     }
 }

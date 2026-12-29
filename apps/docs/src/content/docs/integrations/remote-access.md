@@ -9,8 +9,8 @@ Remote access lets you open a stream that lives on another Mac and work in it fr
 
 ## What you need
 
-- MergeTray running on both Macs with the same app version. If the versions differ, the connection is refused until both Macs match.
-- [Tailscale](https://tailscale.com) installed and signed in on the host Mac (required so the host listener can bind to its Tailscale IP). Installing Tailscale on the client Mac enables automatic peer discovery and encrypted transport; clients without Tailscale can still pair by `host:port` over an SSH tunnel or another VPN.
+- MergeTray running on both computers with the same app version — either the desktop app or `mergetray-headless` on the host. If the versions differ, the connection is refused until both match.
+- [Tailscale](https://tailscale.com) installed and signed in on the host (required so the host listener can bind to its Tailscale IP). Installing Tailscale on the client Mac enables automatic peer discovery and encrypted transport; clients without Tailscale can still pair by `host:port` over an SSH tunnel or another VPN.
 
 MergeTray uses your installed `tailscale` CLI and never bundles it.
 
@@ -32,6 +32,85 @@ Once paired, the host appears under **Connected computers** with its live status
 
 On the host Mac, paired clients appear under **Paired computers**. Choose **Revoke** to disconnect a computer immediately and delete its token. You’ll need a new pairing code to connect it again.
 
+## Run an always-on headless host
+
+On a Mac Mini, Mac Studio, or headless box, you can run `mergetray-headless` in the background instead of keeping the desktop app open. Build the release binary from a source checkout matching your client Mac’s MergeTray version (see [Run the headless engine](/docs/integrations/run-the-headless-engine/)).
+
+1. Enable remote access for a short data directory path (Unix sockets on macOS have a 103-byte path limit):
+
+   ```sh
+   mergetray-headless --data-dir "$HOME/.mergetray-host" remote enable
+   ```
+
+   Pass `--port <port>` if you need a port other than `47323`.
+
+2. Start the engine in `serve` mode (ignores stdin EOF and runs until `SIGINT` or `SIGTERM`):
+
+   ```sh
+   mergetray-headless --data-dir "$HOME/.mergetray-host" serve
+   ```
+
+   Startup logs go to standard error and report the Tailscale bind address or any listener error. If Tailscale isn’t ready yet at boot, the engine logs the error and retries in the background until Tailscale comes up.
+
+3. Confirm the listener is up and generate a one-time pairing code:
+
+   ```sh
+   mergetray-headless --data-dir "$HOME/.mergetray-host" remote status
+   mergetray-headless --data-dir "$HOME/.mergetray-host" remote pair
+   ```
+
+   Enter that code on your client Mac under **Settings → Remote access**.
+
+Use the remaining `remote` commands from any terminal on the host to manage access while the service runs (or while stopped):
+
+```sh
+mergetray-headless --data-dir "$HOME/.mergetray-host" remote devices
+mergetray-headless --data-dir "$HOME/.mergetray-host" remote revoke <device-id>
+mergetray-headless --data-dir "$HOME/.mergetray-host" remote pair --cancel
+mergetray-headless --data-dir "$HOME/.mergetray-host" remote disable
+```
+
+### Run on macOS with `launchd`
+
+Create `~/Library/LaunchAgents/com.mergetray.headless.plist` (replace `/Users/you` with your home path and point `ProgramArguments` at your built `mergetray-headless` binary):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mergetray.headless</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/.local/bin/mergetray-headless</string>
+    <string>--data-dir</string>
+    <string>/Users/you/.mergetray-host</string>
+    <string>serve</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/you/Library/Logs/mergetray-headless.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/you/Library/Logs/mergetray-headless.err.log</string>
+</dict>
+</plist>
+```
+
+Load, check, and stop the LaunchAgent with `launchctl`:
+
+```sh
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.mergetray.headless.plist
+mergetray-headless --data-dir "$HOME/.mergetray-host" remote status
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.mergetray.headless.plist
+```
+
+Check `~/Library/Logs/mergetray-headless.err.log` for startup logs, Tailscale bind addresses, and listener errors. On an always-on Mac, keep Tailscale signed in and prevent automatic system sleep in **System Settings → Energy** so remote sessions stay reachable.
+
 ## Work in remote streams
 
 - **Woven sidebar and inbox:** Streams from connected Macs appear alongside your local streams. The same GitHub repository (`owner/repo`) registered on two Macs weaves into one group, and streams on another Mac show a device label.
@@ -48,4 +127,4 @@ Only streams cross machines. Settings, workflows, triggers, search, metrics, wor
 
 - **Local-only path actions:** **Open in Finder** and clickable local file links in session output are hidden on remote streams because those files live on the host Mac. Copying a worktree’s path still works.
 - **Design previews:** Web previews (`localhost`) and iOS Simulator previews run on the host Mac and aren’t available on remote streams yet. [Design](/docs/code/build-previews/)
-- **Host must be open:** MergeTray must be open on the host Mac while you work remotely.
+- **Host engine must be running:** Keep either the MergeTray desktop app open or `mergetray-headless serve` running on the host computer while you work remotely.

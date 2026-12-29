@@ -176,15 +176,7 @@ impl Runtime {
         webhook_port: u16,
         timing: Timing,
     ) -> Result<Self, CoreError> {
-        if let Some(parent) = database.parent() {
-            crate::fs_security::ensure_private_dir(parent)?;
-        }
-        let owner = crate::db::claim_ownership(
-            &database.with_file_name(".mergetray-engine"),
-            timing.ownership_wait,
-        )?;
-        let mut core = Core::open(database, deps)?;
-        core.directory_owner = Some(owner);
+        let core = Core::open_in_data_dir_timed(database, deps, timing.ownership_wait)?;
         Self::start_core(database, core, webhook_port, timing)
     }
 

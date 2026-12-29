@@ -1,5 +1,6 @@
 //! Remote access wire protocol, host WebSocket server, and client connection manager.
 
+pub mod cli;
 pub mod client;
 pub mod host;
 pub(crate) mod hub;
