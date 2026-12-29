@@ -176,8 +176,13 @@ const HOME_TOOLCHAINS: &[&str] = &[
     ".config/git",
 ];
 
-/// Credentials inside those toolchains, which stay unreadable.
-const HOME_SECRETS: &[&str] = &[".cargo/credentials", ".cargo/credentials.toml"];
+/// Credentials inside those toolchains, which stay unreadable. The last is
+/// where Git's `store` helper can save passwords.
+const HOME_SECRETS: &[&str] = &[
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".config/git/credentials",
+];
 
 /// What any process needs to start, find users, and use a terminal. Other
 /// services stay out of reach: `open`, Apple events, and the like run their
@@ -280,6 +285,13 @@ impl Sandbox {
             cargo_locks.extend(CARGO_LOCKS.iter().map(|file| own.join(file)));
             session_cargo = Some(own);
         }
+        // The sandbox matches real paths, so a link's own name doesn't cover
+        // the file it leads to.
+        let targets: Vec<PathBuf> = secrets
+            .iter()
+            .filter_map(|file| file.canonicalize().ok())
+            .collect();
+        secrets.extend(targets);
         let mut profile = BASE.to_owned();
         rule(&mut profile, "deny file-read*", "subpath", &hidden)?;
         rule(&mut profile, "allow file-read*", "subpath", &readable)?;
@@ -1244,6 +1256,35 @@ mod tests {
             assert!(!output.success, "read {}", secret.display());
             assert!(output.stdout.is_empty());
         }
+    }
+
+    /// Dotfile setups link credentials to a file under another name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn commands_cannot_read_saved_logins_by_any_name() {
+        let fixture = fixture();
+        let cargo = fixture.home.join(".cargo");
+        let login = cargo.join("credentials.toml");
+        std::fs::rename(&login, cargo.join("my-login")).unwrap();
+        std::os::unix::fs::symlink("my-login", &login).unwrap();
+        let git = fixture.home.join(".config").join("git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("ignore"), "target").unwrap();
+        std::fs::write(git.join("my-git-login"), "token").unwrap();
+        std::os::unix::fs::symlink("my-git-login", git.join("credentials")).unwrap();
+        for secret in [
+            login.display().to_string(),
+            cargo.join("my-login").display().to_string(),
+            "$CARGO_HOME/my-login".to_owned(),
+            git.join("credentials").display().to_string(),
+            git.join("my-git-login").display().to_string(),
+        ] {
+            let output = run(&fixture, &format!("cat \"{secret}\""));
+            assert!(!output.success, "read {secret}");
+            assert!(output.stdout.is_empty(), "{secret}: {output:?}");
+        }
+        let settings = run(&fixture, &format!("cat '{}'", git.join("ignore").display()));
+        assert_eq!(settings.stdout, "target", "{settings:?}");
     }
 
     #[cfg(target_os = "macos")]

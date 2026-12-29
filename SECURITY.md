@@ -133,7 +133,8 @@ decline escalation prompts, but OS-level confinement varies by provider:
   sandbox. It can read the system, the worktree, the repository's Git folder,
   and toolchains under the home folder (Cargo, rustup, Node version managers,
   `PATH` folders), but not the rest of the home folder (credentials such as
-  `~/.ssh` and `~/.cargo/credentials.toml`) or the shared temporary folders.
+  `~/.ssh`, `~/.cargo/credentials.toml` and `~/.config/git/credentials`, also
+  under the name of the file they link to) or the shared temporary folders.
   Environment variables that look like secrets (names such as `*_TOKEN`,
   `*_KEY`, `*SECRET*`, or `*PASSWORD*`, and URLs holding a password) are dropped
   before the sandbox starts. This goes by name: a secret under an ordinary
