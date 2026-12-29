@@ -82,3 +82,31 @@ export async function fetchReleaseNotes(repository, token, base, head) {
   }
   return lines.join("\n").trim() || "- Rebuilt without code changes.";
 }
+
+// Collect publication timestamps for published GitHub Releases (`vX.Y.Z`).
+// Returns an empty map when the repository has no releases endpoint (HTTP 404).
+export async function fetchReleaseDates(repository, token) {
+  const headers = githubHeaders(token);
+  const dates = new Map();
+  let url = `${GITHUB_API_ORIGIN}/repos/${repository}/releases?per_page=100`;
+  while (url) {
+    const response = await fetch(url, { headers });
+    if (response.status === 404) return dates;
+    if (!response.ok)
+      throw new Error(`Release lookup failed: ${response.status}`);
+    const page = await response.json();
+    for (const release of page) {
+      if (release.draft || release.prerelease || !release.published_at)
+        continue;
+      const version =
+        typeof release.tag_name === "string" && release.tag_name.startsWith("v")
+          ? release.tag_name.slice(1)
+          : null;
+      if (version && !dates.has(version)) {
+        dates.set(version, release.published_at);
+      }
+    }
+    url = nextPageUrl(response.headers.get("link"));
+  }
+  return dates;
+}

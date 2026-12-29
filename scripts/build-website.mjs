@@ -11,8 +11,12 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fetchReleaseNotes, findUpdateBuild } from "./update-build.mjs";
-import { publishUpdate } from "./publish-update.mjs";
+import {
+  fetchReleaseDates,
+  fetchReleaseNotes,
+  findUpdateBuild,
+} from "./update-build.mjs";
+import { publishUpdate, undatedVersions } from "./publish-update.mjs";
 
 const ANALYTICS_SNIPPET = `<script type="module">
   if (location.hostname === "mergetray.com") {
@@ -202,12 +206,17 @@ export async function buildWebsite({
               run.head_sha,
             );
           }
+          const releaseDates =
+            previous && undatedVersions(previous.notes).length > 0
+              ? await fetchReleaseDates(repository, token)
+              : null;
           await publishUpdate(
             directory,
             fileURLToPath(new URL("updates/", output)),
             run,
             previous,
             notes,
+            releaseDates,
           );
         } finally {
           await rm(directory, { recursive: true, force: true });
