@@ -1,4 +1,4 @@
-/** GitHub-style emoji shortcodes the context doc turns into emoji: `:rocket:` → 🚀. */
+/** GitHub-style emoji shortcodes that text fields and the context doc turn into emoji: `:rocket:` → 🚀. */
 export const EMOJI: Readonly<Record<string, string>> = {
   smile: "😄",
   smiley: "😃",
@@ -282,3 +282,47 @@ export const EMOJI: Readonly<Record<string, string>> = {
   ship_it: "🚢",
   shipit: "🐿️",
 };
+
+/** The emoji for a shortcode name, accepting hyphens for underscores (`see-no-evil`). */
+export function emojiFor(name: string): string | undefined {
+  if (Object.hasOwn(EMOJI, name)) return EMOJI[name];
+  const underscored = name.replace(/(?<=.)-/g, "_");
+  return Object.hasOwn(EMOJI, underscored) ? EMOJI[underscored] : undefined;
+}
+
+/**
+ * The text with the `:shortcode:` that ends at `caret` replaced by its emoji,
+ * and the caret after the emoji; null when there's no known shortcode there.
+ * The shortcode has to start a word, so `key:100:` stays as typed.
+ */
+export function expandShortcode(
+  value: string,
+  caret: number,
+): { value: string; caret: number } | null {
+  const before = value.slice(0, caret);
+  const match = /(?:^|[^\p{L}\p{N}_:])(:([a-z0-9_+-]+):)$/u.exec(before);
+  const shortcode = match?.[1];
+  const emoji = emojiFor(match?.[2] ?? "");
+  if (shortcode === undefined || emoji === undefined) return null;
+  const start = caret - shortcode.length;
+  return { value: value.slice(0, start) + emoji + value.slice(caret), caret: start + emoji.length };
+}
+
+/**
+ * After a typed `:`, turns the shortcode it closes into its emoji in place.
+ * Runs before React's change handler, which then reads the expanded value.
+ */
+export function expandTypedShortcode(
+  field: HTMLInputElement | HTMLTextAreaElement,
+  event: Event,
+): void {
+  if (!(event instanceof InputEvent) || event.isComposing) return;
+  if (event.inputType !== "insertText" || event.data !== ":") return;
+  const caret = field.selectionStart;
+  if (caret === null || caret !== field.selectionEnd) return;
+  const expanded = expandShortcode(field.value, caret);
+  if (!expanded) return;
+  // setRangeText, not the value setter, so React still sees this as the user's change.
+  field.setRangeText(expanded.value, 0, field.value.length);
+  field.setSelectionRange(expanded.caret, expanded.caret);
+}

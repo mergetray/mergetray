@@ -135,3 +135,13 @@ describe("raw HTML", () => {
     expect(plainText(read?.html ?? "")).toBe("<div> wraps it");
   });
 });
+
+describe("emoji shortcodes", () => {
+  it("reads hyphenated names as underscores", () => {
+    expect(markdownToHtmlInline("ok :see-no-evil: :100:")).toBe("ok 🙈 💯");
+  });
+
+  it("escapes a literal hyphenated shortcode so it reads back as text", () => {
+    expect(htmlToMarkdownInline("say :see-no-evil:")).toBe("say \\:see-no-evil:");
+  });
+});

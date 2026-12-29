@@ -1,6 +1,7 @@
 import { Input } from "@headlessui/react";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 
+import { expandTypedShortcode } from "../lib/emoji";
 import { useFieldState } from "./Field";
 
 type TextInputSize = "micro" | "compact" | "standard" | "large";
@@ -121,6 +122,10 @@ export function TextInput({
         ref={ref ?? null}
         type={type}
         value={value}
+        onInput={(event) => {
+          if (!mono && !noAutoCorrect && (type === "text" || type === "search"))
+            expandTypedShortcode(event.currentTarget, event.nativeEvent);
+        }}
         onChange={(event) => {
           onChange(event.target.value);
         }}
