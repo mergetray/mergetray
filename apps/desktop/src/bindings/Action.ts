@@ -15,6 +15,7 @@ import type { ContextEdit } from "./ContextEdit";
 import type { ContextProposalId } from "./ContextProposalId";
 import type { DeviceId } from "./DeviceId";
 import type { EnvironmentId } from "./EnvironmentId";
+import type { EventWatchFilter } from "./EventWatchFilter";
 import type { ExecutionPolicy } from "./ExecutionPolicy";
 import type { Involvement } from "./Involvement";
 import type { LinkId } from "./LinkId";
@@ -137,7 +138,7 @@ effort: string | null,
  * Said aloud to Dingus: the core adds the voice note for him and keeps
  * his spoken line out of the chat. Only a person talking to Dingus sets it.
  */
-spoken?: boolean, } | { "type": "retry_session", approvalLevel?: ApprovalLevel, sessionId: SessionId, model: string | null, effort: string | null, } | { "type": "suggest_session_follow_up", sessionId: SessionId, turnId: string, } | { "type": "cancel_refill_resume", sessionId: SessionId, } | { "type": "resume_after_refill", sessionId: SessionId, } | { "type": "steer_session", sessionId: SessionId, text: string, files: Array<string>, 
+spoken?: boolean, } | { "type": "retry_session", approvalLevel?: ApprovalLevel, sessionId: SessionId, model: string | null, effort: string | null, } | { "type": "suggest_session_follow_up", sessionId: SessionId, turnId: string, } | { "type": "cancel_refill_resume", sessionId: SessionId, } | { "type": "resume_after_refill", sessionId: SessionId, } | { "type": "watch_events", sessionId: SessionId, filter: EventWatchFilter, after: number | null, } | { "type": "cancel_event_watch", sessionId: SessionId, } | { "type": "fire_event_watch", sessionId: SessionId, } | { "type": "steer_session", sessionId: SessionId, text: string, files: Array<string>, 
 /**
  * Said aloud to Dingus: the core adds the voice note for him and keeps
  * his spoken line out of the chat. Only a person talking to Dingus sets it.

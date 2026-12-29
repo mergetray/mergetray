@@ -292,7 +292,14 @@ impl Core {
     pub(crate) fn send_queued_session_messages(&self) -> Result<(), CoreError> {
         let ready = {
             let conn = self.lock()?;
-            store::sessions_with_queued_messages(&conn)?
+            let now = self.now();
+            let mut ready = Vec::new();
+            for session_id in store::sessions_with_queued_messages(&conn)? {
+                if !super::watches::holds_next_message(&conn, session_id, now)? {
+                    ready.push(session_id);
+                }
+            }
+            ready
         };
         for session_id in ready {
             if let Err(error) = self.dispatch(
@@ -1177,6 +1184,9 @@ impl Core {
                 ));
             }
             let now = self.now();
+            // Now, not when it stops: the turn can finish first.
+            let _cancelled =
+                super::watches::cancel(&tx, &session, "The session was interrupted.", None, now)?;
             for approval_id in store::expire_pending_approvals(&tx, session_id, now, false)? {
                 db::insert_event(
                     &tx,
@@ -1638,6 +1648,13 @@ impl Core {
             session.ended_at = Some(self.now());
             session.updated_at = self.now();
             store::save_session_marks(tx, &session)?;
+            let _cancelled = super::watches::cancel(
+                tx,
+                &session,
+                "The session was ended.",
+                Some(id),
+                self.now(),
+            )?;
             db::insert_event(
                 tx,
                 &self.event(

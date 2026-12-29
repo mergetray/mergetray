@@ -27,6 +27,8 @@ pub(crate) mod runtime;
 pub(crate) mod sandbox;
 pub(crate) mod store;
 pub(crate) mod usage;
+pub(crate) mod watches;
+pub use watches::{EventWatch, EventWatchFilter, EventWatchStatus};
 mod worktree_diff;
 pub use mergetray_protocols::{diffs, processes, tools};
 pub(crate) use worktree_diff::working_tree;

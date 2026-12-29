@@ -48,6 +48,7 @@ import type { SessionTurn } from "../bindings/SessionTurn";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { SessionState } from "../bindings/SessionState";
 import { plainText } from "../lib/markdown";
+import { isWakeMessage, watchedTargets } from "../lib/eventWatch";
 import { absoluteDate, relativeTime, shortDate, startsNewSitting } from "../lib/format";
 import { readStored, writeStored } from "../lib/storage";
 import { useToday } from "../lib/useToday";
@@ -893,6 +894,7 @@ function SessionContent({
   if (detail.isPending) return <p className="text-[var(--text-muted)]">Loading…</p>;
   if (detail.isError) return <ErrorNotice error={apiErrorOf(detail.error)} />;
 
+  const { eventWatch } = detail.data;
   const { session } = detail.data.summary;
   const agent = SESSION_PROVIDERS[session.provider].name;
   const active = isActive(session.state);
@@ -1076,6 +1078,24 @@ function SessionContent({
                 Cancel automatic resume
               </Button>
             </div>
+          )}
+          {session.state === "idle" && eventWatch?.status === "armed" && (
+            <div role="status">
+              <p>Waiting for {watchedTargets(eventWatch.filter)}.</p>
+              <Button
+                variant="outline"
+                size="compact"
+                disabled={dispatch.isPending}
+                onClick={() => {
+                  dispatch.mutate({ type: "cancel_event_watch", sessionId });
+                }}
+              >
+                Cancel
+              </Button>
+            </div>
+          )}
+          {session.state === "idle" && eventWatch?.status === "stopped" && (
+            <p role="status">{eventWatch.reason}</p>
           )}
           {starting === null &&
             session.stateDetail !== null &&
@@ -2555,7 +2575,7 @@ const TranscriptItem = memo(function TranscriptItem({
     case "user_message":
       return (
         <div className="message message-user">
-          <span className="message-author">You</span>
+          <span className="message-author">{isWakeMessage(item.text) ? "MergeTray" : "You"}</span>
           <div className="prompt-content">
             <Prose text={item.text} />
             <CopyMessage text={item.text} prompt />

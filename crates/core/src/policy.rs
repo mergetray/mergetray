@@ -37,6 +37,7 @@ enum AgentScope {
     ReviewStream(StreamId),
     ReviewComment(ReviewCommentId),
     ReviewSession(SessionId),
+    OwnSession(SessionId),
     WorkflowMemory(SessionId),
     StartBuilding(StreamId),
     Preview,
@@ -283,10 +284,22 @@ impl Action {
             | Action::ExpireWorkflow { .. }
             | Action::ExpireWorkflowRun { .. }
             | Action::AdvanceWorkflowRun { .. }
-            | Action::ResumeAfterRefill { .. } => Policy {
+            | Action::ResumeAfterRefill { .. }
+            | Action::FireEventWatch { .. } => Policy {
                 automation: true,
                 denial: "Only the automation runner can take this action.",
                 human: false,
+                ..HUMAN
+            },
+            Action::WatchEvents { session_id, .. } => Policy {
+                agent: AgentScope::OwnSession(*session_id),
+                human: false,
+                wakes_runner: true,
+                denial: "Only an agent can watch events, for its own session.",
+                ..HUMAN
+            },
+            Action::CancelEventWatch { session_id } => Policy {
+                agent: AgentScope::OwnSession(*session_id),
                 ..HUMAN
             },
             Action::SendQueuedMessage { .. } => Policy {
@@ -659,9 +672,9 @@ impl Core {
             AgentScope::ReviewComment(comment_id) => {
                 self.allow_agent_review_comment(session.stream_id, comment_id, action)?
             }
-            AgentScope::ReviewSession(target) | AgentScope::WorkflowMemory(target) => {
-                target == session_id
-            }
+            AgentScope::ReviewSession(target)
+            | AgentScope::OwnSession(target)
+            | AgentScope::WorkflowMemory(target) => target == session_id,
             AgentScope::Preview => self.allows_agent_preview(&session, action)?,
         })
     }

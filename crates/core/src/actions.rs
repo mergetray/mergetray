@@ -796,6 +796,23 @@ pub enum Action {
     ResumeAfterRefill {
         session_id: SessionId,
     },
+    /// Wake an agent's own session once, when something it names changes after
+    /// `after` (by default, from now on). Replaces the watch it had.
+    WatchEvents {
+        session_id: SessionId,
+        filter: crate::sessions::EventWatchFilter,
+        #[ts(type = "number | null")]
+        after: Option<i64>,
+    },
+    /// Stop waiting for what a session is watching.
+    CancelEventWatch {
+        session_id: SessionId,
+    },
+    /// Queue the message that wakes a session, or end a watch that can't
+    /// fire. Runner only.
+    FireEventWatch {
+        session_id: SessionId,
+    },
     /// Add a message to the current agent turn while it is working.
     SteerSession {
         session_id: SessionId,
@@ -1528,6 +1545,9 @@ impl Action {
             | Self::SuggestSessionFollowUp { .. }
             | Self::CancelRefillResume { .. }
             | Self::ResumeAfterRefill { .. }
+            | Self::WatchEvents { .. }
+            | Self::CancelEventWatch { .. }
+            | Self::FireEventWatch { .. }
             | Self::SteerSession { .. }
             | Self::QueueSessionMessage { .. }
             | Self::CancelQueuedMessage { .. }

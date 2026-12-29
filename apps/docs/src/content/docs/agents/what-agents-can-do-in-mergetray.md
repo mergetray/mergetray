@@ -62,6 +62,8 @@ Click the mic in his chat to start a hands-free conversation; a chime plays as t
 
 Coordinating agents can launch approved routines and stream workflows, check run status and pending human review gates, retry failed or stopped steps, and cancel runs without bypassing human review decisions or **Full access** restrictions. They can also follow MergeTray's event feed (`list_events`) and wait for completed turns, failures, approval requests, workflow transitions, and PR changes (`wait_for_events`) without polling loops.
 
+An agent can also end its turn and have MergeTray wake it once, with one message, when something happens in the sessions, streams, or workflow runs it names (`watch_events`). Until then its session says what it's waiting for, with **Cancel**, and its stream shows **Waiting**. Stopping or ending the session, or closing its stream, cancels the wait; a snooze holds the wakeup until it ends. After 10 wakeups in a row without a message from you, MergeTray stops and says so in the session. Waking an agent never answers an approval or question for you.
+
 ## Keep the brief current
 
 > Read this stream’s context and open comments. Add the confirmed reproduction steps under “Approach”. Reply to the question about expired logins with the evidence and leave it open if we’re still unsure.

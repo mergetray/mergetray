@@ -179,3 +179,8 @@ next, and only **Build it** is offered. Planning has started once a stream has a
 title, context or a session; before that `RuleId::NoIntent` offers nothing and the
 session composer asks for the stream's type. There's no Plan button: the composer
 starts planning.
+
+While a stream's latest session is idle with an armed event watch, the stream waits
+on that other work: `RuleId::SessionWatching` ("Waiting for other work", Waiting)
+replaces "Review the result", Planning and the steps for local changes. An approval, a question or a failed
+session still wins.

@@ -138,6 +138,12 @@ export function eventLabel(payload: EventPayload): string {
         : `Brought back a comment on PR #${String(payload.number)}`;
     case "session_ended":
       return "Session ended";
+    case "session_watch_started":
+      return "Session is waiting for other work";
+    case "session_watch_fired":
+      return `Woke the session after ${String(payload.events)} ${payload.events === 1 ? "event" : "events"}`;
+    case "session_watch_ended":
+      return `Session stopped waiting: ${payload.reason}`;
     case "session_reopened":
       return "Session reopened";
     case "terminal_exited":

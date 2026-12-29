@@ -33,6 +33,7 @@ mod streams;
 mod workflow_runs;
 
 pub(crate) use catalog::SessionToolScope;
+pub(crate) use events::{TargetState, latest_sequence, watch_targets, watched_events};
 
 /// A tool call's limit. Only the user's own processes reach this socket.
 const MAX_TOOL_REQUEST: usize = 64 * 1024;

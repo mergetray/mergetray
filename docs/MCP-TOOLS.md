@@ -428,6 +428,24 @@ Read MergeTray's recorded event feed in strictly increasing sequence order (comp
 
 Wait for matching MergeTray events after a sequence cursor using bounded event-driven long polling (no busy-polling). Returns immediately if matching events already exist after cursor, wakes as soon as a matching event commits (completed turns, failures, approval requests, workflow transitions, PR changes), or returns timedOut: true with the advanced cursor after timeoutSeconds (max 30s).
 
+### `watch_events`
+
+**Ordinary** · `(after?, kinds?, runIds?, sessionIds?, streamIds?)`
+
+Have MergeTray wake this session once, with one message, when something happens in the sessions, streams, or workflow runs you name (20 at most in total). End your turn after calling it. Returns each target's current state, so check whether the work already finished, and a cursor to continue from. A session has one watch: a new one replaces it. Being interrupted, ending, or closing the stream cancels it, a snooze holds the wakeup, and after 10 wakeups in a row without a message from a person MergeTray stops waking the session. Not available while running a workflow step.
+
+### `list_event_watches`
+
+**Ordinary** · read-only · `()`
+
+Read this session's event watch: what it waits for, its status, and why it ended if it was cancelled or stopped.
+
+### `cancel_event_watch`
+
+**Ordinary** · `()`
+
+Cancel this session's event watch, including a wakeup that hasn't been sent yet.
+
 ## [History](../crates/core/src/external_actions/history.json)
 
 ### `list_stream_sessions`

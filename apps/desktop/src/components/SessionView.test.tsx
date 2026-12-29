@@ -58,6 +58,7 @@ vi.mock("./SessionComposer", () => ({
 
 const detail: SessionDetail = {
   refillResumeAt: null,
+  eventWatch: null,
   readSources: [],
   unreadSources: [],
   terminal: null,
@@ -188,6 +189,7 @@ afterEach(async () => {
   detail.approvals = [];
   detail.queuedMessages = [];
   detail.suggestion = null;
+  detail.eventWatch = null;
   detail.commands = { kind: "available" };
   detail.summary.session.provider = "codex";
   detail.summary.session.state = "working";
@@ -243,6 +245,63 @@ it("batches live text until the next frame and drops buffered text on completion
   });
   await update(() => frame?.(32));
   expect(streaming()).toBeNull();
+});
+
+it("says what an idle session waits for, and cancels it", async () => {
+  const remount = async () => {
+    await update(() => {
+      root.unmount();
+    });
+    await mountSession();
+  };
+  const watch = {
+    filter: { sessionIds: ["a", "b"], streamIds: ["c"], runIds: [], kinds: null },
+    cursor: 1,
+    status: "armed",
+    reason: null,
+    wakeups: 0,
+  } as const;
+  detail.eventWatch = {
+    ...watch,
+    filter: { ...watch.filter, sessionIds: ["a", "b"], streamIds: ["c"], runIds: [] },
+  };
+  await remount();
+  expect(host.textContent).not.toContain("Waiting for");
+
+  detail.summary.session.state = "idle";
+  await remount();
+  expect(host.textContent).toContain("Waiting for 2 sessions and 1 stream");
+  const cancel = [...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
+  await update(() => cancel?.click());
+  expect(mutate).toHaveBeenCalledWith({ type: "cancel_event_watch", sessionId: "session" });
+
+  detail.eventWatch = {
+    ...detail.eventWatch,
+    status: "stopped",
+    reason: "Stopped after 10 wakeups.",
+  };
+  await remount();
+  expect(host.textContent).toContain("Stopped after 10 wakeups.");
+  expect(host.textContent).not.toContain("Waiting for");
+});
+
+it("shows a wakeup as from MergeTray, not the person", async () => {
+  await update(() => {
+    root.unmount();
+  });
+  detail.turns = [
+    { turnId: "turn", status: "completed", startedAt: 1, completedAt: 2, error: null },
+  ];
+  detail.items = [
+    {
+      itemId: "wake",
+      turnId: "turn",
+      completedAt: 1,
+      item: { type: "user_message", text: "MergeTray: something you were watching happened." },
+    },
+  ];
+  await mountSession();
+  expect(host.querySelector(".message-user .message-author")?.textContent).toBe("MergeTray");
 });
 
 it("follows content growth until the reader scrolls up and resumes at the bottom", async () => {

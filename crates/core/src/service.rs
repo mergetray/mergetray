@@ -699,6 +699,15 @@ impl Core {
                 .and_then(|conn| db::load_stream(&conn, stream_id).ok().flatten())
                 .is_some_and(|stream| stream.attention != Attention::Done)
         });
+        let person_message = actor == Actor::Human
+            && matches!(
+                action,
+                Action::SendFollowUp { .. }
+                    | Action::SteerSession { .. }
+                    | Action::QueueSessionMessage { .. }
+                    | Action::RetrySession { .. }
+                    | Action::AnswerSessionQuestion { .. }
+            );
         let result = if !admitted {
             Err(CoreError::invalid(
                 "An update or another action is in progress. Try again when it finishes.",
@@ -721,6 +730,15 @@ impl Core {
         }
         if let (Ok(_), Some(stream_id)) = (&result, done) {
             self.after_close(actor, actor_device_id, stream_id, was_open);
+        }
+        if person_message
+            && let Ok(
+                ActionOutcome::SessionUpdated { session, .. }
+                | ActionOutcome::SessionMessageQueued { session, .. },
+            ) = &result
+            && let Err(error) = self.allow_wakeups(session.id)
+        {
+            tracing::warn!(%id, %error, "couldn't reset a session's wakeups");
         }
         if matches!(actor, Actor::Agent { .. })
             && matches!(
@@ -1334,6 +1352,13 @@ impl Core {
             }
             Action::CancelRefillResume { session_id } => self.cancel_refill_resume(id, session_id),
             Action::ResumeAfterRefill { session_id } => self.resume_after_refill(id, session_id),
+            Action::WatchEvents {
+                session_id,
+                filter,
+                after,
+            } => self.watch_events(id, session_id, &filter, after),
+            Action::CancelEventWatch { session_id } => self.cancel_event_watch(id, session_id),
+            Action::FireEventWatch { session_id } => self.fire_event_watch(id, session_id),
             Action::SteerSession {
                 session_id,
                 text,
@@ -3089,6 +3114,7 @@ impl Core {
             }
             if from != Attention::Done && attention == Attention::Done {
                 crate::workflows::attached::end_for_closed_stream(tx, Some(id), stream.id, now)?;
+                crate::sessions::watches::cancel_for_closed_stream(tx, stream.id, id, now)?;
             }
             if from == Attention::Done && attention != Attention::Done {
                 self.reopen_work_ancestors(tx, id, &stream)?;
