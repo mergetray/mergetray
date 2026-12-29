@@ -5,7 +5,7 @@ use mergetray_core::ids::SessionId;
 use mergetray_core::queries::SessionDetail;
 use mergetray_core::sessions::{
     ApprovalDecision, ApprovalKind, ApprovalStatus, ExecutionPolicy, Session, SessionItem,
-    SessionProvider, SessionState, TurnStatus,
+    SessionProvider, SessionState, TurnStatus, policy::SessionCommands,
 };
 
 use super::*;
@@ -90,6 +90,37 @@ fn transcript(detail: &SessionDetail) -> Vec<String> {
             SessionItem::Reasoning { summary } => Some(format!("thinking: {summary}")),
             _ => None,
         })
+        .collect()
+}
+
+/// Starts an automatic (`WorktreeOnly`) Claude Code session, as a workflow step would.
+fn start_automatic(h: &Harness, stream_id: StreamId, prompt: &str) -> Session {
+    match h
+        .dispatch(Action::StartSession {
+            approval_level: None,
+            execution_policy: ExecutionPolicy::WorktreeOnly,
+            provider: SessionProvider::ClaudeCode,
+            stream_id,
+            prompt: prompt.to_owned(),
+            spoken: false,
+            files: Vec::new(),
+            model: None,
+            effort: None,
+        })
+        .unwrap()
+    {
+        ActionOutcome::SessionStarted { session, .. } => *session,
+        other => panic!("unexpected outcome {other:?}"),
+    }
+}
+
+/// The tools Claude Code was told it has, from `--tools`.
+fn offered_tools(args: &[String]) -> Vec<String> {
+    let at = args.iter().position(|arg| arg == "--tools").unwrap();
+    args.get(at + 1)
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
         .collect()
 }
 
@@ -389,6 +420,57 @@ fn follow_ups_reuse_the_process_and_resume_after_it_stops() {
         (tokens.input, tokens.cached_input, tokens.output),
         (4000, 2400, 160)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_claude_sessions_run_commands_confined_to_their_worktree() {
+    let h = harness();
+    let (_fixture, stream) = headless_stream(&h, "Sandboxed commands");
+    let outside = h.worktrees.path().join("outside.txt");
+    let command = format!(
+        "touch inside.txt; echo \"$TMPDIR\" > tmpdir.txt; touch '{}'",
+        outside.display()
+    );
+    let session = start_automatic(&h, stream, &format!("ask {command}"));
+    let done = h.wait_for_turns(session.id, 1);
+    assert_eq!(done.commands, SessionCommands::Available);
+    // MergeTray answers for the step: nobody is asked.
+    assert!(done.approvals.is_empty());
+    assert!(offered_tools(&launches(&session)[0]).contains(&"Bash".to_owned()));
+    let worktree = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    assert!(worktree.join("inside.txt").exists());
+    assert!(!outside.exists());
+    // Commands get the session's own temporary folder, outside the worktree.
+    let tmpdir = std::fs::read_to_string(worktree.join("tmpdir.txt")).unwrap();
+    assert!(Path::new(tmpdir.trim()).is_dir(), "{tmpdir}");
+    assert!(!Path::new(tmpdir.trim()).starts_with(&worktree), "{tmpdir}");
+    // The transcript shows the command the agent ran, not the sandbox around it.
+    assert!(
+        transcript(&done).contains(&format!("command (completed): {command}")),
+        "{:?}",
+        transcript(&done)
+    );
+}
+
+#[test]
+fn automatic_claude_sessions_without_the_sandbox_say_up_front_they_cannot_run_commands() {
+    let h = harness_with_tools(|tools| tools.sandbox_exec = None);
+    let (_fixture, stream) = headless_stream(&h, "No sandbox");
+    let session = start_automatic(&h, stream, "ask touch ran.txt");
+    let SessionCommands::Unavailable { reason } = h.headless(session.id).commands else {
+        panic!("expected no commands");
+    };
+    assert!(reason.contains("Claude Code"), "{reason}");
+    let done = h.wait_for_turns(session.id, 1);
+    assert!(done.approvals.is_empty());
+    assert!(!offered_tools(&launches(&session)[0]).contains(&"Bash".to_owned()));
+    let worktree = PathBuf::from(h.detail(stream).environment.unwrap().environment.path);
+    assert!(!worktree.join("ran.txt").exists());
+
+    // Ordinary sessions run commands with the person's approval, sandbox or not.
+    let ordinary = h.start_headless(stream, "reply hi").unwrap();
+    assert_eq!(h.headless(ordinary.id).commands, SessionCommands::Available);
 }
 
 #[test]
@@ -818,4 +900,132 @@ fn active_waiting_and_queued_claude_sessions_are_not_reaped_while_failed_idle_is
     // A failed (non-active) session's still-alive process IS reaped after the timeout.
     h.clock.advance_millis(HEADLESS_IDLE_TIMEOUT_MILLIS);
     assert_eq!(h.core.reap_idle_headless_processes(), 1);
+}
+
+#[test]
+fn claude_monitor_keeps_process_warm_and_records_autonomous_turn() {
+    use mergetray_core::sessions::{HEADLESS_IDLE_TIMEOUT_MILLIS, SessionEvent};
+
+    let h = harness();
+    let (_fixture, stream) = headless_stream(&h, "Monitor Claude");
+    let gate = h.worktrees.path().join("monitor-ready");
+    let session = h
+        .start_headless(stream, &format!("monitor {}", gate.display()))
+        .unwrap();
+    let first = h.wait_for_turns(session.id, 1);
+    assert_eq!(first.summary.session.state, SessionState::Idle);
+    assert!(transcript(&first).contains(&"answer: Watching the deploy".to_owned()));
+
+    // An active Monitor keeps the process warm past the idle timeout.
+    h.clock.advance_millis(HEADLESS_IDLE_TIMEOUT_MILLIS * 2);
+    assert_eq!(h.core.reap_idle_headless_processes(), 0);
+    assert_eq!(launches(&session).len(), 1);
+
+    // Let the monitor fire an autonomous turn and verify it is fully recorded.
+    std::fs::write(&gate, "go").unwrap();
+    let second = h.wait_for_turns(session.id, 2);
+    assert_eq!(second.summary.session.state, SessionState::Idle);
+    assert_eq!(second.turns.len(), 2);
+    assert_eq!(second.turns[1].status, TurnStatus::Completed);
+    let second_turn_id = &second.turns[1].turn_id;
+    let second_lines: Vec<String> = transcript(&SessionDetail {
+        items: second
+            .items
+            .iter()
+            .filter(|record| &record.turn_id == second_turn_id)
+            .cloned()
+            .collect(),
+        ..second.clone()
+    });
+    assert_eq!(
+        second_lines,
+        [
+            "agent: Checking the deploy directly.",
+            "command (completed): echo deployed",
+            "answer: Both deploys succeeded.",
+        ]
+    );
+    assert_eq!(
+        second.summary.last_message.as_deref(),
+        Some("Both deploys succeeded.")
+    );
+    let events = h.detail(stream).events;
+    let count_kind = |kind: &str| events.iter().filter(|e| e.payload.kind() == kind).count();
+    assert_eq!(count_kind("session_turn_started"), 2);
+    assert_eq!(count_kind("session_turn_finished"), 2);
+    let metrics = metrics::metrics(&h, 7, None);
+    assert_eq!(metrics.current.turns_finished, 2);
+    let tokens = metrics.current.tokens;
+    assert_eq!(
+        (tokens.input, tokens.cached_input, tokens.output),
+        (2000, 1200, 80)
+    );
+
+    // No streaming text from the autonomous turn remains buffered or leaks into a follow-up.
+    let live_events = Arc::new(Mutex::new(Vec::<SessionEvent>::new()));
+    let capture = Arc::clone(&live_events);
+    let token = h
+        .core
+        .attach_session(
+            session.id,
+            Arc::new(move |event| {
+                capture.lock().unwrap().push(event);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        live_events.lock().unwrap().first(),
+        Some(&SessionEvent::Snapshot {
+            streaming: Vec::new()
+        })
+    );
+    let _sent = h.follow_up(session.id, "reply Follow-up works").unwrap();
+    let third = h.wait_for_turns(session.id, 3);
+    assert_eq!(third.summary.session.state, SessionState::Idle);
+    assert_eq!(
+        third.summary.last_message.as_deref(),
+        Some("Follow-up works")
+    );
+    assert_eq!(launches(&session).len(), 1, "still the same warm process");
+    let _detached = h.core.detach_session(session.id, token);
+
+    // Once the monitor finished (background tasks == 0), idle reaping works normally again.
+    h.clock.advance_millis(HEADLESS_IDLE_TIMEOUT_MILLIS);
+    assert_eq!(h.core.reap_idle_headless_processes(), 1);
+}
+
+#[test]
+fn claude_autonomous_turn_can_request_approval() {
+    let h = harness();
+    let (_fixture, stream) = headless_stream(&h, "Monitor Approval");
+    let gate = h.worktrees.path().join("monitor-ask-ready");
+    let session = h
+        .start_headless(stream, &format!("monitor-ask {}", gate.display()))
+        .unwrap();
+    let _first = h.wait_for_turns(session.id, 1);
+
+    std::fs::write(&gate, "go").unwrap();
+    let waiting = h.wait_for_headless_state(session.id, SessionState::WaitingForApproval);
+    let approval = waiting
+        .approvals
+        .iter()
+        .find(|approval| approval.status == ApprovalStatus::Pending)
+        .unwrap();
+    assert_eq!(
+        approval.request.command.as_deref(),
+        Some("touch autonomous.txt")
+    );
+
+    let _approved = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: approval.id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let second = h.wait_for_turns(session.id, 2);
+    assert_eq!(second.summary.session.state, SessionState::Idle);
+    let worktree = h.detail(stream).environment.unwrap().environment.path;
+    assert!(Path::new(&worktree).join("autonomous.txt").exists());
+    assert!(transcript(&second).contains(&"command (completed): touch autonomous.txt".to_owned()));
 }

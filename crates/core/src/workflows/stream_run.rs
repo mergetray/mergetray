@@ -192,8 +192,8 @@ struct SavedRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     switch_to_node: Option<String>,
-    /// The shell-free agent whose automatic fixes no checks have run against
-    /// yet. The person is reminded at the pull request.
+    /// The agent whose automatic fixes haven't been seen passing the
+    /// repository's checks. The person is reminded at the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     unchecked_fixes: Option<SessionProvider>,
@@ -619,12 +619,12 @@ impl StreamRun {
         }
     }
 
-    /// Reminds the person to run checks against automatic fixes that
-    /// couldn't run them, before they do `what`.
+    /// Reminds the person to run checks against automatic fixes that weren't
+    /// seen passing them, before they do `what`.
     pub(super) fn unchecked_reminder(&self, what: &str) -> Option<String> {
         self.unchecked_fixes.map(|provider| {
             format!(
-                "Automatic {} fixes haven't been checked. Run your repository checks before {what}.",
+                "MergeTray didn't see checks pass on automatic {} fixes. Run your repository checks before {what}.",
                 provider.name()
             )
         })

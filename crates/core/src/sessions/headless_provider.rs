@@ -7,15 +7,17 @@ use std::sync::atomic::Ordering;
 use serde_json::Value;
 
 use crate::actions::ActionOutcome;
+use crate::claude::process::ClaudeProcess;
 use crate::db;
 use crate::domain::Environment;
 use crate::error::CoreError;
 use crate::events::EventPayload;
-use crate::ids::{ActionId, SessionId};
-use crate::prompts::AgentTask;
+use crate::ids::{ActionId, RepositoryId, SessionId};
+use crate::pi::process::PiProcess;
 use crate::service::Core;
 
 use super::ApprovalDecision;
+use super::antigravity::Antigravity;
 use super::processes::{Processes, Supervised};
 use super::runtime::SessionRuntime;
 use super::{
@@ -28,14 +30,29 @@ use super::{
 /// The next follow-up resumes the conversation transparently.
 pub const HEADLESS_IDLE_TIMEOUT_MILLIS: i64 = 10 * 60 * 1000;
 
-pub(super) trait HeadlessProvider: Supervised + Sized {
+pub(super) trait ApprovalResponder {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError>;
+}
+
+pub(super) trait HeadlessProvider: Supervised + ApprovalResponder + Sized {
     const PROVIDER: SessionProvider;
+    /// Whether requested model and effort overrides are persisted before spawning.
+    /// Providers that negotiate model/effort during spawn persist them there instead.
+    const PERSISTS_MODEL_BEFORE_SPAWN: bool = true;
+    /// Whether an active turn can be steered mid-turn.
+    const SUPPORTS_STEER: bool = true;
 
     fn processes(runtime: &SessionRuntime) -> &Processes<Self>;
-    fn validate_task(_task: Option<&AgentTask>) -> Result<(), CoreError> {
+    fn check_launch(
+        _conn: &rusqlite::Connection,
+        _repository_id: Option<RepositoryId>,
+    ) -> Result<(), CoreError> {
         Ok(())
     }
     fn check_effort(effort: &str) -> Result<(), CoreError>;
+    fn initial_thread_id() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
     fn spawn(
         core: &Core,
         session: &Session,
@@ -44,9 +61,20 @@ pub(super) trait HeadlessProvider: Supervised + Sized {
     ) -> Result<Arc<Self>, CoreError>;
     /// True when the provider handled the prompt without starting a model turn.
     fn start_turn(&self, core: &Core, text: &str) -> Result<bool, CoreError>;
-    fn steer(&self, text: &str) -> Result<(), CoreError>;
+    fn steer_unsupported() -> CoreError {
+        CoreError::invalid(format!(
+            "{} doesn't support steering mid-turn. Queue the message for the next turn instead.",
+            Self::PROVIDER.name()
+        ))
+    }
+    fn steer(&self, _text: &str) -> Result<(), CoreError> {
+        Err(Self::steer_unsupported())
+    }
     fn can_follow_up(&self) -> bool {
         true
+    }
+    fn has_background_tasks(&self) -> bool {
+        false
     }
     fn interrupt(runtime: &SessionRuntime, session_id: SessionId) -> bool {
         Self::processes(runtime).stop(session_id)
@@ -92,13 +120,17 @@ impl Core {
             ..
         } = *launch;
         super::policy::validate(execution_policy, P::PROVIDER)?;
-        P::validate_task(task.as_ref())?;
         let model = chosen(model);
         let effort = chosen(effort);
         if let Some(effort) = effort {
             P::check_effort(effort)?;
         }
         let (prompt, _files) = super::actions::prompt_with_files(prompt, files)?;
+        {
+            let conn = self.lock()?;
+            let stream = db::require_stream(&conn, stream_id)?;
+            P::check_launch(&conn, stream.repository_id)?;
+        }
         let (environment, environment_created) = self.ensure_environment(id, stream_id)?;
         let stream = db::require_stream(&*self.lock()?, stream_id)?;
         let now = self.now();
@@ -109,12 +141,7 @@ impl Core {
             stream_id,
             environment_id: environment.id,
             provider: P::PROVIDER,
-            // ACP assigns its own ID when the conversation opens.
-            provider_thread_id: if P::PROVIDER == SessionProvider::Antigravity {
-                format!("agy-pending-{}", uuid::Uuid::new_v4())
-            } else {
-                uuid::Uuid::new_v4().to_string()
-            },
+            provider_thread_id: P::initial_thread_id(),
             title: super::actions::session_title(&prompt, task.as_ref()),
             brief: self.brief_for(&stream, &environment, launch.brief_kind())?,
             state: SessionState::Starting,
@@ -164,6 +191,9 @@ impl Core {
         turn_id: &str,
         text: &str,
     ) -> Result<ActionOutcome, CoreError> {
+        if !P::SUPPORTS_STEER {
+            return Err(P::steer_unsupported());
+        }
         let process = P::processes(&self.sessions)
             .running(session.id)
             .ok_or_else(|| CoreError::invalid(format!("{} is not running.", P::PROVIDER.name())))?;
@@ -199,6 +229,7 @@ impl Core {
         text: &str,
         options: super::TurnOptions<'_>,
     ) -> Result<ActionOutcome, CoreError> {
+        P::check_launch(&*self.lock()?, environment.repository_id)?;
         super::policy::validate(&session.execution_policy, P::PROVIDER)?;
         let model = chosen(options.model);
         let effort = chosen(options.effort);
@@ -210,7 +241,7 @@ impl Core {
             .is_some_and(|level| Some(level) != session.approval_level)
             || model.is_some_and(|model| session.model.as_deref() != Some(model))
             || effort.is_some_and(|effort| session.reasoning_effort.as_deref() != Some(effort));
-        if P::PROVIDER != SessionProvider::Antigravity {
+        if P::PERSISTS_MODEL_BEFORE_SPAWN {
             store::save_session_model(&*self.lock()?, session.id, model, effort)?;
         }
         // The model, effort, and approval level are chosen at launch; the next process resumes with them.
@@ -266,6 +297,7 @@ impl Core {
         let turn_id = format!("turn-{}", uuid::Uuid::now_v7().simple());
         let session_id = session.id;
         self.sessions.clear_suggestion(session_id);
+        self.sessions.clear_streaming_buffers(session_id);
         self.sessions
             .begin_turn_diff(session, environment, purpose)?;
         let now = self.now();
@@ -334,6 +366,17 @@ impl Core {
         Ok(turn_id)
     }
 
+    pub(super) fn headless_approval_responder<P: HeadlessProvider + 'static>(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Option<Arc<dyn ApprovalResponder>> {
+        P::processes(&self.sessions)
+            .running(session_id)
+            .filter(|process| process.generation() == generation)
+            .map(|process| -> Arc<dyn ApprovalResponder> { process })
+    }
+
     /// Stops idle headless agent processes (Claude Code, Pi, Antigravity) that
     /// have been inactive for at least [`HEADLESS_IDLE_TIMEOUT_MILLIS`]. The
     /// next follow-up resumes the conversation transparently in a fresh process.
@@ -342,43 +385,27 @@ impl Core {
         if self.is_stopping() {
             return 0;
         }
-        let candidates: Vec<(SessionProvider, SessionId, u64)> = [
-            (
-                SessionProvider::ClaudeCode,
-                self.sessions.claude.running_entries(),
-            ),
-            (SessionProvider::Pi, self.sessions.pi.running_entries()),
-            (
-                SessionProvider::Antigravity,
-                self.sessions.antigravity.running_entries(),
-            ),
-        ]
-        .into_iter()
-        .flat_map(|(provider, entries)| {
-            entries
-                .into_iter()
-                .map(move |(session_id, generation)| (provider, session_id, generation))
-        })
-        .collect();
-        if candidates.is_empty() {
-            return 0;
-        }
         let now = self.now();
+        self.reap_idle_for::<ClaudeProcess>(now)
+            .saturating_add(self.reap_idle_for::<PiProcess>(now))
+            .saturating_add(self.reap_idle_for::<Antigravity>(now))
+    }
+
+    fn reap_idle_for<P: HeadlessProvider>(&self, now: crate::time::Timestamp) -> usize {
         let mut reaped: usize = 0;
-        for (provider, session_id, generation) in candidates {
+        for (session_id, generation) in P::processes(&self.sessions).running_entries() {
             if self.is_stopping() {
                 break;
             }
-            if self.reap_idle_headless_process(provider, session_id, generation, now) {
+            if self.reap_idle_headless_process::<P>(session_id, generation, now) {
                 reaped = reaped.saturating_add(1);
             }
         }
         reaped
     }
 
-    fn reap_idle_headless_process(
+    fn reap_idle_headless_process<P: HeadlessProvider>(
         &self,
-        provider: SessionProvider,
         session_id: SessionId,
         generation: u64,
         now: crate::time::Timestamp,
@@ -390,6 +417,13 @@ impl Core {
         let Ok(_admission) = admission.try_lock() else {
             return false;
         };
+        if P::processes(&self.sessions)
+            .running(session_id)
+            .filter(|process| process.generation() == generation)
+            .is_some_and(|process| process.has_background_tasks())
+        {
+            return false;
+        }
         let should_reap = {
             let Ok(conn) = self.lock() else {
                 return false;
@@ -420,26 +454,13 @@ impl Core {
         if !should_reap {
             return false;
         }
-        let removed = match provider {
-            SessionProvider::ClaudeCode => self
-                .sessions
-                .claude
-                .remove_if_generation(session_id, generation),
-            SessionProvider::Pi => self
-                .sessions
-                .pi
-                .remove_if_generation(session_id, generation),
-            SessionProvider::Antigravity => self
-                .sessions
-                .antigravity
-                .remove_if_generation(session_id, generation),
-            SessionProvider::Codex => false,
-        };
+        let removed = P::processes(&self.sessions).remove_if_generation(session_id, generation);
         if removed {
-            self.sessions.revoke_control_process(provider, generation);
+            self.sessions
+                .revoke_control_process(P::PROVIDER, generation);
             tracing::debug!(
                 %session_id,
-                %provider,
+                provider = %P::PROVIDER,
                 generation,
                 "reaped idle headless agent process"
             );

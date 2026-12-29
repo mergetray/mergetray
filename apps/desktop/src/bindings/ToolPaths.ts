@@ -16,4 +16,9 @@ xcrun: string | null,
 /**
  * `AXe`, which taps, swipes, and types in a simulator for Design.
  */
-axe: string | null, };
+axe: string | null, 
+/**
+ * macOS's `sandbox-exec`, which confines the commands of automatic
+ * Claude Code and Pi steps to their worktree. `None` elsewhere.
+ */
+sandboxExec: string | null, };

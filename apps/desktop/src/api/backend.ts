@@ -288,7 +288,7 @@ export interface Backend {
   /** Whether Dingus's voice is set up. Never the key itself. Local only. */
   voiceStatus(): Promise<VoiceStatus>;
   /** They paused at the end of a turn: start Dingus's quick reaction on their live words. */
-  voicePrepareAck(words: string): Promise<void>;
+  voicePrepareAck(sessionId: SessionId, words: string): Promise<void>;
   /** They went on talking: drop the early reaction. */
   voiceCancelAck(): Promise<void>;
   /** Opens the connection to OpenAI ahead of the first reply (the mic just came on). */

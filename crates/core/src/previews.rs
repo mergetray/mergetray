@@ -903,6 +903,17 @@ impl Core {
         Ok(claimed || !self.owned_previews(stream_id, None)?.is_empty())
     }
 
+    /// Streams with an in-flight preview start or stop claim.
+    pub(crate) fn claimed_preview_streams(&self) -> Result<HashSet<StreamId>, CoreError> {
+        Ok(self
+            .previews
+            .lock()?
+            .claimed
+            .iter()
+            .map(|(stream, _)| *stream)
+            .collect())
+    }
+
     /// The simulator one of the stream's servers runs in, once it said so.
     pub(crate) fn preview_simulator(
         &self,

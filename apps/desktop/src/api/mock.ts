@@ -2282,21 +2282,23 @@ function mockReadiness(stream: Stream): Readiness {
       { kind: "session", sessionId: approval.session.id, reviewOf: null, reviewUrl: null },
     );
   const pr = openPull(stream.id);
+  const humanReviewInProgress = (prSnapshot: PullRequestSnapshot) => {
+    const person = (login: string) =>
+      !prSnapshot.botReviewers.some((bot) => bot.toLowerCase() === login.toLowerCase());
+    return prSnapshot.viewerIsAuthor
+      ? awaitingAPerson(prSnapshot) ||
+          prSnapshot.approvedBy.some(person) ||
+          prSnapshot.changesRequestedBy.some(person) ||
+          prSnapshot.commentedBy.some(person)
+      : prSnapshot.viewerReview === "approved" || prSnapshot.viewerReview === "changes_requested";
+  };
   const failed = sessionsHere[0];
   const failedReviewOf = failed?.session.state === "failed" ? reviewOf(failed.session) : null;
   const snapshot = pr?.snapshot;
   // As in the core, a failed agent review of the open pull request needs you
   // until a person takes the review over.
   if (failed && snapshot?.number === failedReviewOf && snapshot.state === "open") {
-    const person = (login: string) =>
-      !snapshot.botReviewers.some((bot) => bot.toLowerCase() === login.toLowerCase());
-    const humanReview = snapshot.viewerIsAuthor
-      ? awaitingAPerson(snapshot) ||
-        snapshot.approvedBy.some(person) ||
-        snapshot.changesRequestedBy.some(person) ||
-        snapshot.commentedBy.some(person)
-      : snapshot.viewerReview === "approved" || snapshot.viewerReview === "changes_requested";
-    if (!humanReview)
+    if (!humanReviewInProgress(snapshot))
       return make(
         "needs_you",
         "Check the failed session",
@@ -2493,23 +2495,39 @@ function mockReadiness(stream: Stream): Readiness {
       "session_working",
     );
   }
-  const review = sessionsHere.find(
-    (m) =>
-      m.session.state === "idle" &&
-      reviewOf(m.session) !== null &&
-      reviewTurn(m) !== undefined &&
-      hasUnread(m),
-  );
-  if (review) {
-    const number = reviewOf(review.session);
+  const latestReview = sessionsHere[0];
+  const latestReviewNumber =
+    latestReview?.session.state === "idle" &&
+    reviewTurn(latestReview) !== undefined &&
+    hasUnread(latestReview)
+      ? reviewOf(latestReview.session)
+      : null;
+  const reviewSuperseded =
+    pr !== undefined &&
+    (pr.snapshot.viewerIsAuthor
+      ? pr.snapshot.inMergeQueue || pr.snapshot.autoMerge || humanReviewInProgress(pr.snapshot)
+      : humanReviewInProgress(pr.snapshot) &&
+        !pr.snapshot.reviewRequestedFromViewer &&
+        !(
+          pr.snapshot.viewerReview === "changes_requested" &&
+          pr.snapshot.viewerReviewedCommit !== null &&
+          pr.snapshot.viewerReviewedCommit !== pr.snapshot.headSha
+        ));
+  if (
+    latestReview &&
+    latestReviewNumber !== null &&
+    pr?.snapshot.number === latestReviewNumber &&
+    pr.snapshot.state === "open" &&
+    !reviewSuperseded
+  ) {
     return make(
       "needs_you",
-      `Read ${agentName(review.session)}'s review of #${String(number)}`,
+      `Read ${agentName(latestReview.session)}'s review of #${String(latestReviewNumber)}`,
       {
         kind: "session",
-        sessionId: review.session.id,
-        reviewOf: number,
-        reviewUrl: pr?.snapshot.number === number ? pr.snapshot.url : null,
+        sessionId: latestReview.session.id,
+        reviewOf: latestReviewNumber,
+        reviewUrl: pr.snapshot.url,
       },
       "agent_review_finished",
     );
@@ -9132,6 +9150,15 @@ export const mockBackend: Backend = {
         ),
         refillResumeAt: refillResumes.get(sessionId) ?? null,
         summary: sessionSummary(m),
+        // As on a Mac, where every session but an observation can run commands.
+        commands:
+          m.session.executionPolicy.kind === "observation"
+            ? {
+                kind: "unavailable" as const,
+                reason:
+                  "Observation sessions are read-only: they check, and never run commands or edit files.",
+              }
+            : { kind: "available" as const },
         items: [...m.items],
         taskResult: m.taskResult,
         // None in the website's demo: the hint changes the composer's height.
@@ -9361,6 +9388,7 @@ export const mockBackend: Backend = {
         tailscale: "/usr/local/bin/tailscale",
         xcrun: "/usr/bin/xcrun",
         axe: null,
+        sandboxExec: "/usr/bin/sandbox-exec",
         pathEnv: "/opt/homebrew/bin:/usr/bin:/bin",
         pathSource: "fallback" as const,
         pathNote: "Browser preview: no real tools are used.",

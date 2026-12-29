@@ -460,6 +460,68 @@ pub(crate) fn recent_items(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Which conversational item a stored transcript row holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationItemKind {
+    User,
+    Agent,
+    Acknowledgement,
+}
+
+/// One stored conversational message, read without loading tool output or diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredConversationItem {
+    pub item_id: String,
+    pub turn_id: String,
+    pub kind: ConversationItemKind,
+    pub text: String,
+}
+
+/// Recent user messages, agent messages, and acknowledgements in `session_id`,
+/// oldest first.
+pub(crate) fn recent_conversation_items(
+    conn: &Connection,
+    session_id: SessionId,
+    limit: usize,
+) -> Result<Vec<StoredConversationItem>, CoreError> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(
+        "SELECT item_id, turn_id, json_extract(item_json, '$.type'), json_extract(item_json, '$.text')
+         FROM session_items INDEXED BY session_items_type
+         WHERE session_id = ?1
+           AND json_extract(item_json, '$.type') IN ('user_message', 'agent_message', 'acknowledgement')
+         ORDER BY seq DESC
+         LIMIT ?2",
+    )?;
+    let mut items = Vec::new();
+    for row in statement.query_map(params![session_id, limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })? {
+        let (item_id, turn_id, kind, text) = row?;
+        let kind = match kind.as_deref() {
+            Some("user_message") => ConversationItemKind::User,
+            Some("agent_message") => ConversationItemKind::Agent,
+            Some("acknowledgement") => ConversationItemKind::Acknowledgement,
+            _ => continue,
+        };
+        if let Some(text) = text {
+            items.push(StoredConversationItem {
+                item_id,
+                turn_id,
+                kind,
+                text,
+            });
+        }
+    }
+    items.reverse();
+    Ok(items)
+}
+
 // ---- approvals ---------------------------------------------------------------
 
 pub(crate) struct NewApproval<'a> {

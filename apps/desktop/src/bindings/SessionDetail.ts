@@ -2,6 +2,7 @@
 import type { Approval } from "./Approval";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { ReadSource } from "./ReadSource";
+import type { SessionCommands } from "./SessionCommands";
 import type { SessionItemRecord } from "./SessionItemRecord";
 import type { SessionSuggestion } from "./SessionSuggestion";
 import type { SessionSummary } from "./SessionSummary";
@@ -21,4 +22,8 @@ terminal: TerminalSummary | null, items: Array<SessionItemRecord>, turns: Array<
 /**
  * Harness-provided follow-up suggestion for the latest completed turn, when available.
  */
-suggestion: SessionSuggestion | null, };
+suggestion: SessionSuggestion | null, 
+/**
+ * Whether the session's next turn can run commands, and if not, why.
+ */
+commands: SessionCommands, };
