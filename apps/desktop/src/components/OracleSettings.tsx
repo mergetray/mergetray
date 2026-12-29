@@ -28,6 +28,7 @@ const defaultVoice: OracleVoiceConfig = {
   model: null,
   voice: null,
   speedPercent: 100,
+  pause: "balanced",
 };
 
 /** Dingus's agent until someone picks one: the default agent, or else an installed one. */

@@ -5,6 +5,7 @@
  */
 import type { Action } from "../../bindings/Action";
 import type { ActionOutcome } from "../../bindings/ActionOutcome";
+import type { OracleVoicePause } from "../../bindings/OracleVoicePause";
 import type { SessionId } from "../../bindings/SessionId";
 import type { SessionProvider } from "../../bindings/SessionProvider";
 import type { VoiceEvent } from "../../bindings/VoiceEvent";
@@ -14,7 +15,9 @@ import type { Chime } from "./chimes";
 import { decide } from "./interruption";
 import { VoicePlayer } from "./player";
 import {
+  DEFAULT_VOICE_PAUSE,
   TurnDetector,
+  VOICE_PAUSE_TIMINGS,
   isPhantom,
   levelOf,
   looksFinished,
@@ -112,11 +115,10 @@ const TURN_SHOWS_MS = 2000;
 const PREROLL_FRAMES = 25;
 /** How long a notice (a failed acknowledgement) stays in the voice bar. */
 const NOTICE_MS = 8000;
-/** A pause this long ends the turn when the words so far sound finished. */
-const FINISHED_PAUSE_MS = 1000;
-/** This far into a pause, the quick reaction starts on the live words, so its latency
- *  overlaps the rest of the pause before the turn ends. */
-const EARLY_ACK_QUIET_MS = 300;
+/** How far before a turn ends to start the quick reaction, so its latency overlaps the pause. */
+const EARLY_ACK_LEAD_MS = 700;
+/** Minimum quiet time before starting an early reaction, so brief breaths don't trigger one. */
+const EARLY_ACK_MIN_QUIET_MS = 300;
 /** Audio kept going out after a turn ends, so its last word isn't clipped. */
 const TAIL_MS = 300;
 const WORKLET_URL = "/voice-capture-worklet.js";
@@ -197,6 +199,7 @@ export class VoiceConversation {
   private analyser: AnalyserNode | null = null;
   private spectrum = new Uint8Array(0);
   private player: VoicePlayer | null = null;
+  private pause: OracleVoicePause = DEFAULT_VOICE_PAUSE;
   private detector = new TurnDetector();
   private preroll: Float32Array[] = [];
   /** The turn being heard, streaming to OpenAI. */
@@ -367,6 +370,12 @@ export class VoiceConversation {
     this.set({ muted });
   }
 
+  /** Sets how long silence waits before ending a spoken turn. Applies immediately. */
+  setPause(pause: OracleVoicePause): void {
+    this.pause = pause;
+    this.detector.configure({ endSilenceMs: VOICE_PAUSE_TIMINGS[pause].endSilenceMs });
+  }
+
   /** Whether the voice bar has focus, so Space is his; only while voice is on. */
   setFocused(focused: boolean): void {
     if (this.active) this.set({ focused });
@@ -489,12 +498,20 @@ export class VoiceConversation {
       return;
     }
     if (run !== this.run) return;
-    this.detector = new TurnDetector();
+    this.detector = new TurnDetector({
+      endSilenceMs: VOICE_PAUSE_TIMINGS[this.pause].endSilenceMs,
+    });
     this.lastSpeech = performance.now();
     this.idleTimer = setInterval(() => {
       // Waiting for his answer isn't quiet time; an approval waiting for them is.
       const answering = this.busy() && this.session?.waitingForYou !== true;
-      if (answering || this.speaking() || this.attachments.size > 0 || this.snapshot.muted) {
+      if (
+        answering ||
+        this.speaking() ||
+        this.hasPendingSpeech() ||
+        this.attachments.size > 0 ||
+        this.snapshot.muted
+      ) {
         this.lastSpeech = performance.now();
       }
       if (performance.now() - this.lastSpeech >= IDLE_LIMIT_MS) this.stop(null);
@@ -695,15 +712,16 @@ export class VoiceConversation {
     const event = this.detector.push(level, now, this.audible() ? "speaking" : "listening");
     // Everything goes out while a turn is open, pauses too, so no soft last word is lost.
     this.turn?.push(frame.samples);
-    this.earlyAck(now);
     if (event !== null) {
       this.onDetected(event, now);
       return;
     }
-    // A short pause after a finished sentence ends the turn; trailing off waits longer.
+    this.earlyAck(now);
+    // A shorter pause after a finished sentence ends the turn; trailing off waits longer.
+    const { finishedPauseMs } = VOICE_PAUSE_TIMINGS[this.pause];
     if (
       this.turn !== null &&
-      this.detector.quietMs(now) >= FINISHED_PAUSE_MS &&
+      this.detector.quietMs(now) >= finishedPauseMs &&
       looksFinished(this.turn.words)
     ) {
       const ended = this.detector.end(now);
@@ -711,12 +729,15 @@ export class VoiceConversation {
     }
   }
 
-  /** Starts the quick reaction a moment into a pause; drops it if they go on talking. */
+  /** Starts the quick reaction shortly before a pause would end the turn; drops it if they go on talking. */
   private earlyAck(now: number) {
     const quiet = this.turn !== null ? this.detector.quietMs(now) : 0;
-    if (!this.ackStarted && this.turn !== null && quiet >= EARLY_ACK_QUIET_MS) {
+    if (!this.ackStarted && this.turn !== null && quiet >= EARLY_ACK_MIN_QUIET_MS) {
       const words = this.turn.words.trim();
       if (words === "") return;
+      const { finishedPauseMs, endSilenceMs } = VOICE_PAUSE_TIMINGS[this.pause];
+      const targetPauseMs = looksFinished(words) ? finishedPauseMs : endSilenceMs;
+      if (quiet < Math.max(EARLY_ACK_MIN_QUIET_MS, targetPauseMs - EARLY_ACK_LEAD_MS)) return;
       this.ackStarted = true;
       void this.deps.prepareAck(words).catch(() => undefined);
     } else if (this.ackStarted && this.turn !== null && quiet === 0) {

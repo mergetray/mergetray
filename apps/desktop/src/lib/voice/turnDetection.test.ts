@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_DETECTOR,
+  DEFAULT_VOICE_PAUSE,
   TurnDetector,
+  VOICE_PAUSE_TIMINGS,
   isPhantom,
   levelOf,
   looksFinished,
@@ -59,8 +61,8 @@ describe("TurnDetector", () => {
     const detector = new TurnDetector();
     let t = feed(detector, 0.02, 500, 0);
     t = feed(detector, 0.6, 1500, t.end);
-    // "…we can find, like a…" and a breath to think: still the same turn.
-    t = feed(detector, 0.02, 1200, t.end);
+    // "…we can find, like a…" and a few seconds to think: still the same turn.
+    t = feed(detector, 0.02, 3500, t.end);
     expect(t.events).toEqual([]);
     expect(detector.hearing).toBe(true);
     t = feed(detector, 0.6, 800, t.end);
@@ -126,11 +128,35 @@ describe("TurnDetector", () => {
     expect(t.events).toEqual([{ type: "speech_start", interrupting: false }]);
   });
 
-  it("sends a long turn without a pause", () => {
+  it("lets continuous speech run without a forced cutoff by default", () => {
+    const detector = new TurnDetector();
+    expect(DEFAULT_DETECTOR.maxSpeechMs).toBeNull();
+    expect(DEFAULT_DETECTOR.endSilenceMs).toBe(
+      VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].endSilenceMs,
+    );
+    let t = feed(detector, 0.02, 200, 0);
+    t = feed(detector, 0.7, 90_000, t.end);
+    expect(t.events).toEqual([{ type: "speech_start", interrupting: false }]);
+    expect(detector.hearing).toBe(true);
+    t = feed(detector, 0.02, DEFAULT_DETECTOR.endSilenceMs + 100, t.end);
+    expect(t.events).toHaveLength(1);
+    expect(t.events[0]?.type).toBe("speech_end");
+  });
+
+  it("still enforces an explicit maxSpeechMs cap when configured", () => {
     const detector = new TurnDetector({ maxSpeechMs: 2000 });
     let t = feed(detector, 0.02, 200, 0);
     t = feed(detector, 0.7, 2100, t.end);
     expect(t.events.map((event) => event.type)).toEqual(["speech_start", "speech_end"]);
+  });
+
+  it("updates endSilenceMs when reconfigured", () => {
+    const detector = new TurnDetector();
+    detector.configure({ endSilenceMs: VOICE_PAUSE_TIMINGS.quick.endSilenceMs });
+    let t = feed(detector, 0.02, 200, 0);
+    t = feed(detector, 0.7, 600, t.end);
+    t = feed(detector, 0.02, VOICE_PAUSE_TIMINGS.quick.endSilenceMs + 100, t.end);
+    expect(t.events.map((event) => event.type)).toEqual(["speech_end"]);
   });
 
   it("drops the turn being heard when a key is pressed", () => {
@@ -173,6 +199,8 @@ describe("looksFinished", () => {
     expect(looksFinished("Take me to the payments stream.")).toBe(true);
     expect(looksFinished("What needs me?")).toBe(true);
     expect(looksFinished("Stop!")).toBe(true);
+    expect(looksFinished("Where is that from?")).toBe(true);
+    expect(looksFinished("Check the tests though.")).toBe(true);
   });
 
   it("waits when they trail off or haven't ended the thought", () => {
@@ -184,6 +212,13 @@ describe("looksFinished", () => {
     expect(looksFinished("All right, I'm gonna.")).toBe(false);
     expect(looksFinished("So I wanna.")).toBe(false);
     expect(looksFinished("I just.")).toBe(false);
+    expect(looksFinished("All right, I'm.")).toBe(false);
+    expect(looksFinished("So let's.")).toBe(false);
+    expect(looksFinished("I think it's.")).toBe(false);
+    expect(looksFinished("Run it while.")).toBe(false);
+    expect(looksFinished("Check it unless.")).toBe(false);
+    expect(looksFinished("Look at our.")).toBe(false);
+    expect(looksFinished("Hmm.")).toBe(false);
     expect(looksFinished("")).toBe(false);
   });
 });

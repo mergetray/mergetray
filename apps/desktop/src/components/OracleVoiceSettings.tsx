@@ -3,7 +3,9 @@ import { useState } from "react";
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, useVoiceStatus } from "../api/queries";
 import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
+import type { OracleVoicePause } from "../bindings/OracleVoicePause";
 import { playSample } from "../lib/voice/player";
+import { VOICE_PAUSE_TIMINGS } from "../lib/voice/turnDetection";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { Field } from "./Field";
@@ -13,6 +15,19 @@ import { Slider } from "./Slider";
 import { TextInput } from "./TextInput";
 
 const KEYS_PAGE = "https://platform.openai.com/api-keys";
+
+const PAUSE_CHOICES: readonly OracleVoicePause[] = ["quick", "balanced", "patient"];
+
+const PAUSE_LABELS: Record<OracleVoicePause, string> = {
+  quick: "Quick",
+  balanced: "Balanced",
+  patient: "Patient",
+};
+
+function pauseSummary(pause: OracleVoicePause): string {
+  const { finishedPauseMs, endSilenceMs } = VOICE_PAUSE_TIMINGS[pause];
+  return `Sends after ${String(finishedPauseMs / 1000)} s on a finished sentence, or ${String(endSilenceMs / 1000)} s mid-thought.`;
+}
 
 function voiceLabel(name: string) {
   return name.charAt(0).toUpperCase() + name.slice(1);
@@ -196,6 +211,25 @@ export function OracleVoiceSettings({
           }}
         />
       </Field>
+      <Field label="Pause before sending">
+        <Select
+          size="large"
+          fill
+          label="Pause before sending"
+          value={config.pause}
+          disabled={disabled || !saved}
+          options={PAUSE_CHOICES.map((value) => ({
+            value,
+            label: PAUSE_LABELS[value],
+          }))}
+          onChange={(value) => {
+            const pause = PAUSE_CHOICES.find((candidate) => candidate === value);
+            if (pause === undefined) return;
+            onChange({ ...config, pause });
+          }}
+        />
+      </Field>
+      <p className="text-xs text-[var(--text-muted)]">{pauseSummary(config.pause)}</p>
       {sampleError !== null && <ErrorNotice error={apiErrorOf(sampleError)} />}
       <p className="text-xs text-[var(--text-muted)]">
         Click the mic in Dingus's chat to talk to him. What you say and what he says aloud go to
