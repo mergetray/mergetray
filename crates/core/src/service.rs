@@ -1224,6 +1224,11 @@ impl Core {
                 stream_id,
                 provider,
             } => self.create_design_system(id, stream_id, provider),
+            Action::AddDesignTokens {
+                stream_id,
+                provider,
+                tokens,
+            } => self.add_design_tokens(id, stream_id, provider, &tokens),
             Action::SavePreviewSetup { stream_id, setup } => match approval_tx {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),

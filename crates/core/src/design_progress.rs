@@ -48,13 +48,25 @@ pub struct LandedComponent {
     pub examples: Vec<LandedExample>,
 }
 
+/// What a design-system session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignWorkKind {
+    /// Describing the components the repository already has.
+    Describe,
+    /// Writing a starter set of components.
+    Create,
+    /// Adding approved design tokens to the project's theme.
+    Tokens,
+}
+
 /// What the canvas shows while an agent writes the design system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesignProgress {
     pub session_id: SessionId,
-    /// It's writing a starter set, rather than describing what's there.
-    pub creating: bool,
+    /// What it's doing: describing components, creating them, or adding tokens.
+    pub kind: DesignWorkKind,
     pub state: DesignState,
     /// What it's doing now, in a few words.
     pub line: Option<String>,

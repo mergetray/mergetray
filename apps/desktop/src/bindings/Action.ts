@@ -4,6 +4,7 @@ import type { AgentTask } from "./AgentTask";
 import type { ApprovalDecision } from "./ApprovalDecision";
 import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalLevel } from "./ApprovalLevel";
+import type { ApprovedToken } from "./ApprovedToken";
 import type { AttentionChange } from "./AttentionChange";
 import type { CommentChange } from "./CommentChange";
 import type { CommentProgress } from "./CommentProgress";
@@ -103,7 +104,7 @@ commentId: string, dismissed: boolean, } | { "type": "ensure_environment", strea
 /**
  * A person's correction to this preview's saved cleanup command.
  */
-teardownCommand: string | null, } | { "type": "restart_preview", streamId: StreamId, serverId: ServerId | null, } | { "type": "simulator_input", streamId: StreamId, serverId: ServerId, input: SimulatorInput, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "detect_design_system", streamId: StreamId, provider?: SessionProvider | null, packages?: Array<string>, } | { "type": "create_design_system", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
+teardownCommand: string | null, } | { "type": "restart_preview", streamId: StreamId, serverId: ServerId | null, } | { "type": "simulator_input", streamId: StreamId, serverId: ServerId, input: SimulatorInput, } | { "type": "edit_page_styles", streamId: StreamId, rule: StyleRule, changes: Array<StyleChange>, written: WrittenStyles | null, } | { "type": "set_up_preview", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "detect_design_system", streamId: StreamId, provider?: SessionProvider | null, packages?: Array<string>, } | { "type": "create_design_system", streamId: StreamId, provider?: SessionProvider | null, } | { "type": "add_design_tokens", streamId: StreamId, provider?: SessionProvider | null, tokens: Array<ApprovedToken>, } | { "type": "save_preview_setup", streamId: StreamId, setup: PreviewSetup, } | { "type": "open_setup_terminal", target: SetupTarget, rows: number, cols: number, } | { "type": "close_setup_terminal", terminalId: TerminalId, } | { "type": "start_session", approvalLevel?: ApprovalLevel, executionPolicy: ExecutionPolicy, 
 /**
  * The agent; actions logged before Claude Code could start here meant Codex.
  */

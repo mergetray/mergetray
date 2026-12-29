@@ -173,6 +173,7 @@ const ACTION_LABELS: Record<string, string> = {
   set_up_preview: "Started discovering servers",
   detect_design_system: "Started finding components",
   create_design_system: "Started creating components",
+  add_design_tokens: "Started adding design tokens",
   restart_preview: "Restarted the preview",
   save_preview_setup: "Saved preview setup",
   open_setup_terminal: "Opened setup terminal",

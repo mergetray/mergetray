@@ -218,6 +218,7 @@ impl Action {
             | Action::SetUpPreview { stream_id, .. }
             | Action::DetectDesignSystem { stream_id, .. }
             | Action::CreateDesignSystem { stream_id, .. }
+            | Action::AddDesignTokens { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
