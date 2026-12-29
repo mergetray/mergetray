@@ -8047,9 +8047,22 @@ button.action-summary:hover .action-chevron {
 .live-graph-chevron-down svg {
   transform: rotate(90deg);
 }
+/* The band's height steps with what it shows (see stageSize), and eases between steps. */
 .live-graph-stage {
   position: relative;
   height: clamp(260px, 36vh, 400px);
+  transition: height 300ms ease;
+}
+.live-graph-stage-compact {
+  height: 200px;
+}
+.live-graph-stage-regular {
+  height: clamp(240px, 30vh, 320px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-graph-stage {
+    transition: none;
+  }
 }
 .live-graph-canvas {
   display: block;
