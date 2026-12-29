@@ -182,7 +182,7 @@ const ROUTE_FILES: &[&str] = &[
     "head",
     "root",
 ];
-const MOST_FILES: usize = 20_000;
+pub(crate) const MOST_FILES: usize = 20_000;
 const MOST_NAMES: usize = 6;
 const MOST_LISTED: usize = 500;
 

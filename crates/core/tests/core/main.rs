@@ -20,6 +20,7 @@ mod completion;
 mod context;
 mod context_comments;
 mod design_system;
+mod design_tokens;
 mod device;
 mod discard;
 mod environments;
