@@ -475,6 +475,9 @@ function mountPicker(section, tabs, go) {
     close();
     go(index);
   };
+  // Safari doesn't focus a pressed button, so the open menu would lose focus and
+  // close just before the click, which would open it again. Keep focus put.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", () => {
     if (isOpen()) close();
     else open();
