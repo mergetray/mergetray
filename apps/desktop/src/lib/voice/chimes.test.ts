@@ -32,6 +32,10 @@ function appPolicy(): Map<string, string[]> {
 }
 
 describe("chime files", () => {
+  it('include the mic\'s two and "got it"', () => {
+    expect(Object.keys(CHIME_FILES).sort()).toEqual(["gotIt", "off", "on"]);
+  });
+
   it("are bundled with the interface", () => {
     for (const path of Object.values(CHIME_FILES)) {
       expect(existsSync(resolve(desktop, "public", path.replace(/^\//, "")))).toBe(true);

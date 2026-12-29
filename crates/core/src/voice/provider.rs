@@ -31,10 +31,6 @@ pub trait Hearing: Send {
 }
 
 pub trait VoiceProvider: Debug + Send + Sync {
-    /// Opens the connection ahead of the first request (the mic just came
-    /// on), so a quick reply isn't spent on connecting. Best effort.
-    fn warm(&self, _key: &str) {}
-
     /// Checks `key` with one free request.
     fn check_key(&self, key: &str) -> Result<(), String>;
 
@@ -46,16 +42,6 @@ pub trait VoiceProvider: Debug + Send + Sync {
         key: &str,
         heard: Box<dyn FnMut(Heard) + Send>,
     ) -> Result<Box<dyn Hearing>, String>;
-
-    /// A small text model's reply to `input`, following `instructions`, as
-    /// JSON matching `schema` (structured output).
-    fn respond(
-        &self,
-        key: &str,
-        instructions: &str,
-        input: &str,
-        schema: &serde_json::Value,
-    ) -> Result<String, String>;
 
     /// Says `text` in `voice`, handing mono 16-bit little-endian PCM at
     /// [`SPEECH_SAMPLE_RATE`] to `audio` as it arrives. Stops early, without

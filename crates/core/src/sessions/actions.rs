@@ -164,8 +164,9 @@ impl Core {
         let marked = (spoken && supports_steer(session.provider))
             .then(|| self.sessions.set_spoken(session_id, true));
         if marked.is_some() {
-            // Taken: his quick reaction to it is said now, before his reply.
-            self.voices.admitted(id, session_id);
+            // Taken: whatever he's still saying stops, so his answer to this
+            // isn't kept waiting behind it.
+            self.voices.cancel(session_id);
         }
         let outcome = self.steer_turn(id, &session, turn_id, &text, &files);
         if let Some(was) = marked
@@ -361,10 +362,12 @@ impl Core {
         // is still listening to him. Otherwise it goes as typed.
         let spoken = said && self.voices.is_listening(session_id);
         let text = if spoken {
-            crate::voice::note::wrap(&queued.text, None)
+            crate::voice::note::wrap(&queued.text)
         } else {
             queued.text.clone()
         };
+        // Sent once his turn has ended, so it never cuts off the end of what
+        // he's saying.
         let sent = self.send_follow_up_admitted(
             id,
             session_id,
@@ -377,6 +380,7 @@ impl Core {
                 purpose: TurnPurpose::Message,
                 spoken,
             },
+            false,
         );
         {
             let conn = self.lock()?;
@@ -935,7 +939,8 @@ impl Core {
         // Answering the latest result handles it. Read it before sending, so a
         // quick reply to the follow-up isn't taken as handled too.
         let answered = store::latest_finished_turn(&*self.lock()?, session_id)?;
-        let outcome = self.send_follow_up_admitted(id, session_id, text, files, options);
+        let outcome =
+            self.send_follow_up_admitted(id, session_id, text, files, options, options.spoken);
         if outcome.is_ok()
             && let Some(turn_id) = answered
             // The follow-up was sent; failing to record the review mustn't
@@ -971,6 +976,8 @@ impl Core {
         Ok(())
     }
 
+    /// `cut_in`: a turn just spoken to him, so once it's taken whatever he's
+    /// still saying stops.
     fn send_follow_up_admitted(
         &self,
         id: ActionId,
@@ -978,6 +985,7 @@ impl Core {
         text: &str,
         files: &[String],
         options: TurnOptions<'_>,
+        cut_in: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let (text, files) = prompt_with_files(text, files)?;
         let session = store::require_session(&*self.lock()?, session_id)?;
@@ -991,9 +999,10 @@ impl Core {
         // is running whose spoken mark this could change. A turn that fails to
         // start leaves the session typed again.
         let _was = self.sessions.set_spoken(session_id, options.spoken);
-        if options.spoken {
-            // Taken: his quick reaction to it is said now, before his reply.
-            self.voices.admitted(id, session_id);
+        if cut_in {
+            // Taken: whatever he's still saying stops, so his answer to this
+            // isn't kept waiting behind it.
+            self.voices.cancel(session_id);
         }
         let outcome = self.start_follow_up(id, &session, &text, &files, options);
         if outcome.is_err() {

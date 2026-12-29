@@ -9236,9 +9236,6 @@ export const mockBackend: Backend = {
   },
   voiceStatus: () => delay(() => mockVoiceStatus()),
   // The browser preview has no speech service: it hears a fixed question and says nothing.
-  voiceWarm: () => delay(() => undefined),
-  voicePrepareAck: () => delay(() => undefined),
-  voiceCancelAck: () => delay(() => undefined),
   voiceListen: (onEvent) =>
     delay(() => {
       if (!mockVoiceKey) fail({ kind: "invalid", message: MOCK_NO_VOICE_KEY });

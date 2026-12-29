@@ -142,7 +142,6 @@ pub(crate) fn status_line(item: &SessionItem) -> Option<String> {
         SessionItem::Plan { .. } => Some("Planning".to_owned()),
         SessionItem::WebSearch { .. } => Some("Searching the web".to_owned()),
         SessionItem::Warning { .. }
-        | SessionItem::Acknowledgement { .. }
         | SessionItem::UserMessage { .. }
         | SessionItem::TurnDiff { .. }
         | SessionItem::ToolImage { .. } => None,
