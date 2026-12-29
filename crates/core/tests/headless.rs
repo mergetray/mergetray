@@ -359,32 +359,81 @@ fn setup_fake_stopped_tailscale_env(root: &Path) -> (std::path::PathBuf, std::pa
     (tools, shell)
 }
 
+/// Matches `database()` in `mergetray-headless.rs` so tests work under both
+/// debug (`cargo test`) and release (`cargo test --release`) profiles.
+fn test_database_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(if cfg!(debug_assertions) {
+        "mergetray-dev.sqlite"
+    } else {
+        "mergetray.sqlite"
+    })
+}
+
+/// Ensures a spawned `serve` daemon is always terminated and reaped even if
+/// startup or a test assertion fails before `SIGTERM`.
+struct DaemonGuard(Option<Child>);
+
+impl DaemonGuard {
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn stop_with_sigterm(mut self) -> Output {
+        let child = self.0.take().unwrap();
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _killed = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::Signal::KILL,
+            );
+            let _waited = child.wait();
+        }
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "Tests spawn the headless binary directly in serve mode"
 )]
-fn spawn_serve_daemon(data_dir: &Path, tools: &Path, shell: &Path) -> Child {
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
-        .args(["--data-dir", data_dir.to_str().unwrap(), "serve"])
-        .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
-        .env("SHELL", shell)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env("RUST_LOG", "info")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn spawn_serve_daemon(data_dir: &Path, tools: &Path, shell: &Path) -> DaemonGuard {
+    let mut daemon = DaemonGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
+            .args(["--data-dir", data_dir.to_str().unwrap(), "serve"])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("SHELL", shell)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
 
-    let admin_sock = data_dir.join("mergetray-dev.admin.sock");
+    let admin_sock = test_database_path(data_dir).with_extension("admin.sock");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let exited = daemon.try_wait().unwrap();
+        let exited = daemon.child_mut().try_wait().unwrap();
         if exited.is_some() {
             let mut err = String::new();
-            let _read = daemon.stderr.take().unwrap().read_to_string(&mut err);
+            let _read = daemon
+                .child_mut()
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err);
             assert!(
                 exited.is_none(),
                 "serve mode exited early ({exited:?}) on /dev/null stdin:\n{err}"
@@ -405,6 +454,7 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
     // Keep the directory path short enough for macOS's 103-byte Unix socket
     // `sun_path` limit after `/private` canonicalization.
     let data_dir = dir.path().join("d");
+    let db_path = test_database_path(&data_dir);
     let cli = |args: &[&str]| run_headless_cli_ok(&data_dir, &tools, &shell, args);
 
     // 1. Offline status before initialization and offline enable before daemon start.
@@ -417,7 +467,7 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
         status.contains("Tailscale: not running (Stopped)"),
         "{status}"
     );
-    assert!(!data_dir.join("mergetray-dev.sqlite").exists());
+    assert!(!db_path.exists());
 
     let enabled = cli(&["remote", "enable", "--port", "48111"]);
     assert!(
@@ -431,8 +481,8 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
 
     // 2. Start `serve` with stdin connected to /dev/null (as under launchd/systemd).
     let mut daemon = spawn_serve_daemon(&data_dir, &tools, &shell);
-    let admin_sock = data_dir.join("mergetray-dev.admin.sock");
-    let control_sock = data_dir.join("mergetray-dev.control.sock");
+    let admin_sock = db_path.with_extension("admin.sock");
+    let control_sock = db_path.with_extension("control.sock");
     assert_eq!(
         std::fs::symlink_metadata(&admin_sock)
             .unwrap()
@@ -442,7 +492,7 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
         0o600
     );
     std::thread::sleep(Duration::from_millis(100));
-    assert!(daemon.try_wait().unwrap().is_none());
+    assert!(daemon.child_mut().try_wait().unwrap().is_none());
 
     // 3. Control socket remains isolated from remote admin requests.
     let mut ctrl = UnixStream::connect(&control_sock).unwrap();
@@ -455,6 +505,7 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
     // 4. Live CLI commands talk to the running `serve` daemon.
     let status = cli(&["remote", "status"]);
     assert!(status.contains("Engine: running"), "{status}");
+    assert!(status.contains("Version: "), "{status}");
     assert!(
         status.contains("Remote access: enabled (port 48111)"),
         "{status}"
@@ -486,12 +537,7 @@ fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
     assert!(status.contains("Host listener: disabled"), "{status}");
 
     // 5. SIGTERM shuts down cleanly and startup logs surfaced the listener error.
-    rustix::process::kill_process(
-        rustix::process::Pid::from_child(&daemon),
-        rustix::process::Signal::TERM,
-    )
-    .unwrap();
-    let output = daemon.wait_with_output().unwrap();
+    let output = daemon.stop_with_sigterm();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "serve mode wrote to stdout");
     let stderr = String::from_utf8(output.stderr).unwrap();

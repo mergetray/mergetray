@@ -113,6 +113,16 @@ fn command() -> Result<(), Error> {
         writeln!(io::stdout(), "{USAGE}")?;
         return Ok(());
     }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--version"))
+        || first.as_deref() == Some(std::ffi::OsStr::new("-V"))
+    {
+        writeln!(
+            io::stdout(),
+            "mergetray-headless {}",
+            headless_app_version()
+        )?;
+        return Ok(());
+    }
     let directory = args.next().filter(|path| !path.is_empty());
     if first.as_deref() != Some(std::ffi::OsStr::new("--data-dir")) {
         return Err(USAGE.into());
@@ -175,6 +185,17 @@ fn remote(directory: &Path, args: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Application version advertised in remote handshakes. Defaults to the crate
+/// version (`0.1.0` for local source builds) and can be set at build time via
+/// `MERGETRAY_APP_VERSION` (for example `0.3.N`) to match a released desktop build.
+fn headless_app_version() -> String {
+    option_env!("MERGETRAY_APP_VERSION")
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_owned()
+}
+
 fn start_engine(
     directory: &Path,
     on_change: Option<ChangeNotifier>,
@@ -183,6 +204,7 @@ fn start_engine(
     let directory = directory.canonicalize()?;
     let database = database(&directory);
     let mut deps = CoreDeps::system(ToolPaths::resolve(), directory.join("worktrees"));
+    deps.app_version = headless_app_version();
     let executable = std::env::current_exe()?.to_string_lossy().into_owned();
     deps.signals = Some(AgentSignals {
         socket: database.with_extension("control.sock"),

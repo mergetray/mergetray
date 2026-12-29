@@ -34,7 +34,15 @@ On the host Mac, paired clients appear under **Paired computers**. Choose **Revo
 
 ## Run an always-on headless host
 
-On a Mac Mini, Mac Studio, or headless box, you can run `mergetray-headless` in the background instead of keeping the desktop app open. Build the release binary from a source checkout matching your client Mac’s MergeTray version (see [Run the headless engine](/docs/integrations/run-the-headless-engine/)).
+On a Mac Mini, Mac Studio, or headless box, you can run `mergetray-headless` in the background instead of keeping the desktop app open.
+
+Build `mergetray-headless` from the source checkout that matches your client Mac’s MergeTray version (see [Run the headless engine](/docs/integrations/run-the-headless-engine/)). A default source build reports version `0.1.0` (matching a locally built desktop app). To pair with a released desktop client (such as `0.3.42`), check out that release tag and set `MERGETRAY_APP_VERSION` at build time so the advertised versions match:
+
+```sh
+git checkout v0.3.42
+MERGETRAY_APP_VERSION=0.3.42 cargo build --release -p mergetray-core --features headless --bin mergetray-headless --locked
+target/release/mergetray-headless --version
+```
 
 1. Enable remote access for a short data directory path (Unix sockets on macOS have a 103-byte path limit):
 

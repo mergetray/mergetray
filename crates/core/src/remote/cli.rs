@@ -7,6 +7,7 @@
 //! boundary.
 
 use std::fmt::Write as _;
+use std::fs::{OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,10 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait for [`crate::remote::RemoteHostManager`] to finish binding or failing
 /// after `enable`/`disable` (`tailscale ip` has a 10 s command timeout).
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long to retry `admin.sock` when `.mergetray-engine.lock` is already held
+/// by a starting engine before reporting that the directory is busy/starting.
+const STARTUP_WAIT: Duration = Duration::from_secs(2);
+const STARTUP_RETRY: Duration = Duration::from_millis(50);
 const BUSY_REPLY: &[u8] =
     br#"{"status":"error","message":"MergeTray is busy handling other admin requests. Try again."}"#;
 
@@ -93,14 +98,18 @@ enum AdminResponse {
 enum AdminResult {
     Status {
         device: DeviceIdentity,
+        app_version: String,
         state: Box<RemoteAccessState>,
         tailscale: TailscaleDiscovery,
     },
     Enabled {
         config: RemoteAccessConfig,
         host_status: RemoteHostStatus,
+        reconciled: bool,
     },
-    Disabled,
+    Disabled {
+        reconciled: bool,
+    },
     PairingCodeCreated {
         code: String,
         expires_at: Timestamp,
@@ -275,10 +284,12 @@ fn handle_live_request(core: &Core, request: AdminRequest) -> Result<AdminResult
     match request {
         AdminRequest::Status => {
             let device = core.device_identity()?;
+            let app_version = core.app_version().to_owned();
             let state = core.remote_access_state()?;
             let tailscale = core.tailscale_discovery();
             Ok(AdminResult::Status {
                 device,
+                app_version,
                 state: Box::new(state),
                 tailscale,
             })
@@ -297,11 +308,12 @@ fn handle_live_request(core: &Core, request: AdminRequest) -> Result<AdminResult
                 ));
             };
             let version = core.remote_host_config_version();
-            let _reconciled = core.wait_for_remote_host_reconcile(version, RECONCILE_TIMEOUT);
+            let reconciled = core.wait_for_remote_host_reconcile(version, RECONCILE_TIMEOUT);
             let host_status = core.remote_host_status();
             Ok(AdminResult::Enabled {
                 config,
                 host_status,
+                reconciled,
             })
         }
         AdminRequest::Disable => {
@@ -313,8 +325,8 @@ fn handle_live_request(core: &Core, request: AdminRequest) -> Result<AdminResult
                 },
             )?;
             let version = core.remote_host_config_version();
-            let _reconciled = core.wait_for_remote_host_reconcile(version, RECONCILE_TIMEOUT);
-            Ok(AdminResult::Disabled)
+            let reconciled = core.wait_for_remote_host_reconcile(version, RECONCILE_TIMEOUT);
+            Ok(AdminResult::Disabled { reconciled })
         }
         AdminRequest::Pair => {
             let outcome = core.dispatch(Actor::Human, Action::CreatePairingCode)?;
@@ -388,16 +400,44 @@ fn run_command_inner(
     };
 
     let socket = admin_socket_path(database);
-    match call_admin_socket(&socket, &request) {
-        Ok(AdminResponse::Ok { result }) => Ok(format_live_result(&result)),
-        Ok(AdminResponse::Error { message }) => Err(message),
-        Err(error) => match error.kind() {
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
-                run_offline(request, directory, database, resolve_tools)
-            }
-            _ => Err(format!("Could not reach the running engine: {error}")),
-        },
+    let started = Instant::now();
+    loop {
+        match call_admin_socket(&socket, &request) {
+            Ok(AdminResponse::Ok { result }) => return Ok(format_live_result(&result)),
+            Ok(AdminResponse::Error { message }) => return Err(message),
+            Err(error) => match error.kind() {
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                    if !is_engine_lock_held(database) {
+                        return run_offline(request, directory, database, resolve_tools);
+                    }
+                    let remaining = STARTUP_WAIT.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(format!(
+                            "An engine in {} is starting up or owned by another MergeTray instance (admin socket is not ready). Try again in a moment.",
+                            directory.display()
+                        ));
+                    }
+                    thread::sleep(remaining.min(STARTUP_RETRY));
+                }
+                _ => return Err(format!("Could not reach the running engine: {error}")),
+            },
+        }
     }
+}
+
+/// Checks whether another process currently holds `.mergetray-engine.lock` or
+/// the database lock file without creating any files.
+fn is_engine_lock_held(database: &Path) -> bool {
+    let candidates = [
+        database.with_file_name(".mergetray-engine.lock"),
+        database.with_extension("lock"),
+    ];
+    candidates.iter().any(|path| {
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    })
 }
 
 fn call_admin_socket(socket: &Path, request: &AdminRequest) -> io::Result<AdminResponse> {
@@ -435,7 +475,7 @@ fn run_offline(
                 let device = core.device_identity()?;
                 let state = core.remote_access_state()?;
                 let tailscale = core.tailscale_discovery();
-                Ok(format_status(false, &device, &state, &tailscale))
+                Ok(format_status(false, &device, None, &state, &tailscale))
             })
         }
         AdminRequest::Enable { port } => {
@@ -625,23 +665,41 @@ fn format_live_result(result: &AdminResult) -> String {
     match result {
         AdminResult::Status {
             device,
+            app_version,
             state,
             tailscale,
-        } => format_status(true, device, state, tailscale),
+        } => format_status(true, device, Some(app_version.as_str()), state, tailscale),
         AdminResult::Enabled {
             config,
             host_status,
-        } => match host_status {
-            RemoteHostStatus::Listening { address } => {
-                format!("Remote access enabled.\nHost listener: listening on {address}")
+            reconciled,
+        } => {
+            if !reconciled {
+                return format!(
+                    "Remote access enabled (port {}), but the listener update is still pending.\nRun `remote status` shortly to confirm the listening address.",
+                    config.port
+                );
             }
-            RemoteHostStatus::Error { message } => format!(
-                "Remote access enabled (port {}), but the host listener could not start:\n{message}\nThe engine will keep retrying until Tailscale is available.",
-                config.port
-            ),
-            RemoteHostStatus::Disabled => format!("Remote access enabled (port {}).", config.port),
-        },
-        AdminResult::Disabled => "Remote access disabled.".to_owned(),
+            match host_status {
+                RemoteHostStatus::Listening { address } => {
+                    format!("Remote access enabled.\nHost listener: listening on {address}")
+                }
+                RemoteHostStatus::Error { message } => format!(
+                    "Remote access enabled (port {}), but the host listener could not start:\n{message}\nThe engine will keep retrying until Tailscale is available.",
+                    config.port
+                ),
+                RemoteHostStatus::Disabled => {
+                    format!("Remote access enabled (port {}).", config.port)
+                }
+            }
+        }
+        AdminResult::Disabled { reconciled } => {
+            if *reconciled {
+                "Remote access disabled.".to_owned()
+            } else {
+                "Remote access saved as disabled, but stopping the listener is still pending.\nRun `remote status` shortly to confirm it stopped.".to_owned()
+            }
+        }
         AdminResult::PairingCodeCreated {
             code,
             expires_at,
@@ -678,6 +736,7 @@ fn format_live_result(result: &AdminResult) -> String {
 fn format_status(
     engine_running: bool,
     device: &DeviceIdentity,
+    app_version: Option<&str>,
     state: &RemoteAccessState,
     tailscale: &TailscaleDiscovery,
 ) -> String {
@@ -687,6 +746,9 @@ fn format_status(
         "Engine: {}",
         if engine_running { "running" } else { "stopped" }
     );
+    if let Some(version) = app_version {
+        let _written = writeln!(out, "Version: {version}");
+    }
     let _written = writeln!(out, "Device: {} ({})", device.name, device.id);
     let _written = writeln!(
         out,

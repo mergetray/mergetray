@@ -43,7 +43,7 @@ target/release/mergetray-headless --data-dir "$HOME/.mergetray-host" serve
 
 In `serve` mode, `mergetray-headless` ignores standard input EOF (so services with `/dev/null` stdin stay running), writes no JSON events to standard output, and stops cleanly on `SIGINT` or `SIGTERM`. Startup logs on standard error report the database path, device name, and Tailscale bind address or listener error.
 
-Note that debug and release builds use separate database filenames (`mergetray-dev.sqlite` vs `mergetray.sqlite`) inside `--data-dir`, so use the same build flavor for `serve` and CLI subcommands against that directory.
+Note that debug and release builds use separate database filenames (`mergetray-dev.sqlite` vs `mergetray.sqlite`) inside `--data-dir`, so use the same build flavor for `serve` and CLI subcommands against that directory. When pairing with a released desktop app (`0.3.N`), build from that matching release tag with `MERGETRAY_APP_VERSION=0.3.N` set in the build environment (check the embedded version with `mergetray-headless --version`).
 
 ## Manage remote access from the CLI
 

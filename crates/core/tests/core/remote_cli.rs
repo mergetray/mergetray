@@ -388,3 +388,92 @@ fn live_admin_server_surfaces_listener_errors_in_enable_status_and_pair() {
     drop(manager);
     core.shutdown();
 }
+
+#[test]
+fn live_admin_server_reports_pending_reconciliation_when_wait_does_not_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mergetray-dev.sqlite");
+    let core = Arc::new(
+        Core::open_in_data_dir(
+            &db,
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(1_700_000_000_000))),
+                dir.path(),
+            ),
+        )
+        .unwrap(),
+    );
+    // Start AdminServer without a RemoteHostManager so `wait_for_remote_host_reconcile`
+    // returns `false` immediately, exercising the pending-reconciliation output path.
+    let admin = AdminServer::start(Arc::clone(&core), admin_socket_path(&db)).unwrap();
+    let tools = empty_tools();
+
+    let enabled =
+        run_command_with_tools(&args(&["enable"]), dir.path(), &db, tools.clone()).unwrap();
+    assert!(enabled.contains("pending"), "{enabled}");
+    assert!(core.remote_access_config().unwrap().enabled);
+
+    let disabled = run_command_with_tools(&args(&["disable"]), dir.path(), &db, tools).unwrap();
+    assert!(disabled.contains("pending"), "{disabled}");
+    assert!(!core.remote_access_config().unwrap().enabled);
+
+    drop(admin);
+    core.shutdown();
+}
+
+#[test]
+fn remote_status_does_not_report_stopped_while_directory_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mergetray-dev.sqlite");
+    let lock_path = db.with_file_name(".mergetray-engine.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    // Directory is locked by a starting (or non-headless) engine, and neither
+    // the database nor admin.sock exists yet.
+    let err =
+        run_command_with_tools(&args(&["status"]), dir.path(), &db, empty_tools()).unwrap_err();
+    assert!(!err.contains("stopped (not initialized)"), "{err}");
+    assert!(
+        err.contains("starting") || err.contains("already using"),
+        "{err}"
+    );
+    assert!(!db.exists());
+    drop(lock_file);
+
+    // When admin.sock comes up while a retry is waiting on a locked directory,
+    // `remote status` connects seamlessly.
+    let core = Arc::new(
+        Core::open_in_data_dir(
+            &db,
+            deps(
+                Arc::new(FakeGitHub::default()),
+                Arc::new(ManualClock::new(Timestamp::from_millis(1_700_000_000_000))),
+                dir.path(),
+            ),
+        )
+        .unwrap(),
+    );
+    let socket = admin_socket_path(&db);
+    let server_core = Arc::clone(&core);
+    let server_socket = socket.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        AdminServer::start(server_core, server_socket).unwrap()
+    });
+
+    let status =
+        run_command_with_tools(&args(&["status"]), dir.path(), &db, empty_tools()).unwrap();
+    assert!(status.contains("Engine: running"), "{status}");
+
+    let admin = handle.join().unwrap();
+    drop(admin);
+    core.shutdown();
+}
