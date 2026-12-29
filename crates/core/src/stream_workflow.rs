@@ -478,7 +478,9 @@ pub(crate) fn view(
             || pending(RuleId::LocalReviewAvailable)
             || pending(RuleId::LocalReReviewAvailable)
             || pending(RuleId::LocalCommentsOpen)
-            || pending(RuleId::PrReadyToCreate))
+            || pending(RuleId::PrReadyToCreate)
+            || pending(RuleId::LocalReadyToCommit)
+            || pending(RuleId::LocalReadyToMerge))
     {
         deliver_starts.reverse();
     }

@@ -482,6 +482,128 @@ it("leaves out tools it doesn't know and keeps the rest of a layout", async () =
   }
 });
 
+/** A stream in a repository with no GitHub remote. */
+async function localStream() {
+  const registered = await mockBackend.dispatch({
+    type: "register_repository",
+    path: `/tmp/local-only-${crypto.randomUUID()}`,
+  });
+  if (registered.type !== "repository_registered") throw new Error("Expected a repository");
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Local work",
+    intent: "",
+    repositoryId: registered.repository.id,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a stream");
+  return created;
+}
+
+/** Gives the saved group holding `tool` the id `id`. */
+function withGroupId(layout: unknown, tool: string, id: string): unknown {
+  const rename = (node: unknown): unknown => {
+    if (typeof node !== "object" || node === null || !("data" in node)) return node;
+    const data: unknown = node.data;
+    if (Array.isArray(data)) {
+      const children: unknown[] = data;
+      return { ...node, data: children.map(rename) };
+    }
+    if (typeof data === "object" && data !== null && "views" in data && Array.isArray(data.views)) {
+      const views: unknown[] = data.views;
+      if (views.includes(tool)) return { ...node, data: { ...data, id } };
+    }
+    return node;
+  };
+  if (typeof layout !== "object" || layout === null || !("grid" in layout))
+    throw new Error("Expected a saved layout");
+  const grid: unknown = layout.grid;
+  if (typeof grid !== "object" || grid === null || !("root" in grid))
+    throw new Error("Expected a saved layout");
+  return { ...layout, grid: { ...grid, root: rename(grid.root) }, activeGroup: id };
+}
+
+const unstarred = (arrangement: string[][]) =>
+  arrangement.map((group) => group.map((tool) => tool.replace("*", "")));
+
+it("hides Pull Request without a GitHub remote and keeps it for GitHub streams", async () => {
+  await setAlpha([]);
+  const [github] = await streamIds();
+  const created = await localStream();
+
+  const first = await open(github);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  const arranged = groups(first.host).map((group) => group.map((tool) => tool.replace("*", "")));
+  expect(arranged.flat()).toContain("Pull Request");
+  first.close();
+
+  const local = await open(created.stream.id);
+  try {
+    expect(groups(local.host).flat().join()).not.toContain("Pull Request");
+    expect(
+      currentToolsMenu()
+        .filter((entry) => entry.type !== "separator")
+        .map((entry) => entry.label),
+    ).not.toContain("Pull Request");
+    // Arranging tools here saves the shared layout.
+    pressTab(local.host, "Code");
+    await chooseTool(local.host, "Split right");
+    await settle(50);
+  } finally {
+    local.close();
+  }
+
+  const reopened = await open(github);
+  try {
+    expect(
+      groups(reopened.host)
+        .flat()
+        .map((tool) => tool.replace("*", "")),
+    ).toContain("Pull Request");
+  } finally {
+    reopened.close();
+  }
+});
+
+it("keeps Pull Request in a group of its own when a stream without a GitHub remote saves", async () => {
+  await setAlpha([]);
+  const [github] = await streamIds();
+  const created = await localStream();
+
+  const first = await open(github);
+  await chooseTool(first.host, "Pull Request");
+  await chooseTool(first.host, "Split right");
+  const arranged = groups(first.host);
+  expect(arranged).toContainEqual(["*Pull Request"]);
+  first.close();
+  // Not an id the local stream's dock could give a group of its own.
+  rememberToolLayout(
+    "workflow",
+    withGroupId(rememberedToolLayout("workflow"), "pull-request", "pull-request-alone"),
+  );
+
+  const local = await open(created.stream.id);
+  try {
+    expect(groups(local.host)).not.toContainEqual(["*Pull Request"]);
+    // Choosing a tab saves the shared layout, without the Pull Request group.
+    pressTab(local.host, "Code");
+    await settle(50);
+  } finally {
+    local.close();
+  }
+
+  const reopened = await open(github);
+  try {
+    expect(groups(reopened.host)).toContainEqual(["*Pull Request"]);
+    expect(unstarred(groups(reopened.host))).toEqual(unstarred(arranged));
+  } finally {
+    reopened.close();
+  }
+});
+
 it("names restored tools as they're called now, not as a saved layout had them", async () => {
   await setAlpha([]);
   const [id] = await streamIds();
@@ -1272,6 +1394,141 @@ it("remembers undocked windows with the layout, through the app closing, and ope
     await settle();
     expect(tabsIn(second.panelWindow.document)).toEqual(["Code"]);
     expect(docked(again.host)).not.toContain("Code");
+  } finally {
+    again.close();
+  }
+});
+
+it("keeps an undocked window of only Pull Request for GitHub streams", async () => {
+  await setAlpha([]);
+  const [github] = await streamIds();
+  const created = await localStream();
+  const first = fakePanelWindow();
+  const stream = await open(github);
+  const undock = tabMenu(stream.host, "Pull Request").find((item) => item.textContent === "Undock");
+  act(() => {
+    undock?.click();
+  });
+  act(() => {
+    first.panelWindow.dispatchEvent(new Event("load"));
+  });
+  await settle();
+  expect(tabsIn(first.panelWindow.document)).toEqual(["Pull Request"]);
+  stream.close();
+
+  // The local stream has nothing for the window, so it closes.
+  const local = await open(created.stream.id);
+  try {
+    expect(first.close).toHaveBeenCalled();
+    pressTab(local.host, "Code");
+    await settle(50);
+  } finally {
+    local.close();
+  }
+  expect(JSON.stringify(rememberedToolLayout("workflow"))).toMatch(/"windows".*"pull-request"/);
+
+  // A GitHub stream opens it again.
+  const second = fakePanelWindow();
+  const opened = vi.spyOn(window, "open");
+  opened.mockClear();
+  const again = await open(github);
+  try {
+    expect(opened).toHaveBeenCalled();
+    act(() => {
+      second.panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(tabsIn(second.panelWindow.document)).toEqual(["Pull Request"]);
+    expect(docked(again.host)).not.toContain("Pull Request");
+  } finally {
+    again.close();
+  }
+});
+
+it("keeps Pull Request in an undocked window it shares, for GitHub streams", async () => {
+  await setAlpha([]);
+  const [github] = await streamIds();
+  const created = await localStream();
+  const tool = (id: string, title: string) => ({ id, contentComponent: "tool", title });
+  rememberToolLayout("workflow", {
+    grid: {
+      root: {
+        type: "branch",
+        data: [
+          {
+            type: "leaf",
+            data: { views: ["context", "workflow", "activity"], activeView: "context", id: "main" },
+            size: 1000,
+          },
+        ],
+      },
+      width: 1000,
+      height: 600,
+      orientation: "HORIZONTAL",
+    },
+    panels: {
+      context: tool("context", "Context"),
+      workflow: tool("workflow", "Workflow"),
+      activity: tool("activity", "Activity"),
+    },
+    activeGroup: "main",
+    sessionsDocked: true,
+    windows: [
+      {
+        left: 100,
+        top: 100,
+        width: 600,
+        height: 500,
+        layout: {
+          grid: {
+            root: {
+              type: "branch",
+              data: [
+                {
+                  type: "leaf",
+                  data: { views: ["code", "pull-request"], activeView: "code", id: "undocked" },
+                  size: 600,
+                },
+              ],
+            },
+            width: 600,
+            height: 500,
+            orientation: "HORIZONTAL",
+          },
+          panels: {
+            code: tool("code", "Code"),
+            "pull-request": tool("pull-request", "Pull Request"),
+          },
+          activeGroup: "undocked",
+        },
+      },
+    ],
+  });
+  const { panelWindow } = fakePanelWindow();
+  const first = await open(github);
+  act(() => {
+    panelWindow.dispatchEvent(new Event("load"));
+  });
+  await settle();
+  expect(tabsIn(panelWindow.document)).toEqual(["Code", "Pull Request"]);
+  first.close();
+
+  const local = await open(created.stream.id);
+  try {
+    expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
+    // Choosing a tab saves the shared layout, with the window as this stream has it.
+    pressTab(local.host, "Workflow");
+    await settle(50);
+  } finally {
+    local.close();
+  }
+  expect(JSON.stringify(rememberedToolLayout("workflow"))).toMatch(/"windows".*"pull-request"/);
+
+  // The window stays open between streams, and a GitHub stream fills it as it was.
+  const again = await open(github);
+  try {
+    expect(tabsIn(panelWindow.document)).toEqual(["Code", "Pull Request"]);
+    expect(docked(again.host)).not.toContain("Pull Request");
   } finally {
     again.close();
   }

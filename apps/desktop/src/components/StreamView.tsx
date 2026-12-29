@@ -395,6 +395,13 @@ function StreamViewContent({
     };
     open.finished.then(done, done);
   }, [editingNote]);
+  // Without a GitHub remote there's no pull request to show or jump to.
+  const githubRemote = detail.data?.repository?.repository.repo !== null;
+  // Tools this stream can't show, which saving keeps for the streams that can.
+  const hiddenTools = useRef<readonly Tab[]>([]);
+  useLayoutEffect(() => {
+    hiddenTools.current = githubRemote ? [] : ["pull-request"];
+  }, [githubRemote]);
   const [, refreshTools] = useReducer((count: number) => count + 1, 0);
   // Dockview only reports changes made after subscribing.
   const watchLayout = (api: DockviewApi) => {
@@ -413,13 +420,13 @@ function StreamViewContent({
       previousTabs = tabs;
       if (structureChanged || activePanelChanged) refreshTools();
       if (structureChanged || selectionChanged || reasons.has("geometry"))
-        saveToolLayout(api, "workflow");
+        saveToolLayout(api, "workflow", hiddenTools.current);
     });
     // Undocked windows are saved with the layout too; tab changes there can
     // show or hide panels like Code without changing the main window's tab.
     const stopWindowWatch = onWindowLayoutChange(api, () => {
       refreshTools();
-      saveToolLayout(api, "workflow");
+      saveToolLayout(api, "workflow", hiddenTools.current);
     });
     layoutWatch.current = {
       dispose: () => {
@@ -463,7 +470,7 @@ function StreamViewContent({
       setSelectedSession({ kind: "session", id: request.sessionId });
     } else if (request.tab === "sessions") showSessions();
     else if (request.tab === "code") showCode();
-    else if (request.tab !== null) {
+    else if (request.tab !== null && !hiddenTools.current.includes(request.tab)) {
       if (dock) revealTool(dock, { value: request.tab, label: TOOL_LABELS[request.tab] });
       selectTab(request.tab);
     }
@@ -585,13 +592,19 @@ function StreamViewContent({
           }
         : {}),
     },
-    {
-      value: "pull-request",
-      label: "Pull Request",
-      ...(data.pullRequest === null
-        ? {}
-        : { badge: <span className="head-count">#{data.pullRequest.snapshot.number}</span> }),
-    },
+    ...(githubRemote
+      ? [
+          {
+            value: "pull-request" as const,
+            label: "Pull Request",
+            ...(data.pullRequest === null
+              ? {}
+              : {
+                  badge: <span className="head-count">#{data.pullRequest.snapshot.number}</span>,
+                }),
+          },
+        ]
+      : []),
     { value: "workflow", label: "Workflow" },
     {
       value: "activity",
@@ -664,10 +677,12 @@ function StreamViewContent({
         break;
       case "pull_request":
       case "pull_request_comment":
-        showSection(`pr-${target.number}`, "pull-request");
+        if (githubRemote) showSection(`pr-${target.number}`, "pull-request");
         break;
       case "pull_requests":
-        showSection("section-pull-requests", "pull-request");
+        // Without a GitHub remote, the work to commit or merge is in Code.
+        if (githubRemote) showSection("section-pull-requests", "pull-request");
+        else showCode();
         break;
       case "worktree":
         setWorktreeOpen(true);
@@ -861,7 +876,7 @@ function StreamViewContent({
     const restored = resetToolLayout(dock, "workflow", tabItems);
     arrangeTools(dock, restored, "context");
     // Every stream opens in what the reset shows.
-    saveResetToolLayout(dock, "workflow", restored);
+    saveResetToolLayout(dock, "workflow", restored, hiddenTools.current);
     refreshTools();
     watchLayout(dock);
   };
@@ -897,7 +912,7 @@ function StreamViewContent({
         api={dock}
         items={tabItems}
         onSaveDefault={() => {
-          if (dock) saveDefaultToolLayout(dock, "workflow");
+          if (dock) saveDefaultToolLayout(dock, "workflow", hiddenTools.current);
         }}
         onReset={resetLayout}
       />

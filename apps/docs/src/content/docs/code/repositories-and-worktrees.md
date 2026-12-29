@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-Open **Settings → Repositories → Add repository**. Use **Choose…** to select an existing Git repository, or enter its folder path and select **Check**. Confirm the folder and default branch, then choose **Add repository**. Any local Git repository works, with no remote or a non-GitHub remote. Linking and opening pull requests needs a GitHub repository.
+Open **Settings → Repositories → Add repository**. Use **Choose…** to select an existing Git repository, or enter its folder path and select **Check**. Confirm the folder and default branch, then choose **Add repository**. Any local Git repository works, with no remote or a non-GitHub remote. Linking and opening pull requests needs a GitHub repository. Without one, streams have no **Pull Request** tab or pull request workflow steps, and the next step asks you to commit your reviewed changes with **Commit**, then merge them into the default branch yourself.
 
 Each repository card has a **Default workflow** menu for new streams and an **Agent project config** setting controlling whether Codex, Claude Code, Pi, and Antigravity can load repository settings, hooks, extensions, and MCP servers across its worktrees (repositories already trusted in `~/.codex/config.toml` are trusted automatically for Codex until overridden here). See [Run a workflow in a stream](/docs/workflows/run-a-workflow-in-a-stream/#switch-workflows-or-change-the-repository-default) and [Choose agents, models, and permissions](/docs/agents/choose-agents-models-and-permissions/).
 
