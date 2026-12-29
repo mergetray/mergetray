@@ -703,11 +703,11 @@
     paintSoon();
     if (on) boardEl.focus();
   }
-  // A screen or a component goes back to the page; the canvas does the rest.
+  // A screen, a component or a token page goes back to the page; the canvas does the rest.
   layersPanel?.addEventListener(
     "click",
     (event) => {
-      if (isOpen() && event.target.closest?.("button[data-route], button[data-component]")) show(false);
+      if (isOpen() && event.target.closest?.("button[data-route], button[data-component], button[data-token]")) show(false);
     },
     true,
   );

@@ -719,3 +719,15 @@ describe("the selection while a layer moves", () => {
   });
 });
 
+
+describe("leaving the sketch from Layers", () => {
+  it("closes the sketch when a token page opens, like a screen or a component", async () => {
+    expect(document.body.classList.contains("sketching")).toBe(true);
+    const token = document.createElement("button");
+    token.dataset.token = "colors";
+    document.getElementById("layers").append(token);
+    token.click();
+    expect(document.body.classList.contains("sketching")).toBe(false);
+    token.remove();
+  });
+});
