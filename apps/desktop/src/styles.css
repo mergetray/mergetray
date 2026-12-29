@@ -4591,6 +4591,31 @@ button.action-summary:hover .action-chevron {
   overflow: auto;
 }
 
+/* The canvas reaches the panel's sides and bottom; only the top keeps the
+   panel's inset. What sits above the canvas (the toolbar when it isn't in the
+   tab row, notices, a server's status) keeps the side inset too. The canvas
+   fills the panel (its stage scrolls on its own), so the panel scrolls only
+   when what's above is taller than it, such as a preview to tear down. */
+.stream-tab-scroll:has(> .design-tab) {
+  padding: 16px 0 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.stream-tab-scroll > .design-tab > :not(.design-stage) {
+  margin-inline: 16px;
+}
+
+.stream-tab-scroll > .design-tab .design-frame {
+  border-width: 1px 0 0;
+}
+
+/* Without a page (the empty state, the servers, a simulator), the stage keeps
+   its inset so nothing runs into the window's edges. */
+.stream-tab-scroll > .design-tab > .design-stage:not(:has(> .design-frame)) {
+  padding: 0 16px 16px;
+}
+
 .design-frame {
   flex: none;
   width: 100%;
@@ -4599,6 +4624,15 @@ button.action-summary:hover .action-chevron {
   min-height: 320px;
   border: 1px solid var(--border);
   background: white;
+}
+
+/* Until its page loads, the app's surface behind it, so nothing flashes white.
+   An empty frame is a light document: matching it keeps it see-through,
+   instead of an opaque white in dark mode. Once loaded, the page prefers the
+   app's scheme, as it would in a browser. */
+.design-frame:not([data-loaded]) {
+  background: var(--surface);
+  color-scheme: light;
 }
 
 /* Shows while the native view is hidden under a dialog, a menu or Dingus.

@@ -134,6 +134,7 @@ pub(super) fn call(core: &Core, name: &str, args: &Value) -> Result<Value, CoreE
                 // A session shows in Sessions.
                 tab: tab.or(session_id.map(|_| StreamTab::Sessions)),
                 session_id,
+                file: None,
             }
         }
         Request::OpenView {

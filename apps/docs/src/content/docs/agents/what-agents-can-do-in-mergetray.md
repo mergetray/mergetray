@@ -86,6 +86,8 @@ An agent can follow up on existing threads outside a review. Local replies stay 
 
 When the stream's [iOS app is running in Design](/docs/code/build-previews/#preview-an-ios-app), an agent can take a screenshot of the simulator and tap, swipe, and type on it, as you do. It can only use its own stream's simulator. Tapping needs AXe installed.
 
+An agent can also restart its own stream's Design servers and hear their new addresses, for example after adding pages a running dev server didn't pick up. It can't restart another stream's.
+
 ## Set up repeat checks
 
 > Draft a routine for the app repository. Every Monday at 9 am Pacific, check recent changes to sign-in and summarize any gaps in test coverage. Leave it off so I can review it.

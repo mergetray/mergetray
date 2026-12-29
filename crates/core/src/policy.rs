@@ -216,6 +216,8 @@ impl Action {
             | Action::StartPreview { stream_id, .. }
             | Action::OpenTerminal { stream_id, .. }
             | Action::SetUpPreview { stream_id, .. }
+            | Action::DetectDesignSystem { stream_id, .. }
+            | Action::CreateDesignSystem { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
@@ -437,6 +439,14 @@ impl Action {
             Action::SimulatorInput { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::ReviewStream(*stream_id),
+                ..HUMAN
+            },
+            // An agent restarts its own stream's servers, to check what it
+            // added; MergeTray does too, after an agent writes a design system.
+            Action::RestartPreview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::Preview,
+                automation: true,
                 ..HUMAN
             },
             Action::StopPreview { stream_id, .. } | Action::SavePreviewSetup { stream_id, .. } => {
@@ -785,7 +795,9 @@ impl Core {
         }
         Ok(if let Action::SavePreviewSetup { stream_id, .. } = action {
             *stream_id == session.stream_id && self.is_preview_setup(session.id)?
-        } else if let Action::StopPreview { stream_id, .. } = action {
+        } else if let Action::StopPreview { stream_id, .. }
+        | Action::RestartPreview { stream_id, .. } = action
+        {
             *stream_id == session.stream_id
         } else {
             false

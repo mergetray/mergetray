@@ -446,6 +446,20 @@ pub(crate) fn items_for_session(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// The session's latest `limit` items, newest first.
+pub(crate) fn recent_items(
+    conn: &Connection,
+    session_id: SessionId,
+    limit: u32,
+) -> Result<Vec<SessionItem>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT item_json FROM session_items WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![session_id, limit], |row| db::json_column(row, 0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Which conversational item a stored transcript row holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConversationItemKind {

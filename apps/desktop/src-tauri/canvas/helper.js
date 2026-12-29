@@ -114,6 +114,37 @@
   // window (100vh) would grow with it, so those sizes come from a variable
   // that full page pins to a normal screen's height.
   const realHeight = Object.getOwnPropertyDescriptor(window, "innerHeight");
+  // What the canvas sets on the page's root: the screen height full page
+  // pretends, and the color scheme. In a style element of the helper's own,
+  // not the root's style attribute, which the page's framework owns: React
+  // won't patch up a root that changed before it hydrated.
+  const onRoot = { full: 0, scheme: "" };
+  let rootStyle = null;
+  const styleRoot = () => {
+    const rules = [];
+    if (onRoot.full) rules.push(`--canvas-vh: ${onRoot.full / 100}px`, `height: ${onRoot.full}px !important`);
+    if (onRoot.scheme) rules.push(`color-scheme: ${onRoot.scheme} !important`);
+    if (!rules.length && !rootStyle) return;
+    rootStyle ??= document.createElement("style");
+    rootStyle.textContent = rules.length ? `html:root { ${rules.join("; ")} }` : "";
+    if (!rootStyle.isConnected) (document.head ?? root).append(rootStyle);
+  };
+  // Hidden and locked layers: the canvas's view of the page, not edits. An
+  // attribute of its own marks each, styled from a style element of its own,
+  // so the element's style attribute (where edits are read from) is untouched.
+  // Locked ones let the pointer through, so picking on the canvas skips them.
+  let viewStyle = null;
+  const VIEWS = { hidden: "data-mergetray-hidden", locked: "data-mergetray-locked" };
+  const setView = (element, view, on) => {
+    if (!viewStyle) {
+      viewStyle = document.createElement("style");
+      viewStyle.textContent =
+        "[data-mergetray-hidden], [data-mergetray-hidden] * { visibility: hidden !important; }\n" +
+        "[data-mergetray-locked], [data-mergetray-locked] * { pointer-events: none !important; }";
+    }
+    if (!viewStyle.isConnected) (document.head ?? root).append(viewStyle);
+    element.toggleAttribute(VIEWS[view], on);
+  };
   let full = 0; // the screen height to pretend, or 0 while off
   const pinned = new WeakSet();
   const pinSizes = () => {
@@ -185,13 +216,13 @@
     full = height;
     if (full) {
       pinSizes();
-      root.style.setProperty("--canvas-vh", `${full / 100}px`);
       // Sizes in % of the window too, or a page that fills it never shrinks.
-      root.style.setProperty("height", `${full}px`, "important");
+      onRoot.full = full;
+      styleRoot();
       Object.defineProperty(window, "innerHeight", { configurable: true, get: () => full });
     } else {
-      root.style.removeProperty("--canvas-vh");
-      root.style.removeProperty("height");
+      onRoot.full = 0;
+      styleRoot();
       if (realHeight) Object.defineProperty(window, "innerHeight", realHeight);
     }
     window.dispatchEvent(new Event("resize"));
@@ -258,8 +289,12 @@
   window.addEventListener(
     "wheel",
     (event) => {
-      if (event.ctrlKey) {
-        event.preventDefault(); // a pinch would zoom the whole window
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        // A zoom is the canvas's in every tool, Navigate too: not the page's,
+        // and not the whole window's (a pinch). The canvas zooms around here.
+        const { clientX: x, clientY: y, deltaY, deltaMode, ctrlKey, metaKey } = event;
+        tell({ type: "wheel-zoom", x, y, deltaY, deltaMode, ctrlKey, metaKey });
       } else if (full && !scroller(event.target, event.deltaY)) {
         // A full page has nowhere to scroll, so the canvas moves instead.
         event.preventDefault();
@@ -276,6 +311,20 @@
     },
     { passive: false },
   );
+
+  // The desktop app's web view reports a trackpad pinch as gestures, not a
+  // wheel. Over the page they're the canvas's zoom too.
+  for (const type of ["gesturestart", "gesturechange"]) {
+    window.addEventListener(
+      type,
+      (event) => {
+        event.preventDefault();
+        const phase = type === "gesturestart" ? "start" : "change";
+        tell({ type: "pinch", phase, scale: event.scale, x: event.clientX, y: event.clientY });
+      },
+      { passive: false },
+    );
+  }
 
   // Inspect: the canvas says where the mouse is, and this says which element
   // is there. It keeps saying where the two are as the page scrolls or changes.
@@ -321,7 +370,9 @@
       if (node.nodeType === Node.TEXT_NODE) words += node.data.slice(0, 200);
     return words.replace(/\s+/g, " ").trim().slice(0, 80);
   };
+  // A component the page marks as where its layers start is an instance of it.
   const kindOf = (element) =>
+    (element.matches("[data-mergetray-layers]") ? "component" : null) ??
     KINDS.find(([, tags]) => element.matches(tags))?.[0] ??
     (element.localName.includes("-") ? "component" : wordsIn(element) ? "text" : "frame");
   const labelOf = (element) =>
@@ -380,13 +431,17 @@
         const name = element.localName;
         const kind = kindOf(element);
         const label = labelOf(element);
-        const unseen = element.checkVisibility?.() === false;
+        const hidden = element.hasAttribute(VIEWS.hidden);
+        const locked = element.hasAttribute(VIEWS.locked);
+        const unseen = hidden || element.checkVisibility?.() === false;
         // It has a change itself, or something inside it does.
         const edit = own.has(element) ? "own" : within.has(element) ? "within" : null;
-        rows.push({ id, parent, depth, kind, name, label, kids: children.length > 0, open, unseen, edit });
+        rows.push({ id, parent, depth, kind, name, label, kids: children.length > 0, open, unseen, hidden, locked, edit });
         if (open) for (const child of children) add(child, depth + 1, id);
       };
-      add(document.body, 0, 0);
+      // A page can say where its layers start, as a component on its own
+      // does: the rest is only what holds it.
+      add(document.querySelector("[data-mergetray-layers]") ?? document.body, 0, 0);
     }
     const now = JSON.stringify(rows);
     if (now === saidTree) return;
@@ -1119,12 +1174,17 @@
     else if (data.type === "inspect" && data.mark in marks) {
       const element = data.at
         ? elementAt(data.at.x, data.at.y)
-        : (data.id && elements.get(data.id)) || null;
+        : data.selector
+          ? document.querySelector(data.selector)
+          : (data.id && elements.get(data.id)) || null;
       if (data.mark === "selected") {
         select(element);
-        if (element && data.id) bringIn(element);
+        if (element && (data.id || data.selector)) bringIn(element);
       } else marks.over = element;
       if (!following) follow();
+    } else if (data.type === "view" && elements.has(data.id) && data.view in VIEWS) {
+      setView(elements.get(data.id), data.view, data.on === true);
+      tellTree();
     } else if (data.type === "toggle" && elements.has(data.id)) {
       const element = elements.get(data.id);
       // With Option, everything inside it too.
@@ -1134,6 +1194,16 @@
         else opened.delete(one);
       }
       tellTree();
+    } else if (data.type === "scheme") {
+      // A component in dark mode or light, the way Tailwind and shadcn switch:
+      // a class on the root. That's the page's own attribute, so it changes
+      // only once the page has loaded and hydrated.
+      onRoot.scheme = data.dark === true ? "dark" : "light";
+      styleRoot();
+      const dark = data.dark === true;
+      const turn = () => requestAnimationFrame(() => root.classList.toggle("dark", dark));
+      if (document.readyState === "complete") turn();
+      else window.addEventListener("load", turn, { once: true });
     } else if (data.type === "want") {
       wanted = { props: data.props, every: data.every };
       tellProperties();
@@ -1206,7 +1276,26 @@
   });
 
   // Say where this page went, so the address bar and a reload keep up.
-  const here = () => tell({ type: "location", url: location.href });
+  // What the page is called, for the canvas's Screens. Apps often set it once
+  // a screen has loaded, after its address changed, so the title is watched.
+  let toldTitle = null;
+  const tellTitle = () => {
+    if (document.title === toldTitle) return;
+    toldTitle = document.title;
+    tell({ type: "title", url: location.href, title: toldTitle });
+  };
+  const watchTitle = () => {
+    tellTitle();
+    if (document.head) new MutationObserver(tellTitle).observe(document.head, { childList: true, subtree: true, characterData: true });
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchTitle, { once: true });
+  else watchTitle();
+  const here = () => {
+    tell({ type: "location", url: location.href });
+    // The new address has the page's title until the app changes it.
+    toldTitle = null;
+    tellTitle();
+  };
   for (const name of ["pushState", "replaceState"]) {
     const original = history[name];
     history[name] = function (...args) {
