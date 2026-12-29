@@ -141,10 +141,18 @@ describe("the frame's backdrop before its page paints", () => {
     expect(rule("#frame.waiting")).toMatch(/background: var\(--panel\)/);
   });
 
-  // An empty frame is a light document. Matching it while the page is on its
-  // way keeps it see-through instead of an opaque white when the canvas is dark.
-  it("keeps the frame's own document see-through in a dark canvas while it waits", () => {
-    expect(rule("#frame.waiting #page")).toMatch(/color-scheme: light/);
+  // An empty frame is a light document. Matching it until the first page is
+  // there keeps it see-through instead of an opaque white when the canvas is dark.
+  it("keeps the frame's own document see-through in a dark canvas until the first page", () => {
+    expect(page).toMatch(/<div id="frame" class="blank">/);
+    expect(rule("#frame.blank #page")).toMatch(/color-scheme: light/);
+  });
+
+  // A later page loads while the one before it is still on screen, so that one
+  // keeps its scheme rather than switching to light for the wait.
+  it("doesn't force light on a page that's showing while the next one loads", () => {
+    expect(rule("#frame.waiting #page")).toBe("");
+    expect(page).not.toMatch(/classList\.add\("blank"\)/);
   });
 
   // Once it's there, the page prefers what the canvas does (the Mac's setting,
@@ -154,13 +162,18 @@ describe("the frame's backdrop before its page paints", () => {
     expect(rule("iframe")).not.toMatch(/color-scheme/);
     expect(rule("#frame")).not.toMatch(/color-scheme/);
     const schemed = [...page.matchAll(/\n\s*([^{}\n]+)\{[^}]*color-scheme/g)].map(([, selector]) => selector.trim());
-    expect(schemed.filter((selector) => /#page|iframe|#frame/.test(selector))).toEqual(["#frame.waiting #page"]);
+    expect(schemed.filter((selector) => /#page|iframe|#frame/.test(selector))).toEqual(["#frame.blank #page"]);
   });
 
   it("waits from each opening until the page says it's ready, or loads", () => {
     expect(page).toMatch(/async function open\(retry = false\) \{[\s\S]{0,200}frame\.classList\.add\("waiting"\)/);
-    expect(page).toMatch(/data\.type === "ready"\) \{[\s\S]{0,120}frame\.classList\.remove\("waiting"\)/);
-    expect(page).toMatch(/page\.addEventListener\("load", \(\) => \{[\s\S]{0,80}frame\.classList\.remove\("waiting"\)/);
+    expect(page).toMatch(/data\.type === "ready"\) \{[\s\S]{0,120}frame\.classList\.remove\("waiting", "blank"\)/);
+    expect(page).toMatch(/page\.addEventListener\("load", \(\) => \{[\s\S]{0,300}frame\.classList\.remove\("waiting", "blank"\)/);
+  });
+
+  // The empty document the frame starts with can load before anything is asked of it.
+  it("doesn't count the frame's starting empty document as a page", () => {
+    expect(page).toMatch(/page\.addEventListener\("load", \(\) => \{[\s\S]{0,200}if \(!page\.getAttribute\("src"\)\) return;/);
   });
 });
 

@@ -1097,6 +1097,42 @@ export const WithIcon = () => <Button variant="outline">Don't wait (2)</Button>;
         assert!(lands(
             "export function Default() {\n  const items: Array<string> = [];\n  return items.length < 2 ? <Button /> : null;\n}\n"
         ));
+        // Nor is `<T extends ...>`.
+        assert!(lands(
+            "export const Default = <T extends unknown>(value: T) => <Button>{String(value)}</Button>;\n"
+        ));
+        assert!(lands(
+            "export const Default = <T extends Record<string, number>>(value: T) => <Button />;\n"
+        ));
+        // An attribute named `extends` is still a tag.
+        assert!(!lands(
+            "export const Default = () => <Button extends=\"x\">"
+        ));
+    }
+
+    #[test]
+    fn a_module_without_semicolons_may_end_on_a_type() {
+        assert!(lands(
+            "export const Default = () => <Button />\nexport const sizes = [\"sm\", \"lg\"] as const\n"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button />\nexport const options = { size: \"sm\" } as const"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button />\ntype P = ComponentProps<typeof Button>\n"
+        ));
+        assert!(lands(
+            "export const Default = () => <Button />\ntype P = Partial<ComponentProps<typeof Button>>\n"
+        ));
+        assert!(!lands(
+            "export const Default = () => <Button />\nexport const sizes = [\"sm\"] as\n"
+        ));
+        assert!(!lands(
+            "export const Default = () => <Button />\nconst big = sizes.length >\n"
+        ));
+        assert!(!lands(
+            "export const Default = () => <Button />\nconst a = b < c\nconst big = d >\n"
+        ));
     }
 
     #[test]

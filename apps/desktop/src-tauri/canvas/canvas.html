@@ -111,11 +111,13 @@
       .locked #frame::after { outline: 0; }
       .locked #zoom { display: none; }
       iframe { display: block; width: 100%; height: 100%; border: 0; }
-      /* An empty frame is a light document. Matching it while the page is on
-         its way keeps it see-through in a dark canvas, instead of an opaque
-         white over the backdrop. Once it's there, the page prefers what the
-         canvas does: the Mac's setting, or a component's Dark or Light. */
-      #frame.waiting #page { color-scheme: light; }
+      /* An empty frame is a light document. Matching it until the first page
+         is there keeps it see-through in a dark canvas, instead of an opaque
+         white over the backdrop. After that, the page prefers what the canvas
+         does: the Mac's setting, or a component's Dark or Light. Not while a
+         later page loads: the one before it stays on screen until then, and
+         would switch to light for the wait. */
+      #frame.blank #page { color-scheme: light; }
       #shield { position: absolute; inset: 0; }
       #frame.active #shield, #frame.using #shield { display: none; }
       /* Inspect's outlines, over the page and clipped to it. They lie outside
@@ -560,7 +562,7 @@
   </head>
   <body>
     <div id="space">
-      <div id="frame">
+      <div id="frame" class="blank">
         <iframe id="page" name="mergetray-canvas" title="Page"></iframe>
         <div id="shield"></div>
         <div id="frame-name" hidden></div>
@@ -2860,7 +2862,7 @@
           pageOrigin = origin;
           if (data.type === "ready") {
             ready = true;
-            frame.classList.remove("waiting");
+            frame.classList.remove("waiting", "blank");
             edits.clear();
             if (using) ask({ type: "using", on: true });
             marks.over = marks.selected = null; // a new page
@@ -2969,7 +2971,10 @@
           }
         });
         page.addEventListener("load", () => {
-          frame.classList.remove("waiting"); // also for a page the helper isn't in
+          // Also for a page the helper isn't in. Not the empty document the
+          // frame starts with, which can load before anything is asked of it.
+          if (!page.getAttribute("src")) return;
+          frame.classList.remove("waiting", "blank");
           setTimeout(() => {
             if (!ready) note(REFUSED);
           }, 1500);

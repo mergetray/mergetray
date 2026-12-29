@@ -121,6 +121,7 @@ pub(crate) fn is_whole_module(source: &str) -> bool {
         stack: Vec::new(),
         last: None,
         before_last: None,
+        angles: 0,
     }
     .run()
 }
@@ -131,6 +132,11 @@ struct Scanner {
     stack: Vec<Frame>,
     last: Option<Token>,
     before_last: Option<Token>,
+    /// Type arguments' `<` read in code (`Name<`, no space) and not yet
+    /// matched by a `>`, so the `>` that closes them
+    /// (`ComponentProps<typeof Button>`) reads as a whole value. Starts over
+    /// at each `;`.
+    angles: usize,
 }
 
 impl Scanner {
@@ -236,7 +242,12 @@ impl Scanner {
                 }) =>
             {
                 self.advance(1);
-                self.stack.push(Frame::JsxTag { closing: false });
+                if self.type_parameters() {
+                    self.angles = self.angles.saturating_add(1);
+                    self.push(Token::Punct("<".to_owned()));
+                } else {
+                    self.stack.push(Frame::JsxTag { closing: false });
+                }
             }
             '(' | '[' | '{' => {
                 let close = match letter {
@@ -252,7 +263,12 @@ impl Scanner {
             _ if letter.is_alphabetic() || letter == '_' || letter == '$' => {
                 let word =
                     self.take_while(|each| each.is_alphanumeric() || each == '_' || each == '$');
-                self.push(Token::Word(word));
+                if word == "const" && self.last == Some(Token::Word("as".to_owned())) {
+                    // `as const` is a whole type.
+                    self.push(Token::Value);
+                } else {
+                    self.push(Token::Word(word));
+                }
             }
             _ if letter.is_ascii_digit() => {
                 let _number =
@@ -269,15 +285,73 @@ impl Scanner {
                             .all(|(ahead, wanted)| self.peek(ahead) == Some(wanted))
                     })
                     .map_or_else(|| letter.to_string(), |operator| (*operator).to_owned());
+                // Type arguments follow their name with no space, `Name<`;
+                // a comparison's `a < b` doesn't count as one.
+                let after_name = matches!(self.last, Some(Token::Word(_)))
+                    && self
+                        .at
+                        .checked_sub(1)
+                        .and_then(|before| self.chars.get(before))
+                        .is_some_and(|before| {
+                            before.is_alphanumeric() || *before == '_' || *before == '$'
+                        });
                 self.advance(operator.chars().count());
-                if operator == "++" || operator == "--" {
-                    self.push(Token::Value);
-                } else {
-                    self.push(Token::Punct(operator));
+                let closes = match operator.as_str() {
+                    ">" => 1,
+                    ">>" => 2,
+                    ">>>" => 3,
+                    _ => 0,
+                };
+                match operator.as_str() {
+                    "++" | "--" => self.push(Token::Value),
+                    _ if closes > 0 && self.angles >= closes => {
+                        self.angles = self.angles.saturating_sub(closes);
+                        self.push(Token::Value);
+                    }
+                    "<" if after_name => {
+                        self.angles = self.angles.saturating_add(1);
+                        self.push(Token::Punct(operator));
+                    }
+                    ";" => {
+                        self.angles = 0;
+                        self.push(Token::Punct(operator));
+                    }
+                    _ => self.push(Token::Punct(operator)),
                 }
             }
         }
         true
+    }
+
+    /// Whether the `<` just read opens a generic's type parameters,
+    /// `<T extends ...>`, rather than a tag: one name, then `extends` and
+    /// something other than an attribute's `=` or the tag's end.
+    fn type_parameters(&self) -> bool {
+        let mut ahead = 0;
+        let name = |letter: char| letter.is_alphanumeric() || letter == '_' || letter == '$';
+        while self.peek(ahead).is_some_and(name) {
+            ahead = ahead.saturating_add(1);
+        }
+        let spaces = |ahead: &mut usize| {
+            let from = *ahead;
+            while self.peek(*ahead).is_some_and(char::is_whitespace) {
+                *ahead = ahead.saturating_add(1);
+            }
+            *ahead > from
+        };
+        if ahead == 0 || !spaces(&mut ahead) {
+            return false;
+        }
+        for wanted in "extends".chars() {
+            if self.peek(ahead) != Some(wanted) {
+                return false;
+            }
+            ahead = ahead.saturating_add(1);
+        }
+        spaces(&mut ahead)
+            && self
+                .peek(ahead)
+                .is_some_and(|next| !matches!(next, '=' | '>' | '/'))
     }
 
     /// Closes the innermost bracket, `${` or JSX `{`.
@@ -441,6 +515,7 @@ impl Scanner {
             // `<T,>`: a generic's type parameters, not a tag.
             ',' if !closing => {
                 let _tag = self.stack.pop();
+                self.angles = self.angles.saturating_add(1);
                 self.push(Token::Punct("<".to_owned()));
             }
             _ => self.advance(1),
