@@ -67,9 +67,6 @@ const deps: VoiceDependencies = {
   dispatch: unused,
   startSession: unused,
   hasKey: unused,
-  warm: unused,
-  prepareAck: unused,
-  cancelAck: unused,
   primeChimes: () => undefined,
   chime: () => Promise.resolve(),
 };
@@ -99,7 +96,6 @@ function Listening({
       problem: null,
       words: "",
       sending: null,
-      notice: null,
       files,
       muted,
       focused,

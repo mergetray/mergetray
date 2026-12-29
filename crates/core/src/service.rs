@@ -1250,12 +1250,9 @@ impl Core {
                 }
                 if spoken {
                     self.require_spoken_to_dingus(actor, stream_id)?;
-                    // A new chat has no reaction (nobody's listening to it yet), so an
-                    // early one mustn't wait around for a later turn.
-                    self.cancel_ack();
                 }
                 let sent = if spoken {
-                    crate::voice::note::wrap(&prompt, None)
+                    crate::voice::note::wrap(&prompt)
                 } else {
                     prompt.clone()
                 };

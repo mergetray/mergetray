@@ -230,16 +230,6 @@ mod tests {
             Err("not used".to_owned())
         }
 
-        fn respond(
-            &self,
-            _key: &str,
-            _instructions: &str,
-            _input: &str,
-            _schema: &serde_json::Value,
-        ) -> Result<String, String> {
-            Err("not used".to_owned())
-        }
-
         fn speak(
             &self,
             _key: &str,

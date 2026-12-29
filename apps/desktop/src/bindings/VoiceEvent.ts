@@ -3,4 +3,4 @@
 /**
  * What a voice listener receives.
  */
-export type VoiceEvent = { "type": "audio", seq: number, pcm: string, } | { "type": "line_done", seq: number, } | { "type": "error", detail: string, } | { "type": "warning", detail: string, };
+export type VoiceEvent = { "type": "audio", seq: number, pcm: string, } | { "type": "line_done", seq: number, } | { "type": "error", detail: string, };
