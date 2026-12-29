@@ -27,6 +27,7 @@ interface FakeBuffer {
 
 interface FakeSource {
   buffer: FakeBuffer | null;
+  stopped: boolean;
   onended: (() => void) | null;
   connect: () => void;
   start: () => void;
@@ -69,12 +70,15 @@ class FakeAudioContext {
   createBufferSource = (): FakeSource => {
     const source: FakeSource = {
       buffer: null,
+      stopped: false,
       onended: null,
       connect: () => undefined,
       start: () => {
         playing.push(source);
       },
-      stop: () => undefined,
+      stop: () => {
+        source.stopped = true;
+      },
     };
     return source;
   };
@@ -93,9 +97,12 @@ async function frames(ms: number, rms: number) {
 function core() {
   const actions: Action[] = [];
   const attached: string[] = [];
+  const cancelled: string[] = [];
   const commits: boolean[] = [];
   const chimes: string[] = [];
   const started: { text: string; files: string[] }[] = [];
+  const preparedAcks: { sessionId: string; words: string }[] = [];
+  let cancelledAcks = 0;
   /** Audio sent to be transcribed. */
   const heard = { count: 0 };
   let hearing: (event: HearingEvent) => void = () => undefined;
@@ -121,7 +128,10 @@ function core() {
       return Promise.resolve(attached.length);
     },
     detachVoice: () => Promise.resolve(),
-    cancelVoice: () => Promise.resolve(),
+    cancelVoice: (id) => {
+      cancelled.push(id);
+      return Promise.resolve();
+    },
     dispatch: (action) => {
       actions.push(action);
       return new Promise<ActionOutcome>((resolve) => {
@@ -139,8 +149,14 @@ function core() {
     },
     hasKey: () => Promise.resolve(true),
     warm: () => Promise.resolve(),
-    prepareAck: () => Promise.resolve(),
-    cancelAck: () => Promise.resolve(),
+    prepareAck: (sessionId, words) => {
+      preparedAcks.push({ sessionId, words });
+      return Promise.resolve();
+    },
+    cancelAck: () => {
+      cancelledAcks++;
+      return Promise.resolve();
+    },
     primeChimes: () => undefined,
     chime: (which) => {
       chimes.push(which);
@@ -150,11 +166,20 @@ function core() {
   return {
     actions,
     attached,
+    cancelled,
     chimes,
     started,
+    preparedAcks,
+    get cancelledAcks() {
+      return cancelledAcks;
+    },
     heard,
     commits,
     deps,
+    /** Sends a hearing event for the most recently opened turn. */
+    hearEvent(event: HearingEvent) {
+      hearing(event);
+    },
     /** The person says `words`, and pauses until the turn ends and is heard. */
     async say(words: string) {
       await frames(600, LOUD);
@@ -341,6 +366,208 @@ it("ignores a late line_done from a muted line while the next line is streaming"
   expect(playing).toHaveLength(1);
   finishPlaying();
   expect(talk.getSnapshot().phase).toBe("listening");
+});
+
+describe("pausing playback when the person speaks", () => {
+  it("pauses immediately, buffers incoming audio, and resumes on a brief acknowledgement", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    expect(playing[0]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+
+    // Person starts speaking: active playback stops promptly.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(playing[0]?.stopped).toBe(true);
+
+    // Incoming audio for the same line waits instead of playing over them.
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Brief acknowledgement resumes playback from the paused point without cancelling.
+    await frames(400, LOUD);
+    dingus.hearEvent({ type: "words", text: "Okay." });
+    await frames(1400, 0);
+    dingus.hearEvent({ type: "heard", text: "Okay." });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.cancelled).toEqual([]);
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+  });
+
+  it("resumes paused playback when speech is dropped as noise or a phantom transcript", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(1);
+
+    // Too short to be words (< 300 ms): pauses, then resumes when dropped.
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    await frames(2600, 0);
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+
+    // Phantom transcript: pauses, then resumes once heard as phantom.
+    await dingus.say("Thank you.");
+    expect(playing[1]?.stopped).toBe(true);
+    expect(playing).toHaveLength(3);
+    expect(playing[2]?.stopped).toBe(false);
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.cancelled).toEqual([]);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+  });
+
+  it("discards paused and incoming stale audio on stop, steer, and follow-up", async () => {
+    // Stop while working -> interrupts session and discards buffered audio.
+    const stopCase = core();
+    const stopTalk = await begin(stopCase.deps, view({ working: true }));
+    stopCase.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    stopCase.speakChunk(0, 12_000);
+    stopCase.finishLine(0);
+    await frames(400, LOUD);
+    stopCase.hearEvent({ type: "words", text: "Stop." });
+    await frames(1400, 0);
+    stopCase.hearEvent({ type: "heard", text: "Stop." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopCase.cancelled).toEqual(["session"]);
+    expect(stopCase.actions).toEqual([{ type: "interrupt_session", sessionId: "session" }]);
+    expect(playing).toHaveLength(1);
+    await stopCase.release();
+    expect(stopTalk.getSnapshot().phase).toBe("listening");
+    stopTalk.stop();
+
+    // Steer while working -> cancels voice, discards buffered audio, dispatches steer.
+    playing = [];
+    const steerCase = core();
+    const steerTalk = await begin(steerCase.deps, view({ working: true }));
+    steerCase.speakChunk(0, 12_000);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    steerCase.speakChunk(0, 12_000);
+    await frames(400, LOUD);
+    steerCase.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    steerCase.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(steerCase.cancelled).toEqual(["session"]);
+    expect(steerCase.actions[0]).toMatchObject({
+      type: "steer_session",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+    expect(playing).toHaveLength(1);
+    steerTalk.stop();
+
+    // Follow-up when idle and speaking -> cancels voice, discards buffered audio, sends follow-up.
+    playing = [];
+    const followCase = core();
+    const followTalk = await begin(followCase.deps, view({ working: false }));
+    followCase.speakChunk(0, 12_000);
+    followCase.finishLine(0);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    await frames(400, LOUD);
+    followCase.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    followCase.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(followCase.cancelled).toEqual(["session"]);
+    expect(followCase.actions[0]).toMatchObject({
+      type: "send_follow_up",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+    expect(playing).toHaveLength(1);
+    followTalk.stop();
+  });
+
+  it("holds incoming audio that starts while the person is already speaking", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+
+    // Person resumes speaking before any audio arrives.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Dingus's reply audio arrives mid-sentence: must stay paused, not speak over them.
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(0);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Real interruption discards the held audio and steers.
+    await frames(400, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    dingus.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(0);
+    expect(dingus.cancelled).toEqual(["session"]);
+    expect(dingus.actions[0]).toMatchObject({
+      type: "steer_session",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+  });
+
+  it("keeps audio paused when an earlier turn resolves while the person resumed speaking", async () => {
+    const dingus = core();
+    const listeners: ((event: HearingEvent) => void)[] = [];
+    const overlap = await begin({
+      ...dingus.deps,
+      listen: (onEvent) => {
+        listeners.push(onEvent);
+        return Promise.resolve(listeners.length);
+      },
+    });
+
+    // Turn 1 ends after a brief pause; transcript hasn't returned yet.
+    await frames(600, LOUD);
+    listeners[0]?.({ type: "words", text: "Check payments." });
+    await frames(1400, 0);
+    expect(overlap.getSnapshot().phase).toBe("heard");
+
+    // Person resumes speaking Turn 2 before Turn 1 finishes transcribing.
+    await frames(200, LOUD);
+    expect(overlap.getSnapshot().phase).toBe("hearing");
+
+    // Turn 1 transcribes and sends while Turn 2 is still in progress; its ack audio arrives.
+    listeners[0]?.({ type: "heard", text: "Check payments." });
+    await vi.advanceTimersByTimeAsync(0);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(0);
+    expect(overlap.getSnapshot().phase).toBe("hearing");
+
+    // Turn 2 finishes and discards Turn 1's buffered ack audio.
+    await dingus.release();
+    overlap.update(view({ working: true }));
+    await frames(400, LOUD);
+    listeners[1]?.({ type: "words", text: "Actually check checkout." });
+    await frames(1400, 0);
+    listeners[1]?.({ type: "heard", text: "Actually check checkout." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(0);
+    expect(dingus.actions).toHaveLength(2);
+    expect(dingus.actions[1]).toMatchObject({
+      type: "steer_session",
+      text: "Actually check checkout.",
+      spoken: true,
+    });
+  });
 });
 
 it("drops buffered audio and leaves speaking when switching sessions mid-line", async () => {
@@ -836,5 +1063,105 @@ describe("sending attached files", () => {
     upload.finish();
     await vi.advanceTimersByTimeAsync(0);
     expect(filesOf(dingus.actions[0])).toEqual(["/a.png", "/b.pdf"]);
+  });
+});
+
+describe("pausing playback with muting and attached files", () => {
+  it("resumes paused playback when muting drops what was being heard", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    talk.toggleMute();
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot()).toMatchObject({ phase: "speaking", muted: true, words: "" });
+    expect(dingus.cancelled).toEqual([]);
+  });
+
+  it("stays paused when muted until a turn that already ended is decided", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Okay." });
+    await frames(1400, 0);
+    talk.toggleMute();
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    dingus.hearEvent({ type: "heard", text: "Okay." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(2);
+    expect(talk.getSnapshot()).toMatchObject({ phase: "speaking", muted: true });
+  });
+
+  it("holds incoming audio while a turn waits for a file being picked", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    await frames(600, LOUD);
+    const pick = pending();
+    void talk.attaching(pick.picked);
+    await dingus.say("Look at this screenshot.");
+    dingus.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    talk.setFiles(["/a.png"]);
+    pick.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(1);
+    expect(dingus.cancelled).toEqual(["session"]);
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+  });
+
+  it("holds new audio when files are sent while the person is speaking", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    talk.setFiles(["/a.png"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toHaveLength(1);
+    dingus.speakChunk(1, 12_000);
+    dingus.finishLine(1);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+  });
+});
+
+describe("early quick reaction", () => {
+  it("passes the active session id with the live words on a brief pause", async () => {
+    const dingus = core();
+    await begin(dingus.deps, view({ id: "session-42" }));
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Yeah, go ahead" });
+    await frames(320, 0);
+    expect(dingus.preparedAcks).toEqual([{ sessionId: "session-42", words: "Yeah, go ahead" }]);
+  });
+
+  it("does not prepare an early reaction when no session exists yet", async () => {
+    const dingus = core();
+    await begin(dingus.deps, null);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check payments" });
+    await frames(320, 0);
+    expect(dingus.preparedAcks).toEqual([]);
+  });
+
+  it("drops an early reaction if the active session changes during the pause", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ id: "session-1" }));
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Yeah, go ahead" });
+    await frames(320, 0);
+    expect(dingus.preparedAcks).toHaveLength(1);
+    const before = dingus.cancelledAcks;
+    talk.update(view({ id: "session-2" }));
+    expect(dingus.cancelledAcks).toBe(before + 1);
   });
 });

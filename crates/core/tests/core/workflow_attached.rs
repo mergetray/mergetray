@@ -214,9 +214,14 @@ fn gated(h: &Harness, name: &str) -> (String, PathBuf) {
 }
 
 fn open_gate(gate: &Path) {
+    open_gate_to(gate, "reply done");
+}
+
+/// Lets an agent waiting at `gate` go on with `script`.
+fn open_gate_to(gate: &Path, script: &str) {
     // Written whole, so the agent can't read half of it.
     let partial = gate.with_extension("partial");
-    std::fs::write(&partial, "reply done").unwrap();
+    std::fs::write(&partial, script).unwrap();
     std::fs::rename(partial, gate).unwrap();
 }
 
@@ -1311,7 +1316,8 @@ fn saving_an_enabled_workflow_updates_new_streams_and_gates_agent_edits() {
 fn automatic_steps_use_the_selected_provider_and_never_queue_approvals() {
     use mergetray_core::sessions::{ExecutionPolicy, SessionItem, SessionProvider};
 
-    let h = harness();
+    // Without the command sandbox, an automatic Claude Code step has no Bash.
+    let h = harness_with_tools(|tools| tools.sandbox_exec = None);
     let fixture = h.register_clone("attached-providers");
     let repo = fixture.repository;
     let _outcome = h

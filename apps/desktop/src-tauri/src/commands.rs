@@ -1013,10 +1013,11 @@ pub(crate) async fn voice_warm(core: State<'_, SharedCore>) -> Result<(), ApiErr
 #[tauri::command]
 pub(crate) async fn voice_prepare_ack(
     core: State<'_, SharedCore>,
+    session_id: SessionId,
     words: String,
 ) -> Result<(), ApiError> {
     blocking(&core, move |core| {
-        core.prepare_ack(&words);
+        core.prepare_ack(session_id, &words);
         Ok(())
     })
     .await

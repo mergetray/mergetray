@@ -129,6 +129,45 @@ impl Git {
         Ok((PathBuf::from(toplevel), common_dir))
     }
 
+    /// Resolves a worktree's top-level directory, shared common directory,
+    /// private git directory, and modules path in a single `git rev-parse`
+    /// call, falling back to individual lookups if any path contains a newline.
+    pub fn worktree_inspection_paths(&self, path: &Path) -> Result<WorktreePaths, ToolError> {
+        let ask = |flags: &[&str]| {
+            let mut args = vec!["rev-parse", "--path-format=absolute"];
+            args.extend(flags);
+            self.stdout(path, &args)
+        };
+        let combined = ask(&[
+            "--show-toplevel",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "--git-path",
+            "modules",
+        ])?;
+        let mut lines = combined.split('\n');
+        if let (Some(toplevel), Some(common_dir), Some(git_dir), Some(modules_dir), None) = (
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+        ) {
+            return Ok(WorktreePaths {
+                toplevel: PathBuf::from(toplevel),
+                common_dir: common_dir.to_owned(),
+                git_dir: PathBuf::from(git_dir),
+                modules_dir: PathBuf::from(modules_dir),
+            });
+        }
+        Ok(WorktreePaths {
+            toplevel: PathBuf::from(ask(&["--show-toplevel"])?),
+            common_dir: ask(&["--git-common-dir"])?,
+            git_dir: PathBuf::from(ask(&["--absolute-git-dir"])?),
+            modules_dir: PathBuf::from(ask(&["--git-path", "modules"])?),
+        })
+    }
+
     /// Asks `rev-parse` for two absolute paths at once.
     fn two_paths(
         &self,
@@ -633,6 +672,38 @@ impl Git {
         }))
     }
 
+    /// Checks both hidden index flags (`assume-unchanged` / `skip-worktree`)
+    /// and submodule gitlinks (`160000`) in a single `git ls-files` pass.
+    pub fn worktree_index_flags(&self, worktree: &Path) -> Result<WorktreeIndexFlags, ToolError> {
+        let files = self.stdout(worktree, &["ls-files", "-v", "--stage", "-z"])?;
+        let mut flags = WorktreeIndexFlags {
+            has_hidden_entries: false,
+            has_submodules: false,
+        };
+        for entry in files.split('\0') {
+            if entry.is_empty() {
+                continue;
+            }
+            if !flags.has_hidden_entries
+                && (entry.starts_with("S ")
+                    || entry.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+            {
+                flags.has_hidden_entries = true;
+            }
+            if !flags.has_submodules
+                && entry
+                    .get(2..)
+                    .is_some_and(|rest| rest.starts_with("160000 "))
+            {
+                flags.has_submodules = true;
+            }
+            if flags.has_hidden_entries && flags.has_submodules {
+                break;
+            }
+        }
+        Ok(flags)
+    }
+
     /// Submodule repositories can contain commits the worktree's branch won't preserve.
     pub fn has_submodules(&self, worktree: &Path) -> Result<bool, ToolError> {
         let modules = self.stdout(
@@ -748,6 +819,22 @@ pub fn check_branch_arg(branch: &str) -> Result<&str, ToolError> {
         });
     }
     Ok(branch)
+}
+
+/// Absolute paths for a worktree resolved in a single `git rev-parse` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePaths {
+    pub toplevel: PathBuf,
+    pub common_dir: String,
+    pub git_dir: PathBuf,
+    pub modules_dir: PathBuf,
+}
+
+/// Index flags that can hide edits or unpreserved submodule commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeIndexFlags {
+    pub has_hidden_entries: bool,
+    pub has_submodules: bool,
 }
 
 /// Categorized uncommitted file paths in a Git worktree.
@@ -916,11 +1003,127 @@ mod tests {
                     git.toplevel_and_common_dir(path)?,
                     (git.toplevel(path)?, git.common_dir(path)?),
                 );
+                let inspected = git.worktree_inspection_paths(path)?;
+                assert_eq!(inspected.toplevel, git.toplevel(path)?);
+                assert_eq!(inspected.common_dir, git.common_dir(path)?);
+                assert_eq!(inspected.git_dir, git.git_dir(path)?);
+                assert_eq!(
+                    inspected.modules_dir,
+                    PathBuf::from(git.stdout(
+                        path,
+                        &[
+                            "rev-parse",
+                            "--path-format=absolute",
+                            "--git-path",
+                            "modules",
+                        ],
+                    )?),
+                );
             }
             assert!(!git.is_linked_worktree(&clone)?);
             assert!(git.is_linked_worktree(&worktree)?);
         }
         assert!(git.toplevel_and_common_dir(dir.path()).is_err());
+        assert!(git.worktree_inspection_paths(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_index_flags_detect_hidden_entries_and_submodules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path_env = std::env::var("PATH")?;
+        let git = test_git(&path_env);
+
+        let repo = dir.path().join("repo");
+        let _init = git
+            .base()
+            .args(["init", "-q", "-b", "main"])
+            .arg(repo.to_string_lossy())
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: false,
+                has_submodules: false,
+            }
+        );
+
+        std::fs::write(repo.join("a.txt"), "hello\n")?;
+        std::fs::write(repo.join("b.txt"), "world\n")?;
+        let _add = git.in_repo(&repo).args(["add", "a.txt", "b.txt"]).run()?;
+        let _commit = git
+            .in_repo(&repo)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["commit", "-q", "-m", "init"])
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: false,
+                has_submodules: false,
+            }
+        );
+
+        let _assume = git
+            .in_repo(&repo)
+            .args(["update-index", "--assume-unchanged", "a.txt"])
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: true,
+                has_submodules: false,
+            }
+        );
+        let _clear = git
+            .in_repo(&repo)
+            .args(["update-index", "--no-assume-unchanged", "a.txt"])
+            .run()?;
+
+        let _skip = git
+            .in_repo(&repo)
+            .args(["update-index", "--skip-worktree", "b.txt"])
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: true,
+                has_submodules: false,
+            }
+        );
+
+        // Add a gitlink (mode 160000) directly to the index to verify submodule detection
+        // alongside skip-worktree without requiring network or file-protocol submodule clone.
+        let head = git.stdout(&repo, &["rev-parse", "HEAD"])?;
+        let _gitlink = git
+            .in_repo(&repo)
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},deps/sub"),
+            ])
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: true,
+                has_submodules: true,
+            }
+        );
+
+        let _unskip = git
+            .in_repo(&repo)
+            .args(["update-index", "--no-skip-worktree", "b.txt"])
+            .run()?;
+        assert_eq!(
+            git.worktree_index_flags(&repo)?,
+            WorktreeIndexFlags {
+                has_hidden_entries: false,
+                has_submodules: true,
+            }
+        );
         Ok(())
     }
 

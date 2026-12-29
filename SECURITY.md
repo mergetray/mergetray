@@ -100,21 +100,74 @@ decline escalation prompts, but OS-level confinement varies by provider:
   access, but Codex's macOS Seatbelt `workspace-write` sandbox still permits
   reading host files accessible to your user account outside the worktree (and
   writing temporary files in `$TMPDIR`/`/tmp` for build tools).
-- **Claude Code:** Runs with `--tools Read,Glob,Grep,Edit,Write`,
+- **Claude Code:** Runs with `--tools Read,Glob,Grep,Edit,Write,Bash`,
   `--strict-mcp-config`, `--setting-sources ""`, hooks/slash commands/auto-memory
   disabled, and all read, search (including `Glob` patterns and `Grep` `glob`
   filters), and write tools gated by MergeTray's symlink-free worktree
   containment checks (blocking outside paths, `..`, symlinks, hardlinks, and
-  `.git`). Confinement relies on Claude Code enforcing `--tools` and its
+  `.git`). Every `Bash` call also asks MergeTray, which rewrites it to run in
+  the foreground under MergeTray's command sandbox (below). File-tool
+  confinement relies on Claude Code enforcing `--tools` and its
   `can_use_tool` permission hook rather than an OS sandbox.
 - **Pi:** Runs with `--offline`, `--no-extensions`, `--no-skills`,
   `--no-prompt-templates`, `--no-approve`, an isolated `PI_CODING_AGENT_DIR`
   inside MergeTray's private launch directory (outside `$TMPDIR`), and
-  `--tools read,grep,find,ls,edit,write,mcp__mergetray__*`, with MergeTray's
-  extension gating all read, search (including `find.pattern` and `grep.glob`),
-  and write tools to symlink-free paths inside the worktree. Confinement relies
-  on Pi enforcing `--tools` and its extension `tool_call` hook rather than an OS
+  `--tools read,grep,find,ls,edit,write,mergetray_run,mcp__mergetray__*`, with
+  MergeTray's extension gating all read, search (including `find.pattern` and
+  `grep.glob`), and write tools to symlink-free paths inside the worktree. Pi's
+  own `bash` stays off; the extension's `mergetray_run` tool runs commands
+  under MergeTray's command sandbox (below). File-tool confinement relies on
+  Pi enforcing `--tools` and its extension `tool_call` hook rather than an OS
   sandbox.
+- **MergeTray's command sandbox (Claude Code and Pi):** Each command runs
+  under macOS `sandbox-exec` with a deny-by-default profile MergeTray writes
+  per session (`crates/core/src/sessions/sandbox.rs`). It can write only inside
+  the worktree (not `.git`) and a private per-session `TMPDIR`. Cargo gets a
+  per-session `CARGO_HOME` beside that `TMPDIR`, which links to the real one's
+  contents except its lock and usage-tracking files, so commands never write
+  the files the person's own Cargo trusts. Commands can write only those
+  files there, so they can't move that folder or its links into the worktree.
+  It has no
+  network access (including loopback and local sockets) and no lookups of other
+  apps' services, so `open` and Apple events can't run work outside the
+  sandbox. Reads are denied unless listed: the system and software installed
+  for everyone (`/System`, `/usr`, `/opt`, `/Applications`, parts of
+  `/Library`), the worktree, the repository's Git folder, and toolchains
+  (Cargo, rustup, Node version managers, Corepack's downloads, `PATH` folders,
+  and folders named by variables such as `RUSTUP_HOME`). The rest of the home
+  folder, other drives, logs, caches, shared temporary folders, and Homebrew's
+  and MacPorts' `var` data stay unreadable, and so do saved logins inside a
+  toolchain (`~/.cargo/credentials.toml`, `~/.config/git/credentials`), also
+  under the name of the file they link to. File names and sizes can still be
+  looked up by exact path.
+  Environment variables that look like secrets (names such as `*_TOKEN`,
+  `*_KEY`, `*SECRET*`, or `*PASSWORD*`, and URLs holding a password) are dropped
+  before the sandbox starts. This goes by name: a secret under an ordinary
+  name, or in a file inside the worktree such as `.env`, is still readable.
+  Known gap: macOS lets any process read the starting environment of your
+  other processes, the agent's included, through the `kern.procargs2` sysctl,
+  and sandbox profiles can't deny it. A command that goes looking can find
+  secrets there, though it has no network to send them over.
+  Commands can't create symlinks or hard links, copy them in, or rename
+  existing ones (`file-write-create` of a symlink and `file-link` are denied
+  after every write rule; Cargo copies where it can't hard-link), nor clone a
+  folder or a link (`file-clone` of either is denied, since `clonefile` copies
+  a folder's links with it; files still clone, as `fs::copy` does). File-tool
+  path checks happen before the agent, outside the sandbox, opens the file, so
+  this is what stops a command running at the same time, or left running, from
+  swapping a checked folder for a link in between. When a command ends or
+  times out, its shell kills every process in its sandbox (which the sandbox
+  limits to its own processes, however they detached), and it refuses to run
+  if it can signal its parent, outside the sandbox. That cleanup is skipped if
+  the shell is `SIGKILL`ed (a command or session stopped, or the command
+  killing it); what's left keeps the sandbox's limits until it exits. Known
+  gap: a command can still rename a whole directory, so if the worktree
+  already holds a symlink to somewhere outside it (one committed to the
+  repository, or made outside the sandbox), a racing command could move the
+  directory containing that link onto a path a file tool just checked.
+  Commands can't make such a link or bring one in themselves.
+  Where `sandbox-exec` isn't available (Linux), these sessions get no command
+  tool, and the session says so up front.
 - **Google Antigravity:** Requires an explicitly trusted repository. When
   **Allow Full access in automatic steps** (`allow_automatic_full_access`) is
   enabled in **Settings → Agents** (the default) or Full access is configured on

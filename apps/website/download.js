@@ -162,8 +162,16 @@ const STYLE = `
 `;
 
 const megabytes = (bytes) => `${(bytes / 1_000_000).toFixed(1)} MB`;
-const day = (iso) =>
-  new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+const day = (iso) => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+};
 
 let dialog = null;
 

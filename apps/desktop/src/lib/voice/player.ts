@@ -1,14 +1,10 @@
 /**
  * Plays Dingus's voice: audio lines from the core, back to back, through one
- * Web Audio graph with a gain for ducking and an analyser for his glow.
+ * Web Audio graph with pause/resume for interruptions and an analyser for his glow.
  */
 import { decodePcm, joinSamples, SPEECH_SAMPLE_RATE } from "./pcm";
 import { levelOf } from "./turnDetection";
 
-/** His volume while the person talks over him. */
-const DUCKED = 0.15;
-/** About 80 ms to duck or come back. */
-const DUCK_TIME_CONSTANT = 0.027;
 /** A little slack so a line starting from idle doesn't click in. */
 const LEAD_SECONDS = 0.03;
 /**
@@ -18,24 +14,30 @@ const LEAD_SECONDS = 0.03;
 export const PREBUFFER_SECONDS = 0.4;
 const PREBUFFER_SAMPLES = Math.round(SPEECH_SAMPLE_RATE * PREBUFFER_SECONDS);
 
+interface ScheduledAudio {
+  source: AudioBufferSourceNode;
+  samples: Float32Array<ArrayBuffer>;
+  startTime: number;
+}
+
 export class VoicePlayer {
   private readonly context: AudioContext;
-  private readonly gain: GainNode;
   private readonly analyser: AnalyserNode;
   private readonly samples: Float32Array<ArrayBuffer>;
   private readonly bands: Uint8Array<ArrayBuffer>;
-  private readonly sources = new Set<AudioBufferSourceNode>();
+  private readonly sources = new Set<ScheduledAudio>();
   private pending: Float32Array<ArrayBuffer>[] = [];
   private pendingSamples = 0;
   private streaming = false;
   private playedSinceIdle = false;
+  private startedPlaying = false;
+  private _paused = false;
   private nextTime = 0;
   /** Called when the last scheduled audio has played. */
   onIdle: (() => void) | null = null;
 
   constructor() {
     this.context = new AudioContext();
-    this.gain = this.context.createGain();
     this.analyser = this.context.createAnalyser();
     // The same bands as the mic's, so his bars read like the person's.
     this.analyser.fftSize = 256;
@@ -44,7 +46,6 @@ export class VoicePlayer {
     this.analyser.maxDecibels = -30;
     this.samples = new Float32Array(this.analyser.fftSize);
     this.bands = new Uint8Array(this.analyser.frequencyBinCount);
-    this.gain.connect(this.analyser);
     this.analyser.connect(this.context.destination);
   }
 
@@ -57,19 +58,29 @@ export class VoicePlayer {
     if (this.context.state !== "running") await this.context.resume();
   }
 
-  /** Whether anything is playing, pre-buffering, or waiting for more of the current line. */
+  /** Whether anything is playing, pre-buffering, paused, or waiting for more of the current line. */
   get speaking(): boolean {
     return this.sources.size > 0 || this.pendingSamples > 0 || this.streaming;
+  }
+
+  /** Whether playback is paused while waiting to see if the person interrupted. */
+  get paused(): boolean {
+    return this._paused;
   }
 
   /** Plays a chunk of 24 kHz PCM (base64) right after what's already scheduled. */
   enqueue(pcm: string): void {
     const samples = decodePcm(pcm);
     if (samples.length === 0) return;
-    // Opening the mic can interrupt this context after the click that started it.
-    if (this.context.state !== "running") void this.resume().catch(() => undefined);
     this.streaming = true;
     this.playedSinceIdle = true;
+    if (this._paused) {
+      this.pending.push(samples);
+      this.pendingSamples += samples.length;
+      return;
+    }
+    // Opening the mic can interrupt this context after the click that started it.
+    if (this.context.state !== "running") void this.resume().catch(() => undefined);
     if (this.sources.size > 0) {
       this.schedule(samples);
       return;
@@ -81,9 +92,56 @@ export class VoicePlayer {
 
   /** Marks the current streamed line complete, flushing any audio still pre-buffering. */
   endLine(): void {
-    this.flushPending();
     this.streaming = false;
+    if (this._paused) return;
+    this.flushPending();
     if (this.sources.size === 0) this.finish();
+  }
+
+  /** Pauses active playback promptly and buffers remaining and incoming audio until resumed. */
+  pause(): void {
+    if (this._paused) return;
+    this._paused = true;
+    if (this.sources.size === 0) return;
+    const now = this.context.currentTime;
+    const unplayed: Float32Array<ArrayBuffer>[] = [];
+    let unplayedSamples = 0;
+    for (const entry of this.sources) {
+      entry.source.onended = null;
+      try {
+        entry.source.stop();
+      } catch {
+        // Already stopped.
+      }
+      const played =
+        now <= entry.startTime ? 0 : Math.round((now - entry.startTime) * SPEECH_SAMPLE_RATE);
+      if (played < entry.samples.length) {
+        const rest = played === 0 ? entry.samples : entry.samples.slice(played);
+        unplayed.push(rest);
+        unplayedSamples += rest.length;
+      }
+    }
+    this.sources.clear();
+    this.nextTime = 0;
+    if (unplayed.length > 0) {
+      this.pending = [...unplayed, ...this.pending];
+      this.pendingSamples += unplayedSamples;
+    }
+  }
+
+  /** Resumes from where playback paused, or finishes if nothing remains. */
+  resumePlayback(): void {
+    if (!this._paused) return;
+    this._paused = false;
+    if (
+      this.pendingSamples > 0 &&
+      (!this.streaming || this.pendingSamples >= PREBUFFER_SAMPLES || this.startedPlaying)
+    ) {
+      this.flushPending();
+    }
+    if (this.sources.size === 0 && !this.streaming && this.pendingSamples === 0) {
+      this.finish();
+    }
   }
 
   private flushPending(): void {
@@ -101,15 +159,17 @@ export class VoicePlayer {
     buffer.copyToChannel(samples, 0);
     const source = this.context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.gain);
+    source.connect(this.analyser);
     const now = this.context.currentTime;
     // Only add lead slack from idle or after an underrun; never open a gap mid-stream.
     const start = this.nextTime > now ? this.nextTime : now + LEAD_SECONDS;
     source.start(start);
     this.nextTime = start + buffer.duration;
-    this.sources.add(source);
+    this.startedPlaying = true;
+    const entry: ScheduledAudio = { source, samples, startTime: start };
+    this.sources.add(entry);
     source.onended = () => {
-      this.sources.delete(source);
+      this.sources.delete(entry);
       if (this.sources.size === 0 && !this.streaming && this.pendingSamples === 0) {
         this.finish();
       }
@@ -119,15 +179,16 @@ export class VoicePlayer {
   private finish(): void {
     if (!this.playedSinceIdle) return;
     this.playedSinceIdle = false;
+    this.startedPlaying = false;
     this.onIdle?.();
   }
 
-  /** Drops everything playing or scheduled, at once. */
+  /** Drops everything playing, paused, or scheduled, at once. */
   cancel(): void {
-    for (const source of this.sources) {
-      source.onended = null;
+    for (const entry of this.sources) {
+      entry.source.onended = null;
       try {
-        source.stop();
+        entry.source.stop();
       } catch {
         // Already stopped.
       }
@@ -136,16 +197,10 @@ export class VoicePlayer {
     this.pending = [];
     this.pendingSamples = 0;
     this.streaming = false;
+    this._paused = false;
+    this.startedPlaying = false;
     this.nextTime = 0;
-    this.duck(false);
     this.finish();
-  }
-
-  /** Lowers his voice while the person talks over him, or brings it back. */
-  duck(on: boolean): void {
-    const now = this.context.currentTime;
-    this.gain.gain.cancelScheduledValues(now);
-    this.gain.gain.setTargetAtTime(on ? DUCKED : 1, now, DUCK_TIME_CONSTANT);
   }
 
   /** His voice's frequency bands right now, 0…255 each, low to high, for his bars. */

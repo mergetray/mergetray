@@ -108,6 +108,66 @@ test("website.yml guards Pages deployment and update publication to mergetray/me
   );
 });
 
+test("website.yml deploys on main pushes for website, docs, and website build/publish changes", async () => {
+  const content = await readFile(new URL("website.yml", workflowsDir), "utf8");
+  const triggers = content.slice(
+    content.indexOf("\non:"),
+    content.indexOf("\npermissions:"),
+  );
+  const prStart = triggers.indexOf("\n  pull_request:\n");
+  const pushStart = triggers.indexOf("\n  push:\n");
+  const workflowRunStart = triggers.indexOf("\n  workflow_run:\n");
+  assert.notEqual(prStart, -1, "Expected website.yml to have a pull_request trigger");
+  assert.notEqual(pushStart, -1, "Expected website.yml to have a push trigger");
+  assert.notEqual(
+    workflowRunStart,
+    -1,
+    "Expected website.yml to have a workflow_run trigger",
+  );
+
+  const prBlock = triggers.slice(prStart, pushStart);
+  const pushBlock = triggers.slice(pushStart, workflowRunStart);
+
+  assert.match(
+    pushBlock,
+    /\n    branches: \[main\]\n/,
+    "Expected website.yml push trigger to target main only",
+  );
+
+  const parsePaths = (block) =>
+    [...block.matchAll(/^\s{6}-\s+([^\s#]+)/gm)].map((match) => match[1]);
+  const prPaths = parsePaths(prBlock);
+  const pushPaths = parsePaths(pushBlock);
+
+  for (const path of [
+    "apps/docs/**",
+    "apps/website/**",
+    "apps/desktop/src/lib/explodedModule/**",
+    "apps/desktop/vite.website.config.ts",
+    "apps/desktop/vite.config.ts",
+    "scripts/build-website.mjs",
+    "scripts/publish-update.mjs",
+    "scripts/update-build.mjs",
+    "package.json",
+    "pnpm-lock.yaml",
+    ".github/workflows/website.yml",
+  ]) {
+    assert.ok(
+      pushPaths.includes(path),
+      `Expected website.yml push.paths to include ${path}`,
+    );
+    assert.ok(
+      prPaths.includes(path),
+      `Expected website.yml pull_request.paths to include ${path}`,
+    );
+  }
+  assert.deepEqual(
+    pushPaths.filter((path) => path.endsWith(".test.mjs")),
+    [],
+    "Expected website.yml push.paths not to deploy on test-only script edits",
+  );
+});
+
 test("release-drafter.yml guards draft release creation to mergetray/mergetray", async () => {
   const content = await readFile(
     new URL("release-drafter.yml", workflowsDir),

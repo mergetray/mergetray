@@ -92,6 +92,10 @@ fn main() {
 /// - `deny <command>`: a command blocked by the user's deny rules
 /// - `fail`: the turn fails with an API error
 /// - `steer`: waits for a mid-tool user message and finishes the same turn
+/// - `monitor <gate>`: finishes turn 1 with an active background Monitor, then wakes up with an
+///   autonomous turn once `<gate>` appears
+/// - `monitor-ask <gate>`: finishes turn 1 with an active background Monitor, then wakes up with an
+///   autonomous turn requesting approval for `touch autonomous.txt` once `<gate>` appears
 /// - `hang`: starts a command and never finishes
 /// - `crash`: exits with an error on stderr in the middle of the turn
 ///
@@ -101,15 +105,18 @@ fn main() {
 /// tokens (600 from the cache) and 40 output tokens.
 mod stream {
     use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::{Value, json};
 
+    #[derive(Clone)]
     struct Headless {
         session_id: String,
         model: String,
         cwd: String,
-        turns: u64,
-        usage_turns: u64,
+        turns: Arc<AtomicU64>,
+        usage_turns: Arc<AtomicU64>,
     }
 
     fn emit(message: &Value) {
@@ -159,11 +166,13 @@ mod stream {
             session_id: session_id.to_owned(),
             model: model.to_owned(),
             cwd: cwd.to_owned(),
-            turns,
-            usage_turns: std::fs::read_to_string(dir.join(format!("{session_id}.usage")))
-                .ok()
-                .and_then(|text| text.parse().ok())
-                .unwrap_or(0),
+            turns: Arc::new(AtomicU64::new(turns)),
+            usage_turns: Arc::new(AtomicU64::new(
+                std::fs::read_to_string(dir.join(format!("{session_id}.usage")))
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                    .unwrap_or(0),
+            )),
         };
         let stdin = std::io::stdin();
         let mut lines = stdin.lock().lines().map_while(Result::ok);
@@ -202,11 +211,16 @@ mod stream {
         }
         let _written = std::fs::write(
             dir.join(format!("{session_id}.usage")),
-            headless.usage_turns.to_string(),
+            headless.usage_turns.load(Ordering::SeqCst).to_string(),
         );
     }
 
     impl Headless {
+        fn next_turn(&self) {
+            let _ = self.turns.fetch_add(1, Ordering::SeqCst);
+            let _ = self.usage_turns.fetch_add(1, Ordering::SeqCst);
+        }
+
         fn base(&self, mut message: Value) -> Value {
             if let Value::Object(map) = &mut message {
                 let _session = map.insert("session_id".to_owned(), json!(self.session_id));
@@ -218,7 +232,11 @@ mod stream {
         }
 
         fn id(&self, kind: &str, n: u32) -> String {
-            format!("{kind}-{}-{}-{n}", std::process::id(), self.turns)
+            format!(
+                "{kind}-{}-{}-{n}",
+                std::process::id(),
+                self.turns.load(Ordering::SeqCst)
+            )
         }
 
         fn assistant(&self, message_id: &str, block: &Value) {
@@ -283,7 +301,7 @@ mod stream {
         fn finish(&self, message: Value) {
             let _written = std::fs::write(
                 history_dir().join(format!("{}.history", self.session_id)),
-                self.turns.to_string(),
+                self.turns.load(Ordering::SeqCst).to_string(),
             );
             emit(&self.base(message));
         }
@@ -323,10 +341,34 @@ mod stream {
 
         fn model_usage(&self) -> Value {
             let model = self.model.split('[').next().unwrap_or_default();
+            let usage_turns = self.usage_turns.load(Ordering::SeqCst);
             json!({ model: {
-                "inputTokens": 100 * self.usage_turns, "cacheCreationInputTokens": 300 * self.usage_turns,
-                "cacheReadInputTokens": 600 * self.usage_turns, "outputTokens": 40 * self.usage_turns,
+                "inputTokens": 100 * usage_turns, "cacheCreationInputTokens": 300 * usage_turns,
+                "cacheReadInputTokens": 600 * usage_turns, "outputTokens": 40 * usage_turns,
                 "thinkingTokens": 0 } })
+        }
+
+        /// Like Claude Code, a tool left out of `--tools` doesn't exist: the
+        /// call fails and the turn ends.
+        fn offered(&self, args: &[String], name: &str, tool: &str) -> bool {
+            let offered = args
+                .iter()
+                .position(|arg| arg == "--tools")
+                .and_then(|at| args.get(at + 1))
+                .is_none_or(|tools| {
+                    name.starts_with("mcp__") || tools.split(',').any(|tool| tool == name)
+                });
+            if !offered {
+                self.tool_result(
+                    tool,
+                    &format!("No such tool available: {name}"),
+                    true,
+                    &Value::Null,
+                );
+                self.say("I couldn't run it", 2);
+                self.result(None, &json!([]));
+            }
+            offered
         }
 
         fn permission_turn(
@@ -348,6 +390,9 @@ mod stream {
                 _ => ("Bash", json!({"command":rest})),
             };
             let tool = self.tool(name, &input, 1);
+            if !self.offered(args, name, &tool) {
+                return;
+            }
             let request_id = self.id("permission", 1);
             let can_prompt = args
                 .windows(2)
@@ -391,16 +436,14 @@ mod stream {
                 );
             }
             let allowed = response.get("behavior").and_then(Value::as_str) == Some("allow");
-            if allowed && response.get("updatedInput") != Some(&input) {
-                fail_process("permission response changed tool input", 4);
-            }
+            let command = Self::updated_command(&response, name, rest, &input, allowed);
             let output = if allowed && name == "Bash" {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "Simulate a Claude tool in the fake agent process group"
                 )]
                 let output = std::process::Command::new("/bin/sh")
-                    .args(["-c", rest])
+                    .args(["-c", &command])
                     .output()
                     .unwrap_or_else(|error| fail_process(&error.to_string(), 4));
                 String::from_utf8_lossy(&output.stdout).into_owned()
@@ -433,6 +476,38 @@ mod stream {
                 }
             }
             self.result(None, &denials);
+        }
+
+        /// The command Claude Code runs: what the answer's `updatedInput`
+        /// says. Only a command, its timeout, and running in the background
+        /// may be rewritten (MergeTray's sandbox wraps it, in the foreground);
+        /// anything else fails the fake.
+        fn updated_command(
+            response: &Value,
+            name: &str,
+            rest: &str,
+            input: &Value,
+            allowed: bool,
+        ) -> String {
+            let updated = response.get("updatedInput").cloned().unwrap_or_default();
+            let command = updated
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or(rest)
+                .to_owned();
+            let mut unchanged = updated;
+            if let (Some(unchanged), true) = (unchanged.as_object_mut(), name == "Bash") {
+                let _command = unchanged.insert("command".to_owned(), json!(rest));
+                let _background = unchanged.remove("run_in_background");
+                let _timeout = match input.get("timeout") {
+                    Some(timeout) => unchanged.insert("timeout".to_owned(), timeout.clone()),
+                    None => unchanged.remove("timeout"),
+                };
+            }
+            if allowed && unchanged != *input {
+                fail_process("permission response changed tool input", 4);
+            }
+            command
         }
 
         /// `question`: `AskUserQuestion`, answered through `can_use_tool` like
@@ -562,12 +637,17 @@ mod stream {
             }
         }
 
+        /// Waits for the gate file, then runs its command if it's `run <command>`.
         fn wait_turn(&self, rest: &str) {
             let gate = rest.lines().next().unwrap_or_default();
             while !std::path::Path::new(gate).exists() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            self.say("ok", 1);
+            let script = std::fs::read_to_string(gate).unwrap_or_default();
+            match script.strip_prefix("run ") {
+                Some(command) => self.run_turn(command),
+                None => self.say("ok", 1),
+            }
             self.result(None, &json!([]));
         }
 
@@ -611,10 +691,102 @@ mod stream {
             self.say("Done", 2);
         }
 
+        fn start_monitor(&self) -> String {
+            let tool = self.tool(
+                "Monitor",
+                &json!({ "command": "watch deploy", "description": "Watch deploy" }),
+                1,
+            );
+            emit(&self.base(json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": [{ "task_id": "bg1", "task_type": "local_bash", "description": "Watch deploy" }]
+            })));
+            emit(&self.base(json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg1",
+                "tool_use_id": tool,
+                "description": "Watch deploy",
+                "is_backgrounded": true,
+                "task_type": "local_bash"
+            })));
+            self.tool_result(&tool, "Monitor started (task bg1)", false, &json!({}));
+            self.say("Watching the deploy", 2);
+            self.result(None, &json!([]));
+            tool
+        }
+
+        fn emit_monitor_wakeup(&self, tool: &str) {
+            emit(&self.base(json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "bg1",
+                "tool_use_id": tool,
+                "status": "completed",
+                "summary": "Monitor \"Watch deploy\" stream ended",
+                "duration_ms": 2000
+            })));
+            emit(&self.base(json!({
+                "type": "system",
+                "subtype": "background_tasks_changed",
+                "tasks": []
+            })));
+            self.next_turn();
+            emit(&self.base(json!({
+                "type": "system",
+                "subtype": "init",
+                "model": self.model,
+                "cwd": self.cwd,
+                "permissionMode": "acceptEdits",
+                "mcp_servers": [{ "name": "mergetray", "status": "connected" }]
+            })));
+        }
+
+        fn monitor_turn(&self, rest: &str) {
+            let gate = rest.lines().next().unwrap_or_default().to_owned();
+            let tool = self.start_monitor();
+            let worker = self.clone();
+            let _thread = std::thread::spawn(move || {
+                while !std::path::Path::new(&gate).exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                worker.emit_monitor_wakeup(&tool);
+                worker.say("Checking the deploy directly.", 1);
+                let bash = worker.tool(
+                    "Bash",
+                    &json!({ "command": "echo deployed", "description": "Check deploy" }),
+                    2,
+                );
+                worker.tool_result(
+                    &bash,
+                    "deployed",
+                    false,
+                    &json!({ "stdout": "deployed", "stderr": "" }),
+                );
+                worker.say("Both deploys succeeded.", 3);
+                worker.result(None, &json!([]));
+            });
+        }
+
+        fn monitor_ask_turn(
+            &self,
+            rest: &str,
+            lines: &mut impl Iterator<Item = String>,
+            args: &[String],
+        ) {
+            let gate = rest.lines().next().unwrap_or_default();
+            let tool = self.start_monitor();
+            while !std::path::Path::new(gate).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.emit_monitor_wakeup(&tool);
+            self.permission_turn("ask", "touch autonomous.txt", lines, args);
+        }
+
         fn turn(&mut self, text: &str, lines: &mut impl Iterator<Item = String>, args: &[String]) {
             let text = super::speak::script(text);
-            self.turns += 1;
-            self.usage_turns += 1;
+            self.next_turn();
             emit(&self.base(json!({ "type": "system", "subtype": "init",
                 "model": self.model, "cwd": self.cwd, "permissionMode": "acceptEdits",
                 "mcp_servers": [{ "name": "mergetray", "status": if text == "mcp-failed" { "failed" } else { "connected" } }] })));
@@ -694,6 +866,8 @@ mod stream {
                     self.tool_result(&tool, "finished", false, &json!({}));
                     self.say(text, 2);
                 }
+                "monitor" => return self.monitor_turn(rest),
+                "monitor-ask" => return self.monitor_ask_turn(rest, lines, args),
                 "wait" => self.wait_turn(rest),
                 "hang" => self.hang_turn(),
                 "crash" => {

@@ -76,7 +76,7 @@ switchTo: ApprovedWorkflow | null,
  */
 switchToNode?: string | null, 
 /**
- * The shell-free agent whose automatic fixes no checks have run against
- * yet. The person is reminded at the pull request.
+ * The agent whose automatic fixes haven't been seen passing the
+ * repository's checks. The person is reminded at the pull request.
  */
 uncheckedFixes?: SessionProvider | null, steps: Array<StreamStep>, startedAt: Timestamp, finishedAt: Timestamp | null, };

@@ -5,6 +5,7 @@
 //! reader thread. Stderr is kept (the end of it) to explain an exit.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::{
     path::Path,
@@ -35,6 +36,7 @@ pub struct ClaudeProcess {
     pub generation: u64,
     /// A process-wide contract; follow-ups must resume without it.
     pub has_output_schema: bool,
+    background_tasks: AtomicUsize,
     child: JsonlChild,
 }
 
@@ -84,6 +86,7 @@ impl ClaudeProcess {
             generation,
             child,
             has_output_schema: spawn.args.iter().any(|arg| arg == "--json-schema"),
+            background_tasks: AtomicUsize::new(0),
         });
         JsonlChild::listen(
             &process,
@@ -102,6 +105,14 @@ impl ClaudeProcess {
     /// Whether MergeTray stopped the process (rather than it exiting).
     pub fn was_stopped(&self) -> bool {
         self.child.was_stopped()
+    }
+
+    pub fn set_background_tasks(&self, count: usize) {
+        self.background_tasks.store(count, Ordering::Relaxed);
+    }
+
+    pub fn has_background_tasks(&self) -> bool {
+        self.background_tasks.load(Ordering::Relaxed) > 0
     }
 
     /// Sends a person's message: Claude starts a turn on it.

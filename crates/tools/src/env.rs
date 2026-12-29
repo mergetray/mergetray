@@ -150,6 +150,9 @@ pub struct ToolPaths {
     pub xcrun: Option<PathBuf>,
     /// `AXe`, which taps, swipes, and types in a simulator for Design.
     pub axe: Option<PathBuf>,
+    /// macOS's `sandbox-exec`, which confines the commands of automatic
+    /// Claude Code and Pi steps to their worktree. `None` elsewhere.
+    pub sandbox_exec: Option<PathBuf>,
 }
 
 impl ToolPaths {
@@ -193,6 +196,7 @@ impl ToolPaths {
             tailscale: find_executable(&path_env, "tailscale"),
             xcrun: find_executable(&path_env, "xcrun"),
             axe: find_executable(&path_env, "axe"),
+            sandbox_exec: system_sandbox_exec(),
             path_env,
             path_source,
             path_note,
@@ -571,6 +575,14 @@ fn tailscale_with_app_fallback(
             .map(Path::to_path_buf)
     })
 }
+
+/// The system's own `sandbox-exec`, never one found on `PATH`.
+fn system_sandbox_exec() -> Option<PathBuf> {
+    let exe = Path::new(SANDBOX_EXEC);
+    (cfg!(target_os = "macos") && is_executable(exe)).then(|| exe.to_path_buf())
+}
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)

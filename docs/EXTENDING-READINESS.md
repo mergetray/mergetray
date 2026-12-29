@@ -134,7 +134,12 @@ of pushed fixes is. After a push MergeTray made, if the replaced head had checks
 checks to start") until GitHub reports the new head's checks or
 `CHECKS_START_LIMIT_MILLIS` passes. Pull request waits, `pr_merged`, and `pr_closed` suppress
 `session_finished` in the header and inbox. The answer stays in `pending_actions`
-for workflows. Explicit agent reviews keep their own priority.
+for workflows. A finished local pull-request review (`agent_review_finished`)
+keeps its own priority only while that review session is the stream's most
+recently active session, the reviewed pull request is still open, and the pull
+request hasn't moved past review (human review in progress—unless a teammate's
+PR still requests or needs your re-review—or auto-merge / merge queue on your
+own PR).
 Agent buttons still come from workflows: the seeded attached
 workflows define `StateActionRule`s (such as `pr_agent_review_needed`,
 `pr_agent_re_review_needed` and

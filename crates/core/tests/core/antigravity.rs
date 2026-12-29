@@ -104,6 +104,13 @@ fn answers(detail: &SessionDetail) -> Vec<String> {
         .collect()
 }
 
+fn has_user_message(detail: &SessionDetail, expected: &str) -> bool {
+    detail
+        .items
+        .iter()
+        .any(|entry| matches!(&entry.item, SessionItem::UserMessage { text } if text == expected))
+}
+
 fn tool_statuses(detail: &SessionDetail) -> Vec<ItemStatus> {
     detail
         .items
@@ -193,6 +200,16 @@ fn antigravity_requires_trust_and_resumes_with_its_permissions_and_transcript() 
             .iter()
             .all(|record| record.status == ActionStatus::Succeeded)
     );
+
+    // Revoking repository trust refuses further follow-ups on the session too.
+    let _untrusted = h
+        .dispatch(Action::SetRepositoryAgentConfigTrust {
+            repository_id: fixture.repository,
+            trusted: false,
+        })
+        .unwrap();
+    let follow_up_refusal = h.follow_up(session.id, "again").unwrap_err().to_string();
+    assert!(follow_up_refusal.contains("trust"), "{follow_up_refusal}");
 }
 
 #[test]
@@ -431,6 +448,7 @@ fn antigravity_queues_follow_ups_while_active_and_runs_them_in_order() {
         steer_error.to_lowercase().contains("queue"),
         "{steer_error}"
     );
+    assert!(!has_user_message(&h.antigravity(session.id), "Steer me"));
 
     let _first = h
         .dispatch(Action::QueueSessionMessage {

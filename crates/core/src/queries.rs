@@ -188,6 +188,8 @@ pub struct SessionDetail {
     pub task_result: Option<crate::sessions::TaskResult>,
     /// Harness-provided follow-up suggestion for the latest completed turn, when available.
     pub suggestion: Option<crate::sessions::SessionSuggestion>,
+    /// Whether the session's next turn can run commands, and if not, why.
+    pub commands: crate::sessions::policy::SessionCommands,
 }
 
 /// An environment with a quick health check (no subprocesses).
@@ -1188,8 +1190,10 @@ impl Core {
             });
         let items = session_store::items_for_session(&conn, session_id)?;
         let approvals = session_store::approvals_for_session(&conn, session_id)?;
+        let commands = self.session_commands(&session);
         let summary = summarize_session_from_loaded(&conn, session, &items, &turns, &approvals)?;
         Ok(SessionDetail {
+            commands,
             refill_resume_at: conn.query_row(
                 "SELECT resume_at FROM session_refill_resumes r WHERE session_id = ?1 AND attempted = 0
                  AND EXISTS(SELECT 1 FROM sessions s WHERE s.id = r.session_id AND s.state = 'failed' AND s.ended_at IS NULL)
@@ -2486,7 +2490,16 @@ fn sessions_by_stream(
              SELECT 1 FROM workflow_run_session_steps step
              WHERE step.stream_id = s.stream_id AND step.session_id = s.id
              AND NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.turn_id != step.turn_id)))
-         ORDER BY s.stream_id, s.created_at DESC, s.id DESC"),
+         ORDER BY s.stream_id,
+             MAX(
+                 s.created_at,
+                 COALESCE(
+                     (SELECT MAX(COALESCE(t.completed_at, t.started_at))
+                      FROM session_turns t WHERE t.session_id = s.id),
+                     s.created_at
+                 )
+             ) DESC,
+             s.created_at DESC, s.id DESC"),
     )?;
     let rows = statement.query_map(rusqlite::params_from_iter(&session_scope), |row| {
         let task: Option<crate::prompts::AgentTask> = db::optional_json_column(row, 8)?;

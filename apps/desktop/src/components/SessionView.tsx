@@ -78,7 +78,7 @@ import { SessionFailureNotice } from "./SessionFailureNotice";
 import { SessionComposer } from "./SessionComposer";
 import { SessionFiles } from "./SessionFiles";
 import { useCopy } from "./useCopy";
-import { readSessionDraft, useSessionDraft } from "./useSessionDraft";
+import { moveSessionDraft, readSessionDraft, useSessionDraft } from "./useSessionDraft";
 import { ChevronIcon, CopyIcon } from "./Icons";
 import { windowOf } from "../lib/realms";
 
@@ -134,6 +134,7 @@ interface LiveStore {
   subscribe: (listener: () => void) => () => void;
   snapshot: () => Live;
   update: (transform: (current: Live) => Live) => void;
+  reset: () => void;
 }
 
 function createLiveStore(): LiveStore {
@@ -153,6 +154,11 @@ function createLiveStore(): LiveStore {
       current = next;
       for (const listener of listeners) listener();
     },
+    reset: () => {
+      if (current === EMPTY_LIVE) return;
+      current = EMPTY_LIVE;
+      for (const listener of listeners) listener();
+    },
   };
 }
 
@@ -161,14 +167,25 @@ const EMPTY_LIVE_STORE: LiveStore = {
   subscribe: () => () => undefined,
   snapshot: () => EMPTY_LIVE,
   update: () => undefined,
+  reset: () => undefined,
 };
 
 function useLiveTranscriptStore(sessionId: string): LiveStore {
   const client = useQueryClient();
   const deviceId = useSessionDevice(sessionId);
+  const clearPendingRef = useRef<() => void>(() => undefined);
   // One store per sessionId so streaming updates only re-render subscribed turns.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const store = useMemo(() => createLiveStore(), [sessionId]);
+  const store = useMemo(() => {
+    const base = createLiveStore();
+    return {
+      ...base,
+      reset: () => {
+        clearPendingRef.current();
+        base.reset();
+      },
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
 
   useEffect(() => {
     let disposed = false;
@@ -180,6 +197,10 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
         cancelAnimationFrame(frame);
         frame = null;
       }
+    };
+    clearPendingRef.current = () => {
+      cancelFlush();
+      pendingDeltas.clear();
     };
     const flushDeltas = () => {
       cancelFlush();
@@ -287,6 +308,7 @@ function useLiveTranscriptStore(sessionId: string): LiveStore {
       .catch(() => undefined);
     return () => {
       disposed = true;
+      clearPendingRef.current = () => undefined;
       cancelFlush();
       pendingDeltas.clear();
       if (token !== null) {
@@ -375,11 +397,14 @@ export function SessionView({
   chat = false,
   liveWords = null,
   sendingWords = null,
+  onNewSession,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
   reviewCode: StreamCode | null | undefined;
   onShowComment: (id: string) => void;
+  /** Opens the stream's new session, for work this session can't do. */
+  onNewSession?: (() => void) | undefined;
   targetTurn?: { turnId?: string } | undefined;
   /** Opens the stream's Code tab, at a file when given. */
   onShowInCode?: ((path?: string) => void) | undefined;
@@ -414,6 +439,7 @@ export function SessionView({
         chat={chat}
         liveWords={liveWords}
         sendingWords={sendingWords}
+        onNewSession={onNewSession}
       />
     </ImageSession>
   );
@@ -433,11 +459,13 @@ function SessionContent({
   chat,
   liveWords,
   sendingWords,
+  onNewSession,
 }: {
   sessionId: SessionId;
   sessions: readonly Session[];
   reviewCode: StreamCode | null | undefined;
   onShowComment: (id: string) => void;
+  onNewSession: (() => void) | undefined;
   targetTurn: { turnId?: string } | undefined;
   onShowInCode: ((path?: string) => void) | undefined;
   hideOptions: boolean;
@@ -517,6 +545,18 @@ function SessionContent({
   );
   const sending = sentMessages.some((message) => message.acceptedAt === null);
   const { data: transcript, dataUpdatedAt: fetchedAt } = detail;
+  const sessionActive = transcript !== undefined && isActive(transcript.summary.session.state);
+  const prevLiveRef = useRef<{ store: LiveStore; active: boolean }>({
+    store: liveStore,
+    active: false,
+  });
+  useEffect(() => {
+    const prev = prevLiveRef.current;
+    if (prev.store === liveStore && prev.active && !sessionActive) {
+      liveStore.reset();
+    }
+    prevLiveRef.current = { store: liveStore, active: sessionActive };
+  }, [liveStore, sessionActive]);
   const waiting = useMemo(
     () =>
       transcript === undefined
@@ -883,6 +923,23 @@ function SessionContent({
               <p>Ended {relativeTime(session.endedAt)}. Sending a follow-up reopens it.</p>
             </Notice>
           )}
+          {detail.data.commands.kind === "unavailable" && (
+            <Notice
+              action={
+                onNewSession && {
+                  label: "New session",
+                  size: "compact",
+                  onClick: () => {
+                    // What was typed here goes along, to an agent that can run it.
+                    moveSessionDraft(sessionId, `new:${session.streamId}`, session.provider);
+                    onNewSession();
+                  },
+                }
+              }
+            >
+              <p>Can't run commands. {detail.data.commands.reason}</p>
+            </Notice>
+          )}
 
           <TaskProvenance task={session.task} />
           {session.executionPolicy.kind === "observation" && (
@@ -1143,6 +1200,7 @@ function SessionContent({
           hideHint={hideHint}
           autoFocus={autoFocus}
           onFollowLatest={followLatest}
+          runsCommands={detail.data.commands.kind === "available"}
         />
       </div>
     </div>
@@ -1191,6 +1249,7 @@ const SessionComposerSection = memo(function SessionComposerSection({
   hideHint,
   autoFocus,
   onFollowLatest,
+  runsCommands,
 }: {
   sessionId: SessionId;
   session: Session;
@@ -1210,6 +1269,7 @@ const SessionComposerSection = memo(function SessionComposerSection({
   hideHint: boolean;
   autoFocus: boolean;
   onFollowLatest: () => void;
+  runsCommands: boolean;
 }) {
   const dispatch = useDispatch();
   const [{ draft, files, choice }, setComposer] = useSessionDraft(sessionId);
@@ -1386,7 +1446,9 @@ const SessionComposerSection = memo(function SessionComposerSection({
             <span className="composer-permissions">
               {session.approvalLevel === "antigravity_full_access"
                 ? "Automatic · Full access"
-                : "Automatic · Worktree only"}
+                : runsCommands
+                  ? "Automatic · Worktree only"
+                  : "Automatic · Worktree only · No commands"}
             </span>
           ) : observation ? (
             <span className="composer-permissions">Observation only</span>
@@ -2224,7 +2286,7 @@ function ApprovalCard({
         )}
         {request.configuration !== null && (
           <details>
-            <summary>Review change</summary>
+            <summary className="cursor-pointer">Review change</summary>
             <pre className="approval-command">{JSON.stringify(request.configuration, null, 2)}</pre>
           </details>
         )}
