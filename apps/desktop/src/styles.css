@@ -2043,6 +2043,7 @@
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent);
   text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 .prose-link:hover {
@@ -2161,6 +2162,7 @@
   background: none;
   color: var(--text);
   text-align: left;
+  cursor: pointer;
 }
 
 .repository-row-title {
@@ -2170,11 +2172,13 @@
 .repository-row-path {
   font-size: 12px;
   color: var(--text-muted);
+  cursor: pointer;
 }
 
 .repository-row-actions-cell {
   width: 40px;
   text-align: right;
+  cursor: default;
 }
 
 .repository-detail-header {
@@ -5362,6 +5366,7 @@ button.action-summary:hover .action-chevron {
   color: var(--text-muted);
   font: inherit;
   white-space: nowrap;
+  cursor: pointer;
 }
 
 .next-move-link:hover {
@@ -8369,6 +8374,7 @@ button.overview-context:hover {
   background: none;
   color: var(--text-muted);
   font-size: 12px;
+  cursor: pointer;
 }
 
 .issue-bar-more:hover {
@@ -11041,6 +11047,7 @@ button.overview-context:hover {
   border: 0;
   background: transparent;
   font-size: 13px;
+  cursor: pointer;
 }
 
 .workflow-list-main:hover {
@@ -11149,12 +11156,28 @@ button.overview-context:hover {
   font-weight: 500;
   white-space: nowrap;
 }
+.workflow-table th button {
+  cursor: pointer;
+}
+
+.attached-workflows tbody tr {
+  cursor: pointer;
+}
+
+.attached-workflows tbody tr:hover {
+  background: var(--surface-muted);
+}
+
+.attached-workflows tbody td:last-child {
+  cursor: default;
+}
 
 .attached-workflows-name {
   padding: 0;
   border: 0;
   background: transparent;
   text-align: left;
+  cursor: pointer;
 }
 
 /* The Code tab: head, History, then a card per file. */
@@ -13261,6 +13284,13 @@ button.overview-context:hover {
   gap: 4px;
   color: var(--text-faint);
   font-weight: 400;
+  cursor: pointer;
+}
+
+.prp-num:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .prp-num svg {
@@ -13538,6 +13568,11 @@ button.overview-context:hover {
   width: 20px;
   height: 20px;
   color: var(--text-faint);
+  cursor: pointer;
+}
+
+.prp-icon-link:hover {
+  color: var(--text);
 }
 
 .prp-icon-link svg {
@@ -13553,6 +13588,7 @@ button.overview-context:hover {
   font: inherit;
   font-size: 12.5px;
   white-space: nowrap;
+  cursor: pointer;
 }
 
 .prp-a:hover {
@@ -15992,6 +16028,7 @@ button.cc-quote:hover:not(:disabled) {
   background: none;
   color: var(--text);
   text-align: left;
+  cursor: pointer;
 }
 
 .node-list button:hover {
