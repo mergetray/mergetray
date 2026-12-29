@@ -6,11 +6,14 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { currentColorScheme, useColorScheme } from "../lib/colorScheme";
 import { layoutLiveGraph } from "../lib/liveGraph";
+import { stageSize } from "../lib/liveRings";
+import { moveGesture, pressGesture, releaseGesture, type Gesture } from "../lib/liveGesture";
 import { readStored, writeStored } from "../lib/storage";
 import { CloseIcon, CollapseIcon, ExpandIcon, ChevronIcon } from "./Icons";
 import { IconButton } from "./IconButton";
@@ -190,6 +193,7 @@ export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream 
       {mode !== "strip" && (
         <LiveCanvas
           graph={graph}
+          size={stageSize(counts)}
           detailed={mode === "full"}
           highlightId={highlightId}
           onHoverStream={onHoverStream}
@@ -236,6 +240,7 @@ export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream 
 
 function LiveCanvas({
   graph,
+  size,
   detailed,
   highlightId,
   onHoverStream,
@@ -243,6 +248,8 @@ function LiveCanvas({
   onExpand,
 }: {
   graph: ReturnType<typeof layoutLiveGraph>;
+  /** The band's height, by what it shows; the full view fills the window. */
+  size: ReturnType<typeof stageSize>;
   detailed: boolean;
   highlightId: string | null;
   onHoverStream: (id: string | null) => void;
@@ -256,6 +263,11 @@ function LiveCanvas({
   const reducedMotion = usePrefersReducedMotion();
   const tipRef = useRef<HTMLDivElement>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
+  // A press on the canvas: a click on a stream, or a drag that spins the rings.
+  const gestureRef = useRef<Gesture>({ kind: "idle" });
+  const [spinning, setSpinning] = useState(false);
+  // The last press was a drag, so its double-click doesn't expand or close.
+  const draggedRef = useRef(false);
   // Looked up from the latest layout, so the tip shows today's title and ring.
   const hovered = hoveredId === null ? null : (graph.nodes.find((n) => n.id === hoveredId) ?? null);
   // The scene and Home follow the hovered stream only while it's on the
@@ -280,8 +292,18 @@ function LiveCanvas({
     });
     observer.observe(stage);
     scene.resize(stage.clientWidth, stage.clientHeight);
+    // Scrolled out of view, the drift stops drawing; it costs nothing there.
+    const sight =
+      typeof IntersectionObserver === "function"
+        ? new IntersectionObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            if (entry !== undefined) scene.setVisible(entry.isIntersecting);
+          })
+        : null;
+    sight?.observe(stage);
     return () => {
       observer.disconnect();
+      sight?.disconnect();
       scene.dispose();
       sceneRef.current = null;
     };
@@ -319,13 +341,27 @@ function LiveCanvas({
       scene.track(null);
     };
   }, [activeId]);
-  useEffect(() => {
+  // Before paint, so the scene drops the hovered label in the frame its tip appears.
+  useLayoutEffect(() => {
     sceneRef.current?.setHover(activeId);
+  }, [activeId]);
+  useEffect(() => {
     onHoverStream(activeId);
   }, [activeId, onHoverStream]);
 
   const hover = (id: string | null) => {
     if (id !== hoveredId) setHoveredId(id);
+  };
+
+  const endGesture = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const { select, dragged } = releaseGesture(gestureRef.current);
+    gestureRef.current = { kind: "idle" };
+    draggedRef.current = dragged;
+    if (event.currentTarget.hasPointerCapture(event.pointerId))
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    sceneRef.current?.setDragging(false);
+    setSpinning(false);
+    return select;
   };
 
   const pointAt = (event: ReactMouseEvent<HTMLCanvasElement>) => {
@@ -334,25 +370,64 @@ function LiveCanvas({
   };
 
   return (
-    <div className="live-graph-stage" ref={stageRef}>
+    <div className={`live-graph-stage live-graph-stage-${size}`} ref={stageRef}>
       <canvas
         ref={canvasRef}
         className="live-graph-canvas"
         aria-hidden="true"
-        style={{ cursor: hovered === null ? "default" : "pointer" }}
+        style={{ cursor: spinning ? "grabbing" : hovered === null ? "grab" : "pointer" }}
+        // The rings hold still under the pointer, so a stream is easy to hit
+        // and its tooltip stays put.
+        onPointerEnter={() => {
+          sceneRef.current?.setPaused(true);
+        }}
+        onPointerDown={(event) => {
+          const scene = sceneRef.current;
+          if (event.button !== 0 || scene === null) return;
+          const at = pointAt(event);
+          gestureRef.current = pressGesture(
+            scene.hit(at.x, at.y)?.id ?? null,
+            at,
+            scene.angleAt(at.x, at.y),
+          );
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
         onPointerMove={(event) => {
-          const { x, y } = pointAt(event);
-          hover(sceneRef.current?.hit(x, y)?.id ?? null);
+          const scene = sceneRef.current;
+          // Also here, for a pointer already over the canvas when it appears.
+          scene?.setPaused(true);
+          const at = pointAt(event);
+          if (scene !== null) {
+            const moved = moveGesture(gestureRef.current, at, scene.angleAt(at.x, at.y));
+            gestureRef.current = moved.gesture;
+            if (moved.gesture.kind === "spin") {
+              // The tooltip would only chase a moving stream; it waits.
+              if (!spinning) {
+                setSpinning(true);
+                scene.setDragging(true);
+                hover(null);
+              }
+              if (moved.rotate !== 0) scene.spinBy(moved.rotate);
+              return;
+            }
+          }
+          hover(scene?.hit(at.x, at.y)?.id ?? null);
+        }}
+        onPointerUp={(event) => {
+          const select = endGesture(event);
+          if (select !== null) onSelectStream(select);
+          const at = pointAt(event);
+          hover(sceneRef.current?.hit(at.x, at.y)?.id ?? null);
+        }}
+        onPointerCancel={(event) => {
+          endGesture(event);
         }}
         onPointerLeave={() => {
+          sceneRef.current?.setPaused(false);
           hover(null);
         }}
-        onClick={(event) => {
-          const { x, y } = pointAt(event);
-          const node = sceneRef.current?.hit(x, y);
-          if (node !== null && node !== undefined) onSelectStream(node.id);
-        }}
         onDoubleClick={(event) => {
+          if (draggedRef.current) return;
           const { x, y } = pointAt(event);
           if ((sceneRef.current?.hit(x, y) ?? null) === null) onExpand();
         }}

@@ -1,12 +1,23 @@
 import type { InboxGroup } from "../bindings/InboxGroup";
-import { angleOf, RING_RADIUS, type LiveGraph, type LiveNode } from "../lib/liveGraph";
+import { angleOf, type LiveGraph, type LiveNode } from "../lib/liveGraph";
+import { HUB_RADIUS, ringExtent, ringFractions, ringRadius } from "../lib/liveRings";
 import {
   graphEffects,
+  dragOrbit,
+  inlineLabel,
+  orbitAngle,
+  orbitMoving,
+  releaseOrbit,
+  restingOrbit,
+  stepLabelFade,
+  stepOrbit,
+  type OrbitState,
   springAtRest,
   stepSpring,
   type LiveEffect,
   type SpringState,
 } from "../lib/liveMotion";
+import { pointerAngle } from "../lib/liveGesture";
 
 /**
  * Draws Happening now on one canvas. Layout runs only when the data changes
@@ -33,6 +44,10 @@ interface Body {
   x: SpringState;
   y: SpringState;
   alpha: SpringState;
+  /** Its label's opacity: 0 while its tooltip shows, so the two don't repeat. */
+  label: number;
+  /** Where it's drawn: its spring, carried round by its ring's drift and the spin. */
+  at: { x: number; y: number };
   /** Leaving: falls back into its parent, or flares where it stands. */
   leaving: "fall" | "flare" | null;
 }
@@ -66,7 +81,6 @@ const MAX_DT = 0.1;
  * sleeps on a timer between these frames rather than spinning on vsync.
  */
 const AMBIENT_FRAME_MS = 1000 / 30;
-const HUB_RADIUS = 15;
 
 export interface SceneOptions {
   /** Full view: larger nodes, every label, reviewer initials. */
@@ -91,6 +105,24 @@ export class LiveScene {
   private labels: Label[] = [];
   private highlight: string | null = null;
   private hover: string | null = null;
+  // The stream hovered last, while the highlight may still be its echo.
+  private unhovered: string | null = null;
+  /** The rings' slow drift around you, and what dragging has spun them by. */
+  private orbit = restingOrbit();
+  private paused = false;
+  /** Each ring's fraction of the way out, gliding as the card or its counts change. */
+  private ringSize: Record<InboxGroup, SpringState> = {
+    needs_you: { x: 0, v: 0 },
+    working: { x: 0, v: 0 },
+    waiting: { x: 0, v: 0 },
+    idle: { x: 0, v: 0 },
+  };
+  /** Spun by hand: follows the pointer, and the fling waits for the release. */
+  private dragging = false;
+  /** When the last drag moved, to tell a fling from a stop-then-release. */
+  private lastSpinAt = 0;
+  /** False while the graph is scrolled out of view: no frames at all. */
+  private visible = true;
   private palette: ScenePalette;
   private options: SceneOptions;
 
@@ -147,13 +179,68 @@ export class LiveScene {
   setHighlight(id: string | null): void {
     if (this.highlight === id) return;
     this.highlight = id;
+    if (id !== this.unhovered) this.unhovered = null;
     this.wake();
   }
 
   setHover(id: string | null): void {
     if (this.hover === id) return;
+    // Home echoes the hover back as the highlight a few renders late, so the
+    // stream just left stays highlighted for a frame or two. Until Home
+    // catches up, that highlight is the old hover's, not a mark of its own.
+    this.unhovered = this.hover;
     this.hover = id;
+    // Its tooltip shows this frame, so its label goes this frame too: hide it
+    // and redraw now, before the browser paints the two side by side.
+    const body = id === null ? undefined : this.bodies.get(id);
+    if (body !== undefined) {
+      body.label = 0;
+      this.draw(performance.now());
+    }
     this.wake();
+  }
+
+  /** The pointer is over the graph: ease the drift to a stop, or back up. */
+  setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    this.wake();
+  }
+
+  /** The pointer's angle around you, read on the Working ring's oval. */
+  angleAt(x: number, y: number): number {
+    const c = this.center();
+    const r = this.ringAxes("working");
+    return pointerAngle(x - c.x, y - c.y, r.x, r.y);
+  }
+
+  /** Starts or ends spinning by hand; letting go mid-move flings. */
+  setDragging(dragging: boolean): void {
+    if (this.dragging === dragging) return;
+    this.dragging = dragging;
+    // A grab catches a spin still coasting, and times its own first move.
+    if (dragging) {
+      this.orbit = { ...this.orbit, spinVelocity: 0 };
+      this.lastSpinAt = performance.now();
+    } else this.orbit = releaseOrbit(this.orbit, (performance.now() - this.lastSpinAt) / 1000);
+    this.wake();
+  }
+
+  /** Turns the whole system with the pointer. */
+  spinBy(delta: number): void {
+    const now = performance.now();
+    const dt = Math.min(MAX_DT, (now - this.lastSpinAt) / 1000);
+    this.lastSpinAt = now;
+    this.orbit = dragOrbit(this.orbit, delta, dt, this.options.reducedMotion);
+    this.wake();
+  }
+
+  /** Scrolled out of view: stop drawing until it's back. */
+  setVisible(visible: boolean): void {
+    if (this.visible === visible) return;
+    this.visible = visible;
+    if (visible) this.wake();
+    else this.stop();
   }
 
   /** The new layout: retarget springs, start what changed, let go of what left. */
@@ -166,7 +253,7 @@ export class LiveScene {
     for (const effect of graphEffects(previous, graph)) {
       const body = this.bodies.get(effect.id);
       if (body === undefined) continue;
-      this.effects.push({ effect, start: now, x: body.x.x, y: body.y.x });
+      this.effects.push({ effect, start: now, x: body.at.x, y: body.at.y });
     }
     const present = new Set<string>();
     for (const node of graph.nodes) {
@@ -192,6 +279,8 @@ export class LiveScene {
         x: { x: start.x, v: 0 },
         y: { x: start.y, v: 0 },
         alpha: { x: instant ? 1 : 0, v: 0 },
+        label: 1,
+        at: this.drawnAt(node, start),
         leaving: null,
       });
     }
@@ -227,7 +316,7 @@ export class LiveScene {
     for (const body of this.bodies.values()) {
       if (body.leaving !== null) continue;
       const reach = this.radiusOf(body.node) + 6;
-      const distance = Math.hypot(body.x.x - x, body.y.x - y);
+      const distance = Math.hypot(body.at.x - x, body.at.y - y);
       if (distance <= reach && distance < bestDistance) {
         best = body.node;
         bestDistance = distance;
@@ -239,7 +328,7 @@ export class LiveScene {
   /** Where a stream is drawn now, for placing its tooltip. */
   positionOf(id: string): { x: number; y: number; r: number } | null {
     const body = this.bodies.get(id);
-    return body === undefined ? null : { x: body.x.x, y: body.y.x, r: this.radiusOf(body.node) };
+    return body === undefined ? null : { x: body.at.x, y: body.at.y, r: this.radiusOf(body.node) };
   }
 
   private readonly onVisibility = () => {
@@ -249,7 +338,7 @@ export class LiveScene {
 
   /** Draws on the next frame, and keeps drawing while something moves. */
   wake(): void {
-    if (document.hidden) return;
+    if (document.hidden || !this.visible) return;
     // A change cuts an ambient sleep short.
     if (this.timer !== null) {
       clearTimeout(this.timer);
@@ -278,6 +367,20 @@ export class LiveScene {
   private step(dt: number, now: number): boolean {
     let moving = false;
     const instant = this.options.reducedMotion;
+    // Rings first: every target below is on them. The first graph lands at once.
+    const sizes = ringFractions(this.ringCounts(), this.extent());
+    for (const ring of ["needs_you", "working", "waiting", "idle"] as const) {
+      const target = sizes[ring];
+      const size = this.ringSize[ring];
+      this.ringSize[ring] =
+        instant || size.x === 0 ? { x: target, v: 0 } : stepSpring(size, target, dt);
+      if (Math.abs(this.ringSize[ring].x - target) > 0.001) moving = true;
+    }
+    this.orbit = stepOrbit(this.orbit, dt, {
+      paused: this.paused,
+      reducedMotion: instant,
+      dragging: this.dragging,
+    });
     for (const [id, body] of this.bodies) {
       const parent =
         body.leaving === "fall" && body.node.parentId !== null
@@ -305,6 +408,10 @@ export class LiveScene {
             ? { x: Math.max(0, body.alpha.x - dt / 2), v: 0 }
             : stepSpring(body.alpha, alphaTarget, dt);
       }
+      // The tooltip says what the label says, so the label steps aside for it.
+      body.at = this.drawnAt(body.node, { x: body.x.x, y: body.y.x });
+      body.label = stepLabelFade(body.label, id === this.hover, dt, instant);
+      if (body.label < 1 && id !== this.hover) moving = true;
       if (body.leaving !== null && body.alpha.x < 0.02) {
         this.bodies.delete(id);
         continue;
@@ -331,11 +438,20 @@ export class LiveScene {
   }
 
   /**
-   * True while a session is running, the only thing that turns once springs
-   * settle. Needs you is drawn still: its arrival ripple is its motion.
+   * True while the rings drift or a session is running: what keeps moving
+   * once springs settle, at the ambient frame rate.
    */
   private turning(): boolean {
     if (this.options.reducedMotion || this.graph === null) return false;
+    if (
+      this.bodies.size > 0 &&
+      orbitMoving(this.orbit, {
+        paused: this.paused,
+        reducedMotion: false,
+        dragging: this.dragging,
+      })
+    )
+      return true;
     return this.graph.nodes.some(
       (node) => node.spark || node.satellites.length > 0 || node.reviews.length > 0,
     );
@@ -346,38 +462,58 @@ export class LiveScene {
   }
 
   private extent() {
-    const pad = this.options.detailed ? 70 : 30;
-    const y = Math.max(HUB_RADIUS + 20, this.height / 2 - (this.options.detailed ? 50 : 18));
-    // Wider than tall reads as orbits; much wider reads as a smear.
-    return { x: Math.max(HUB_RADIUS + 20, Math.min(this.width / 2 - pad, y * 3)), y };
+    return ringExtent(this.width, this.height, this.options.detailed);
   }
 
-  /** Ring position: the hub's edge plus a fraction of the way out, per axis. */
-  private ringPoint(angle: number, radius: number) {
+  /** How many streams sit on each ring itself; tethered ones ride their Issue. */
+  private ringCounts(): Record<InboxGroup, number> {
+    const counts = { needs_you: 0, working: 0, waiting: 0, idle: 0 };
+    for (const node of this.graph?.nodes ?? []) if (node.tether === null) counts[node.ring] += 1;
+    return counts;
+  }
+
+  /** A ring's semi-axes now, as its size glides to fit the card and its streams. */
+  private ringAxes(ring: InboxGroup) {
+    return ringRadius(this.ringSize[ring].x, this.extent());
+  }
+
+  /** A point on a ring at an angle. */
+  private ringPoint(angle: number, ring: InboxGroup) {
     const c = this.center();
-    const e = this.extent();
-    const inner = HUB_RADIUS + 10;
-    return {
-      x: c.x + Math.cos(angle) * (inner + radius * (e.x - inner)),
-      y: c.y + Math.sin(angle) * (inner + radius * (e.y - inner)),
-    };
+    const r = this.ringAxes(ring);
+    return { x: c.x + Math.cos(angle) * r.x, y: c.y + Math.sin(angle) * r.y };
   }
 
   /** True when no stream is drawn within a box around a point. */
   private clearAround(x: number, y: number, halfWidth: number, halfHeight: number): boolean {
     for (const body of this.bodies.values()) {
       const r = this.radiusOf(body.node) + 4;
-      if (Math.abs(body.x.x - x) < halfWidth + r && Math.abs(body.y.x - y) < halfHeight + r)
+      if (Math.abs(body.at.x - x) < halfWidth + r && Math.abs(body.at.y - y) < halfHeight + r)
         return false;
     }
     return true;
   }
 
-  private targetOf(node: LiveNode, depth = 0): { x: number; y: number } {
+  /**
+   * A spring's point carried round by its ring's turn. Springs settle in the
+   * still layout, so the drift costs no spring motion; a sub-stream turns with
+   * the ring of the stream it's tied to, and its link with it.
+   */
+  private drawnAt(node: LiveNode, spring: { x: number; y: number }): { x: number; y: number } {
+    const still = this.targetOf(node);
+    const turned = this.targetOf(node, this.orbit);
+    return { x: spring.x + turned.x - still.x, y: spring.y + turned.y - still.y };
+  }
+
+  private targetOf(
+    node: LiveNode,
+    orbit: OrbitState | null = null,
+    depth = 0,
+  ): { x: number; y: number } {
     if (node.tether !== null && depth < 8) {
       const parent = this.graph?.nodes.find((n) => n.id === node.tether);
       if (parent !== undefined) {
-        const at = this.targetOf(parent, depth + 1);
+        const at = this.targetOf(parent, orbit, depth + 1);
         const distance =
           this.radiusOf(parent) + this.radiusOf(node) + (this.options.detailed ? 16 : 11);
         return {
@@ -386,7 +522,10 @@ export class LiveScene {
         };
       }
     }
-    return this.ringPoint(node.angle, node.radius);
+    return this.ringPoint(
+      node.angle + (orbit === null ? 0 : orbitAngle(orbit, node.ring)),
+      node.ring,
+    );
   }
 
   private radiusOf(node: LiveNode): number {
@@ -405,12 +544,7 @@ export class LiveScene {
     // Guides: one faint orbit per readiness ring.
     ctx.lineWidth = 1;
     for (const ring of ["needs_you", "working", "waiting"] as const) {
-      const e = this.extent();
-      const inner = HUB_RADIUS + 10;
-      const r = {
-        x: inner + RING_RADIUS[ring] * (e.x - inner),
-        y: inner + RING_RADIUS[ring] * (e.y - inner),
-      };
+      const r = this.ringAxes(ring);
       ctx.strokeStyle = withAlpha(p.ring[ring], 0.16);
       ctx.setLineDash(ring === "waiting" ? [2, 5] : []);
       ctx.beginPath();
@@ -436,7 +570,7 @@ export class LiveScene {
         ctx.lineWidth = 1.2;
         ctx.beginPath();
         ctx.moveTo(c.x, c.y);
-        ctx.lineTo(body.x.x, body.y.x);
+        ctx.lineTo(body.at.x, body.at.y);
         ctx.stroke();
       }
       if (node.parentId !== null) {
@@ -446,8 +580,8 @@ export class LiveScene {
           ctx.lineWidth = 1;
           ctx.setLineDash(node.tether === null ? [3, 4] : []);
           ctx.beginPath();
-          ctx.moveTo(parent.x.x, parent.y.x);
-          ctx.lineTo(body.x.x, body.y.x);
+          ctx.moveTo(parent.at.x, parent.at.y);
+          ctx.lineTo(body.at.x, body.at.y);
           ctx.stroke();
           ctx.setLineDash([]);
         }
@@ -481,7 +615,7 @@ export class LiveScene {
     if (this.onTrack !== null) {
       const body = this.hover === null ? undefined : this.bodies.get(this.hover);
       this.onTrack(
-        body?.leaving !== null ? null : { x: body.x.x, y: body.y.x, r: this.radiusOf(body.node) },
+        body?.leaving !== null ? null : { x: body.at.x, y: body.at.y, r: this.radiusOf(body.node) },
       );
     }
   }
@@ -492,18 +626,26 @@ export class LiveScene {
     const node = body.node;
     const a = body.alpha.x;
     if (a <= 0.01) return;
-    const x = body.x.x;
-    const y = body.y.x;
+    const x = body.at.x;
+    const y = body.at.y;
     const r = this.radiusOf(node);
     const color = p.ring[node.ring];
-    const marked = node.id === this.highlight || node.id === this.hover;
+    const highlighted = node.id === this.highlight && node.id !== this.unhovered;
+    const marked = highlighted || node.id === this.hover;
+    const label = inlineLabel(node.ring, {
+      detailed: this.options.detailed,
+      highlighted,
+      hovered: node.id === this.hover,
+    });
+    // Zero while hovered: a labelled stream keeps its label's spot, unseen.
+    const labelled = { node, x, y, r, a: a * body.label, marked: label === "marked" };
 
     if (node.ring === "idle") {
       ctx.fillStyle = withAlpha(color, (marked ? 0.9 : 0.4) * a);
       ctx.beginPath();
       ctx.arc(x, y, marked ? r + 1.5 : r, 0, 2 * Math.PI);
       ctx.fill();
-      if (marked) this.labels.push({ node, x, y, r, a, marked });
+      if (label !== "none") this.labels.push(labelled);
       return;
     }
 
@@ -636,22 +778,26 @@ export class LiveScene {
       });
     }
 
-    if (this.options.detailed || node.ring === "needs_you" || marked)
-      this.labels.push({ node, x, y, r, a, marked });
+    if (label !== "none") this.labels.push(labelled);
   }
 
   /** Labels in priority order: the marked stream, Needs you, then the rest; none overlap. */
   private placeLabels(): void {
-    const placed: { left: number; top: number; right: number; bottom: number }[] = [];
+    // You are an obstacle too: a label flipped inward at the card's edge mustn't cover you.
+    const c = this.center();
+    const hub = HUB_RADIUS + 3;
+    const placed: { left: number; top: number; right: number; bottom: number }[] = [
+      { left: c.x - hub, right: c.x + hub, top: c.y - hub, bottom: c.y + hub },
+    ];
     // Live streams are obstacles too; their own label starts at their edge.
     for (const body of this.bodies.values()) {
       if (body.node.ring === "idle" || body.leaving !== null) continue;
       const r = this.radiusOf(body.node) + 3;
       placed.push({
-        left: body.x.x - r,
-        right: body.x.x + r,
-        top: body.y.x - r,
-        bottom: body.y.x + r,
+        left: body.at.x - r,
+        right: body.at.x + r,
+        top: body.at.y - r,
+        bottom: body.at.y + r,
       });
     }
     const sorted = [...this.labels].sort((a, b) => labelRank(b) - labelRank(a));
@@ -666,14 +812,17 @@ export class LiveScene {
     placed: readonly { left: number; top: number; right: number; bottom: number }[],
   ): { left: number; top: number; right: number; bottom: number } | null {
     const ctx = this.context;
-    const right = x >= this.width / 2;
     const title = node.title.length > 30 ? `${node.title.slice(0, 29)}…` : node.title;
     ctx.font = `${node.ring === "needs_you" ? 600 : 500} 11px ${this.palette.font}`;
-    ctx.textAlign = right ? "left" : "right";
     ctx.textBaseline = "middle";
     const offset = r + (node.pr === null ? 7 : 10);
-    const lx = right ? x + offset : x - offset;
     const width = ctx.measureText(title).width;
+    // Outward from you, unless that runs off the card: the rings reach its edges.
+    const outward = x >= this.width / 2;
+    const fits = outward ? x + offset + width <= this.width - 4 : x - offset - width >= 4;
+    const right = fits ? outward : !outward;
+    ctx.textAlign = right ? "left" : "right";
+    const lx = right ? x + offset : x - offset;
     const box = {
       left: right ? lx - 2 : lx - width - 2,
       right: right ? lx + width + 2 : lx + 2,
@@ -691,6 +840,8 @@ export class LiveScene {
       )
     )
       return null;
+    // Faded out under its tooltip, it still holds its place so others stay put.
+    if (a <= 0.01) return box;
     // A halo in the page's color keeps text legible over edges.
     ctx.lineWidth = 3;
     ctx.strokeStyle = withAlpha(this.palette.surface, 0.9 * a);
@@ -707,8 +858,8 @@ export class LiveScene {
     const ctx = this.context;
     const p = this.palette;
     const body = this.bodies.get(effect.effect.id);
-    const x = body?.x.x ?? effect.x;
-    const y = body?.y.x ?? effect.y;
+    const x = body?.at.x ?? effect.x;
+    const y = body?.at.y ?? effect.y;
     const r = body === undefined ? 6 : this.radiusOf(body.node);
     const k = Math.min(1, (now - effect.start) / EFFECT_MS[effect.effect.kind]);
     const ease = 1 - (1 - k) ** 3;
