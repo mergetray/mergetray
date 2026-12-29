@@ -124,7 +124,7 @@ function createConversation(
 ): VoiceConversation {
   return new VoiceConversation({
     warm: () => backend.voiceWarm(),
-    prepareAck: (words) => backend.voicePrepareAck(words),
+    prepareAck: (sessionId, words) => backend.voicePrepareAck(sessionId, words),
     cancelAck: () => backend.voiceCancelAck(),
     primeChimes,
     chime: playChime,

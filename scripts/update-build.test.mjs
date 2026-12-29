@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fetchReleaseNotes, findUpdateBuild } from "./update-build.mjs";
+import {
+  fetchReleaseDates,
+  fetchReleaseNotes,
+  findUpdateBuild,
+} from "./update-build.mjs";
 
 test("select only a successful manual main build and its exact unexpired update artifact; previews never fetch artifacts", async (t) => {
   const run = { id: 123, head_sha: "a".repeat(40), run_number: 42 };
@@ -168,6 +172,90 @@ test("collect release notes from GitHub compare API, paginating and falling back
   });
   await assert.rejects(
     fetchReleaseNotes("owner/repo", "fixture", base, head),
+    /Unexpected pagination URL/,
+  );
+});
+
+test("collect release publication dates from GitHub Releases, skipping drafts and prereleases", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    requests.push(url);
+    if (url.includes("page=2")) {
+      return Response.json([
+        {
+          tag_name: "v0.3.1",
+          draft: false,
+          prerelease: false,
+          published_at: "2026-12-14T02:30:57Z",
+        },
+      ]);
+    }
+    return new Response(
+      JSON.stringify([
+        {
+          tag_name: "v0.3.13",
+          draft: false,
+          prerelease: false,
+          published_at: "2026-12-29T01:15:27Z",
+        },
+        {
+          tag_name: "preview",
+          draft: false,
+          prerelease: true,
+          published_at: "2026-12-22T18:51:10Z",
+        },
+        {
+          tag_name: "untagged-draft",
+          draft: true,
+          prerelease: false,
+          published_at: null,
+        },
+      ]),
+      {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          link: '<https://api.github.com/repos/owner/repo/releases?per_page=100&page=2>; rel="next"',
+        },
+      },
+    );
+  });
+
+  const dates = await fetchReleaseDates("owner/repo", "fixture");
+  assert.deepEqual(
+    [...dates.entries()],
+    [
+      ["0.3.13", "2026-12-29T01:15:27Z"],
+      ["0.3.1", "2026-12-14T02:30:57Z"],
+    ],
+  );
+  assert.equal(requests.length, 2);
+
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response("", { status: 404 }),
+  );
+  assert.equal((await fetchReleaseDates("owner/repo", "fixture")).size, 0);
+
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () => new Response("", { status: 403 }),
+  );
+  await assert.rejects(fetchReleaseDates("owner/repo", "fixture"), /403/);
+
+  t.mock.method(globalThis, "fetch", async () => {
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        link: '<https://evil.example/next>; rel="next"',
+      },
+    });
+  });
+  await assert.rejects(
+    fetchReleaseDates("owner/repo", "fixture"),
     /Unexpected pagination URL/,
   );
 });

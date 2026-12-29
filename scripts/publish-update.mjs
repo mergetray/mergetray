@@ -1,6 +1,37 @@
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+export function formatReleaseDate(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Intl.DateTimeFormat("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(date);
+}
+
+function versionHeading(version, isoDate) {
+  const date = formatReleaseDate(isoDate);
+  return date ? `## Version ${version} · ${date}` : `## Version ${version}`;
+}
+
+export function undatedVersions(notes) {
+  if (typeof notes !== "string") return [];
+  return [...notes.matchAll(/^## Version (\S+)[ \t]*$/gm)].map(
+    (match) => match[1],
+  );
+}
+
+function backfillReleaseDates(notes, releaseDates) {
+  if (!releaseDates.size) return notes;
+  return notes.replace(/^## Version (\S+)[ \t]*$/gm, (_heading, version) =>
+    versionHeading(version, releaseDates.get(version)),
+  );
+}
+
 // Only these known files from a successful main build reach the public site.
 export async function publishUpdate(
   artifact,
@@ -8,6 +39,7 @@ export async function publishUpdate(
   run,
   previous = null,
   notes = null,
+  releaseDates = null,
 ) {
   const release = JSON.parse(
     await readFile(join(artifact, "release.json"), "utf8"),
@@ -31,6 +63,17 @@ export async function publishUpdate(
     join(artifact, "MergeTray.app.tar.gz"),
     join(destination, "MergeTray.app.tar.gz"),
   );
+  const datesByVersion = new Map(releaseDates ?? []);
+  if (
+    previous?.version &&
+    previous.pub_date &&
+    !datesByVersion.has(previous.version)
+  ) {
+    datesByVersion.set(previous.version, previous.pub_date);
+  }
+  if (run.updated_at) {
+    datesByVersion.set(release.version, run.updated_at);
+  }
   await writeFile(
     join(output, "latest.json"),
     JSON.stringify(
@@ -38,13 +81,13 @@ export async function publishUpdate(
         version: release.version,
         notes:
           previous?.version === release.version
-            ? previous.notes
+            ? backfillReleaseDates(previous.notes, datesByVersion)
             : [
-                `## Version ${release.version}\n\n${notes ?? release.notes}`,
+                `${versionHeading(release.version, run.updated_at)}\n\n${notes ?? release.notes}`,
                 previous &&
                   (previous.notes.startsWith("## Version ")
-                    ? previous.notes
-                    : `## Version ${previous.version}\n\n${previous.notes}`),
+                    ? backfillReleaseDates(previous.notes, datesByVersion)
+                    : `${versionHeading(previous.version, previous.pub_date)}\n\n${previous.notes}`),
               ]
                 .filter(Boolean)
                 .join("\n\n"),

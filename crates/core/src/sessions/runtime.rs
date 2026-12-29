@@ -705,6 +705,15 @@ impl SessionRuntime {
         })
     }
 
+    /// Agent messages currently being streamed for `session_id`, in order.
+    pub(crate) fn streaming_items(&self, session_id: SessionId) -> Vec<StreamingText> {
+        self.streaming
+            .lock()
+            .ok()
+            .and_then(|streaming| streaming.get(&session_id).cloned())
+            .unwrap_or_default()
+    }
+
     /// Drops buffered streaming text and per-item voice splitters without
     /// changing whether the incoming turn is spoken.
     pub(super) fn clear_streaming_buffers(&self, session_id: SessionId) {

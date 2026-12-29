@@ -2967,6 +2967,47 @@ fn failed_session_rule(facts: &Facts<'_>, latest: &SessionFact, out: &mut Vec<Re
     ));
 }
 
+/// An agent's finished review of an open pull request waits until a person
+/// moves on (another session, human review, auto-merge/queue, or closing).
+fn agent_review_finished_rule(
+    facts: &Facts<'_>,
+    latest: &SessionFact,
+    number: u32,
+    out: &mut Vec<Readiness>,
+) {
+    let Some(pr) = facts
+        .pull_requests
+        .iter()
+        .copied()
+        .find(|pr| pr.number == number && pr.state == PullRequestState::Open)
+    else {
+        return;
+    };
+    if review_superseded_by_pull_request(pr) {
+        return;
+    }
+    out.push(result(
+        ReadinessCategory::NeedsYou,
+        format!("Read {}'s review of #{number}", latest.provider.name()),
+        RuleId::AgentReviewFinished,
+        ReadinessTarget::Session {
+            session_id: latest.id,
+            review_of: Some(number),
+            review_url: Some(pr.url.clone()),
+        },
+    ));
+}
+
+fn review_superseded_by_pull_request(pr: &PullRequestSnapshot) -> bool {
+    if pr.is_yours() {
+        pr.in_merge_queue || pr.auto_merge || pr.human_review_in_progress()
+    } else {
+        pr.human_review_in_progress()
+            && !pr.review_requested_from_viewer
+            && !pr.changed_since_your_review()
+    }
+}
+
 /// What agent sessions are doing, and what their outcomes ask of you.
 fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::{NeedsYou, Quiet, Working};
@@ -3001,30 +3042,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
         };
         out.push(result(Working, next_action, RuleId::SessionWorking, target));
     }
-    // An agent's review of a pull request is something to read, even with the
-    // pull request open and newer sessions since.
-    if let Some((review, number)) = facts.sessions.iter().find_map(|s| {
-        s.reviews
-            .filter(|_| s.state == SessionState::Idle && s.has_result && !s.reviewed)
-            .map(|number| (s, number))
-    }) {
-        out.push(result(
-            NeedsYou,
-            format!("Read {}'s review of #{number}", review.provider.name()),
-            RuleId::AgentReviewFinished,
-            ReadinessTarget::Session {
-                session_id: review.id,
-                review_of: Some(number),
-                review_url: facts
-                    .pull_requests
-                    .iter()
-                    .find(|pr| pr.number == number)
-                    .map(|pr| pr.url.clone()),
-            },
-        ));
-    }
-    // The newest session's outcome speaks for the stream, unless an older
-    // session has been continued since: then that work is what's happening.
+    // The most recently active session's outcome speaks for the stream.
     let Some(latest) = facts.sessions.first() else {
         return;
     };
@@ -3038,18 +3056,17 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
         // being marked reviewed, with or without a pull request open. While
         // the stream is still planning, the turn planned: Planning says
         // what's next.
-        SessionState::Idle
-            if latest.has_result
-                && !latest.reviewed
-                && latest.reviews.is_none()
-                && facts.planning == Planning::No =>
-        {
-            out.push(result(
-                NeedsYou,
-                format!("Review {}'s result", latest.provider.name()),
-                RuleId::SessionFinished,
-                session_target(latest.id),
-            ));
+        SessionState::Idle if latest.has_result && !latest.reviewed => {
+            if let Some(number) = latest.reviews {
+                agent_review_finished_rule(facts, latest, number, out);
+            } else if facts.planning == Planning::No {
+                out.push(result(
+                    NeedsYou,
+                    format!("Review {}'s result", latest.provider.name()),
+                    RuleId::SessionFinished,
+                    session_target(latest.id),
+                ));
+            }
         }
         // Reviewed changes with no pull request yet: the natural next step.
         SessionState::Idle if facts.pull_requests.is_empty() && latest.changed_files => {
@@ -6105,6 +6122,225 @@ mod tests {
         assert_ne!(
             merge_blocker(&open_thread).as_deref(),
             Some("Checks haven't run yet")
+        );
+    }
+
+    #[test]
+    fn finished_agent_review_clears_on_closed_pr_or_newer_session() {
+        use crate::status::InboxGroup;
+
+        let review = || SessionFact {
+            reviews: Some(12),
+            ..claude(SessionState::Idle)
+        };
+        let requested = PullRequestSnapshot {
+            viewer_is_author: false,
+            author: Some("ana".to_owned()),
+            review_requested_from_viewer: true,
+            ..pr(12)
+        };
+        let check = |f: &Facts<'_>| {
+            let r = evaluate(f);
+            let s = crate::status::project(f, None);
+            let pending = s
+                .pending_actions
+                .iter()
+                .any(|action| action.rule == RuleId::AgentReviewFinished);
+            (r.rule, s.group, pending)
+        };
+
+        let mut f = facts();
+        f.sessions = vec![review()];
+        f.pull_requests = vec![&requested];
+        assert_eq!(
+            check(&f),
+            (
+                RuleId::AgentReviewFinished,
+                Some(InboxGroup::NeedsYou),
+                true
+            )
+        );
+        assert_eq!(evaluate(&f).next_action, "Read Claude Code's review of #12");
+
+        // Merged, closed, or missing PRs clear the local review completely.
+        let merged = PullRequestSnapshot {
+            state: PullRequestState::Merged,
+            ..requested.clone()
+        };
+        f.pull_requests = vec![&merged];
+        assert_eq!(check(&f), (RuleId::PrMerged, Some(InboxGroup::Idle), false));
+
+        let closed = PullRequestSnapshot {
+            state: PullRequestState::Closed,
+            ..requested.clone()
+        };
+        f.pull_requests = vec![&closed];
+        assert_eq!(check(&f), (RuleId::PrClosed, Some(InboxGroup::Idle), false));
+
+        f.pull_requests = Vec::new();
+        assert_ne!(check(&f).0, RuleId::AgentReviewFinished);
+        assert!(!check(&f).2);
+
+        // A newer session supersedes an older unreviewed local review.
+        f.pull_requests = vec![&requested];
+        f.sessions = vec![
+            SessionFact {
+                reviewed: true,
+                ..session(SessionState::Idle, 0)
+            },
+            review(),
+        ];
+        assert_eq!(
+            check(&f),
+            (
+                RuleId::PrReviewRequestedFromYou,
+                Some(InboxGroup::NeedsYou),
+                false,
+            )
+        );
+
+        f.sessions = vec![session(SessionState::Working, 0), review()];
+        assert_eq!(
+            check(&f),
+            (RuleId::SessionWorking, Some(InboxGroup::Working), false)
+        );
+    }
+
+    fn finished_review_status(
+        pull: &PullRequestSnapshot,
+        agent_review: Option<AgentReviewFact>,
+    ) -> (RuleId, Option<crate::status::InboxGroup>, bool) {
+        let mut f = facts();
+        f.sessions = vec![SessionFact {
+            reviews: Some(12),
+            ..claude(SessionState::Idle)
+        }];
+        f.pull_requests = vec![pull];
+        f.agent_review = agent_review;
+        let (r, s) = (evaluate(&f), crate::status::project(&f, None));
+        let pending = s
+            .pending_actions
+            .iter()
+            .any(|action| action.rule == RuleId::AgentReviewFinished);
+        (r.rule, s.group, pending)
+    }
+
+    #[test]
+    fn finished_agent_review_clears_once_teammate_pr_moves_past_review() {
+        use crate::status::InboxGroup;
+
+        let teammate = PullRequestSnapshot {
+            viewer_is_author: false,
+            author: Some("ana".to_owned()),
+            ..pr(12)
+        };
+        // Voluntary review, re-review after push, or re-request after approval stays actionable.
+        assert_eq!(
+            finished_review_status(&teammate, None).0,
+            RuleId::AgentReviewFinished
+        );
+        let changed = PullRequestSnapshot {
+            viewer_review: Some(ReviewState::ChangesRequested),
+            viewer_reviewed_commit: Some("c0".to_owned()),
+            head_sha: "c1".to_owned(),
+            ..teammate.clone()
+        };
+        assert_eq!(
+            finished_review_status(&changed, None).0,
+            RuleId::AgentReviewFinished
+        );
+        let re_requested = PullRequestSnapshot {
+            review_requested_from_viewer: true,
+            viewer_review: Some(ReviewState::Approved),
+            ..teammate.clone()
+        };
+        assert_eq!(
+            finished_review_status(&re_requested, None).0,
+            RuleId::AgentReviewFinished
+        );
+
+        // Approving or requesting changes on the current head clears the local review.
+        let approved = PullRequestSnapshot {
+            viewer_review: Some(ReviewState::Approved),
+            ..teammate.clone()
+        };
+        assert_eq!(
+            finished_review_status(&approved, None),
+            (RuleId::PrYouApproved, Some(InboxGroup::Waiting), false)
+        );
+        let waiting = PullRequestSnapshot {
+            viewer_review: Some(ReviewState::ChangesRequested),
+            viewer_reviewed_commit: Some("c1".to_owned()),
+            head_sha: "c1".to_owned(),
+            ..teammate
+        };
+        assert_eq!(
+            finished_review_status(&waiting, None),
+            (
+                RuleId::PrWaitingForChanges,
+                Some(InboxGroup::Waiting),
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn finished_agent_review_clears_once_your_pr_moves_past_review() {
+        use crate::status::InboxGroup;
+
+        // Bot requests stay actionable; human review, auto-merge, and merge queue clear it.
+        let yours = pr(12);
+        let bot_requested = PullRequestSnapshot {
+            review_requested_from: vec!["copilot".to_owned()],
+            review_requested_from_bots: vec!["copilot".to_owned()],
+            ..yours.clone()
+        };
+        assert_eq!(
+            finished_review_status(&yours, None).0,
+            RuleId::AgentReviewFinished
+        );
+        assert_eq!(
+            finished_review_status(&bot_requested, None).0,
+            RuleId::AgentReviewFinished
+        );
+
+        let person_requested = PullRequestSnapshot {
+            review_requested_from: vec!["ana".to_owned()],
+            ..yours.clone()
+        };
+        assert_eq!(
+            finished_review_status(&person_requested, None),
+            (RuleId::PrAwaitingReview, Some(InboxGroup::Waiting), false)
+        );
+        let person_approved = PullRequestSnapshot {
+            approved_by: vec!["ana".to_owned()],
+            review_decision: Some(ReviewDecision::Approved),
+            ..yours.clone()
+        };
+        assert_eq!(
+            finished_review_status(&person_approved, None),
+            (RuleId::PrReadyToMerge, Some(InboxGroup::NeedsYou), false)
+        );
+        let agent_ok = Some(AgentReviewFact {
+            head_sha: yours.head_sha.clone(),
+            approved: true,
+        });
+        let auto_merge = PullRequestSnapshot {
+            review_decision: None,
+            auto_merge: true,
+            ..yours.clone()
+        };
+        assert_eq!(
+            finished_review_status(&auto_merge, agent_ok.clone()),
+            (RuleId::PrAutoMerge, Some(InboxGroup::Waiting), false)
+        );
+        let queued = PullRequestSnapshot {
+            in_merge_queue: true,
+            ..yours
+        };
+        assert_eq!(
+            finished_review_status(&queued, agent_ok),
+            (RuleId::PrMergeQueued, Some(InboxGroup::Waiting), false)
         );
     }
 }

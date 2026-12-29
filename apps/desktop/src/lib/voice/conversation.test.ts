@@ -104,6 +104,8 @@ function core() {
   const commits: boolean[] = [];
   const chimes: string[] = [];
   const started: { text: string; files: string[] }[] = [];
+  const preparedAcks: { sessionId: string; words: string }[] = [];
+  let cancelledAcks = 0;
   /** Audio sent to be transcribed. */
   const heard = { count: 0 };
   let hearing: (event: HearingEvent) => void = () => undefined;
@@ -150,8 +152,14 @@ function core() {
     },
     hasKey: () => Promise.resolve(true),
     warm: () => Promise.resolve(),
-    prepareAck: () => Promise.resolve(),
-    cancelAck: () => Promise.resolve(),
+    prepareAck: (sessionId, words) => {
+      preparedAcks.push({ sessionId, words });
+      return Promise.resolve();
+    },
+    cancelAck: () => {
+      cancelledAcks++;
+      return Promise.resolve();
+    },
     primeChimes: () => undefined,
     chime: (which) => {
       chimes.push(which);
@@ -164,6 +172,10 @@ function core() {
     cancelled,
     chimes,
     started,
+    preparedAcks,
+    get cancelledAcks() {
+      return cancelledAcks;
+    },
     heard,
     commits,
     deps,
@@ -1209,7 +1221,7 @@ describe("turn timing and pause detection", () => {
     const cancelledAck: number[] = [];
     const talk = await begin({
       ...dingus.deps,
-      prepareAck: (words) => {
+      prepareAck: (_sessionId, words) => {
         prepared.push(words);
         return Promise.resolve();
       },
@@ -1243,7 +1255,7 @@ describe("turn timing and pause detection", () => {
     const cancelledAck: number[] = [];
     const talk = await begin({
       ...dingus.deps,
-      prepareAck: (words) => {
+      prepareAck: (_sessionId, words) => {
         prepared.push(words);
         return Promise.resolve();
       },
@@ -1261,5 +1273,37 @@ describe("turn timing and pause detection", () => {
     expect(dingus.commits).toEqual([true]);
     expect(prepared).toEqual(["Check the payments stream and"]);
     expect(cancelledAck).toEqual([]);
+  });
+});
+
+describe("early quick reaction", () => {
+  it("passes the active session id with the live words on a brief pause", async () => {
+    const dingus = core();
+    await begin(dingus.deps, view({ id: "session-42" }));
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Yeah, go ahead." });
+    await frames(1000, 0);
+    expect(dingus.preparedAcks).toEqual([{ sessionId: "session-42", words: "Yeah, go ahead." }]);
+  });
+
+  it("does not prepare an early reaction when no session exists yet", async () => {
+    const dingus = core();
+    await begin(dingus.deps, null);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check payments." });
+    await frames(1000, 0);
+    expect(dingus.preparedAcks).toEqual([]);
+  });
+
+  it("drops an early reaction if the active session changes during the pause", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ id: "session-1" }));
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Yeah, go ahead." });
+    await frames(1000, 0);
+    expect(dingus.preparedAcks).toHaveLength(1);
+    const before = dingus.cancelledAcks;
+    talk.update(view({ id: "session-2" }));
+    expect(dingus.cancelledAcks).toBe(before + 1);
   });
 });

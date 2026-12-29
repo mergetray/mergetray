@@ -17,7 +17,8 @@ pub mod provider;
 mod queue;
 pub mod spoken;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -451,10 +452,87 @@ impl Core {
         }
     }
 
+    /// Recent messages from Dingus's conversation in `session_id`, oldest first,
+    /// including any reply currently streaming. Empty for non-Dingus sessions.
+    fn recent_conversation(&self, session_id: SessionId) -> Vec<ack::ContextTurn> {
+        const STORED_LIMIT: usize = 24;
+        let Ok(conn) = self.lock() else {
+            return Vec::new();
+        };
+        let Ok(Some(session)) = store::load_session(&conn, session_id) else {
+            return Vec::new();
+        };
+        if !crate::db::is_oracle_stream(&conn, session.stream_id).unwrap_or(false) {
+            return Vec::new();
+        }
+        let stored =
+            store::recent_conversation_items(&conn, session_id, STORED_LIMIT).unwrap_or_default();
+        drop(conn);
+
+        let streaming = self.sessions.streaming_items(session_id);
+        let stored_ids: HashSet<&str> = stored.iter().map(|item| item.item_id.as_str()).collect();
+        let live: Vec<&str> = streaming
+            .iter()
+            .filter(|entry| !stored_ids.contains(entry.item_id.as_str()))
+            .map(|entry| entry.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect();
+
+        // Keep an acknowledgement only when Dingus hasn't given a real reply for
+        // that turn (such as a small-talk turn, or before he starts answering).
+        let mut turns_with_reply: HashSet<&str> = stored
+            .iter()
+            .filter(|item| {
+                item.kind == store::ConversationItemKind::Agent && !item.text.trim().is_empty()
+            })
+            .map(|item| item.turn_id.as_str())
+            .collect();
+        if !live.is_empty()
+            && let Some(turn_id) = session.current_turn_id.as_deref()
+        {
+            let _inserted = turns_with_reply.insert(turn_id);
+        }
+
+        let mut turns = Vec::new();
+        for item in &stored {
+            let (speaker, text) = match item.kind {
+                store::ConversationItemKind::User => (ack::Speaker::User, note::strip(&item.text)),
+                store::ConversationItemKind::Agent => {
+                    (ack::Speaker::Dingus, Cow::Borrowed(item.text.as_str()))
+                }
+                store::ConversationItemKind::Acknowledgement => {
+                    if turns_with_reply.contains(item.turn_id.as_str()) {
+                        continue;
+                    }
+                    (ack::Speaker::Dingus, Cow::Borrowed(item.text.as_str()))
+                }
+            };
+            let text = text.trim();
+            if !text.is_empty() {
+                turns.push(ack::ContextTurn {
+                    speaker,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        for text in live {
+            turns.push(ack::ContextTurn {
+                speaker: ack::Speaker::Dingus,
+                text: text.to_owned(),
+            });
+        }
+        if let Some(start) = turns.len().checked_sub(ack::MAX_CONTEXT_TURNS)
+            && start > 0
+        {
+            turns = turns.split_off(start);
+        }
+        turns
+    }
+
     /// The person paused at the end of a turn: start the quick reaction on
     /// their live words now, so its latency overlaps the pause. The turn uses
     /// it if its final words match. Nothing for a bare stop, wait, or no.
-    pub fn prepare_ack(&self, words: &str) {
+    pub fn prepare_ack(&self, session_id: SessionId, words: &str) {
         let replaced = self.voices.take_early();
         drop(replaced);
         if ack::holds(words) {
@@ -466,7 +544,15 @@ impl Core {
         let Some(key) = self.deps.secrets.read().ok().flatten() else {
             return;
         };
-        let asking = ack::ask(provider, &key, words, &self.voices.recent_acks());
+        let context = self.recent_conversation(session_id);
+        let asking = ack::ask(
+            provider,
+            &key,
+            session_id,
+            words,
+            &context,
+            &self.voices.recent_acks(),
+        );
         if let Ok(mut early) = self.voices.early.lock() {
             *early = asking;
         }
@@ -502,7 +588,9 @@ impl Core {
             .as_ref()
             .is_some_and(|early| !ack::same_words(&early.words, words));
         let (asking, until, head_start) = match early {
-            Some(early) if ack::close_enough(&early.words, words) => {
+            Some(early)
+                if early.session_id == session_id && ack::close_enough(&early.words, words) =>
+            {
                 let head_start = arrived.saturating_duration_since(early.started);
                 let until = early
                     .started
@@ -513,10 +601,18 @@ impl Core {
             }
             stale => {
                 if stale.is_some() {
-                    tracing::debug!("quick reaction was for other words; asking again");
+                    tracing::debug!("quick reaction was for other words or session; asking again");
                 }
+                let context = self.recent_conversation(session_id);
                 (
-                    ack::ask(provider, &key, words, &self.voices.recent_acks())?,
+                    ack::ask(
+                        provider,
+                        &key,
+                        session_id,
+                        words,
+                        &context,
+                        &self.voices.recent_acks(),
+                    )?,
                     later(ack::ACK_TIMEOUT),
                     None,
                 )
@@ -528,8 +624,16 @@ impl Core {
             && matches!(&outcome, ack::Ack::Replied(reply) if reply.kind == ack::Kind::SmallTalk)
         {
             tracing::debug!("early small talk was for other words; asking again");
-            outcome = ack::ask(provider, &key, words, &self.voices.recent_acks())?
-                .wait(later(ack::ACK_TIMEOUT));
+            let context = self.recent_conversation(session_id);
+            outcome = ack::ask(
+                provider,
+                &key,
+                session_id,
+                words,
+                &context,
+                &self.voices.recent_acks(),
+            )?
+            .wait(later(ack::ACK_TIMEOUT));
         }
         tracing::debug!(
             early = head_start.is_some(),

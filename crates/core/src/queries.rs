@@ -2475,7 +2475,16 @@ fn sessions_by_stream(
              SELECT 1 FROM workflow_run_session_steps step
              WHERE step.stream_id = s.stream_id AND step.session_id = s.id
              AND NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.turn_id != step.turn_id)))
-         ORDER BY s.stream_id, s.created_at DESC, s.id DESC"),
+         ORDER BY s.stream_id,
+             MAX(
+                 s.created_at,
+                 COALESCE(
+                     (SELECT MAX(COALESCE(t.completed_at, t.started_at))
+                      FROM session_turns t WHERE t.session_id = s.id),
+                     s.created_at
+                 )
+             ) DESC,
+             s.created_at DESC, s.id DESC"),
     )?;
     let rows = statement.query_map(rusqlite::params_from_iter(&session_scope), |row| {
         let task: Option<crate::prompts::AgentTask> = db::optional_json_column(row, 8)?;

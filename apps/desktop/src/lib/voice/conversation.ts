@@ -84,7 +84,7 @@ export interface VoiceDependencies extends HearingDependencies {
   /** Opens the connection to the speech service ahead of the first reply. */
   warm(): Promise<void>;
   /** They paused at the end of a turn: start the quick reaction on their live words. */
-  prepareAck(words: string): Promise<void>;
+  prepareAck(sessionId: SessionId, words: string): Promise<void>;
   /** They went on talking: drop the early reaction. */
   cancelAck(): Promise<void>;
   /** Readies the chimes; called from the click that starts voice. */
@@ -585,6 +585,7 @@ export class VoiceConversation {
   private async attach(sessionId: SessionId | null): Promise<void> {
     if (this.attachedTo === sessionId) return;
     this.attachedTo = sessionId;
+    this.dropAck();
     const attempt = ++this.attachment;
     const previous = this.voiceToken;
     this.voiceToken = null;
@@ -733,13 +734,14 @@ export class VoiceConversation {
   private earlyAck(now: number) {
     const quiet = this.turn !== null ? this.detector.quietMs(now) : 0;
     if (!this.ackStarted && this.turn !== null && quiet >= EARLY_ACK_MIN_QUIET_MS) {
+      if (this.session === null) return;
       const words = this.turn.words.trim();
       if (words === "") return;
       const { finishedPauseMs, endSilenceMs } = VOICE_PAUSE_TIMINGS[this.pause];
       const targetPauseMs = looksFinished(words) ? finishedPauseMs : endSilenceMs;
       if (quiet < Math.max(EARLY_ACK_MIN_QUIET_MS, targetPauseMs - EARLY_ACK_LEAD_MS)) return;
       this.ackStarted = true;
-      void this.deps.prepareAck(words).catch(() => undefined);
+      void this.deps.prepareAck(this.session.id, words).catch(() => undefined);
     } else if (this.ackStarted && this.turn !== null && quiet === 0) {
       this.dropAck();
     }
