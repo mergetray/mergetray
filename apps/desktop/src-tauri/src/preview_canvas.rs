@@ -33,6 +33,8 @@ const PAGES: &str = include_str!("../canvas/pages.js");
 const PANELS: &str = include_str!("../canvas/panels.js");
 const SYSTEM: &str = include_str!("../canvas/system.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
+/// SPIKE: Sketches, drawn on the canvas.
+const SKETCHES: &str = include_str!("../canvas/sketches.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
 /// Where the helper has the canvas's port.
@@ -491,6 +493,8 @@ fn answer(
         ("200 OK", SYSTEM.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
+    } else if path == "/sketches.js" {
+        ("200 OK", SKETCHES.to_owned())
     } else if path == "/properties.css" {
         ("200 OK", PROPERTIES_STYLE.to_owned())
     } else if path.starts_with("/open?") && asked.is_some() {
@@ -518,9 +522,8 @@ fn answer(
         ("404 Not Found", String::new())
     };
     let kind = match path {
-        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/properties.js" => {
-            "text/javascript"
-        }
+        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/properties.js"
+        | "/sketches.js" => "text/javascript",
         "/properties.css" => "text/css",
         _ if path.starts_with("/library?") => "application/json",
         _ => "text/html",
@@ -885,6 +888,7 @@ mod tests {
             ("/pages.js", "text/javascript"),
             ("/panels.js", "text/javascript"),
             ("/system.js", "text/javascript"),
+            ("/sketches.js", "text/javascript"),
             ("/properties.css", "text/css"),
         ] {
             assert!(page.contains(path), "{path}");
