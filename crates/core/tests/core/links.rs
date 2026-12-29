@@ -4,7 +4,7 @@
 use mergetray_core::actions::ActorKind;
 use mergetray_core::external_actions::ControlServer;
 use mergetray_core::ids::TriggerId;
-use mergetray_core::links::{OpenHandler, OpenTarget, SettingsSection, run_command};
+use mergetray_core::links::{OpenHandler, OpenTarget, SettingsSection, StreamTab, run_command};
 use mergetray_core::triggers::sources::TriggerSource;
 use mergetray_core::triggers::{DeliveryStatus, MatchRule, TriggerDefinition};
 
@@ -164,6 +164,7 @@ fn open_command_opens_streams_and_settings_in_the_window() {
                 stream_id: stream,
                 tab: None,
                 session_id: None,
+                file: None,
             },
             OpenTarget::Settings {
                 section: Some(SettingsSection::Triggers)
@@ -198,6 +199,7 @@ fn open_command_still_opens_the_oracle_stream() {
         stream_id: oracle,
         tab: None,
         session_id: None,
+        file: None,
     };
     assert_eq!(*opened.lock().unwrap(), vec![stream.clone(), stream]);
 }
@@ -304,4 +306,39 @@ fn control_socket_caps_concurrent_connections() {
     wait_until("control socket accepts again", || {
         command(&socket, "open mergetray://settings").is_ok()
     });
+}
+
+#[test]
+fn a_stream_opens_at_a_file_in_code_and_a_file_never_opens_in_sessions() {
+    let (h, opened) = windowed();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Design", Some(fixture.repository), None);
+    let at_file = OpenTarget::Stream {
+        stream_id: stream,
+        tab: Some(StreamTab::Code),
+        session_id: None,
+        file: Some("src/app/page.tsx".to_owned()),
+    };
+    let said = h.core.open_target(&at_file).unwrap();
+    assert!(said.contains("Code"), "{said}");
+    assert_eq!(*opened.lock().unwrap(), vec![at_file]);
+
+    let (session, _) = h.start_session(stream, "reply ready").unwrap();
+    for wrong in [
+        OpenTarget::Stream {
+            stream_id: stream,
+            tab: None,
+            session_id: Some(session.id),
+            file: Some("src/app/page.tsx".to_owned()),
+        },
+        OpenTarget::Stream {
+            stream_id: stream,
+            tab: Some(StreamTab::Context),
+            session_id: None,
+            file: Some("src/app/page.tsx".to_owned()),
+        },
+    ] {
+        let error = h.core.open_target(&wrong).unwrap_err();
+        assert!(error.to_string().contains("Code"), "{error}");
+    }
 }

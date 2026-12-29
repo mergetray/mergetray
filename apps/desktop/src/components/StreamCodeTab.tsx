@@ -159,25 +159,32 @@ export function StreamCodeTab({
       // Picking the lens shows any error; reading ahead stays quiet.
       .catch(() => undefined);
   };
-  // A file asked for from elsewhere (a session's files): open its card and
-  // glide to it once it's here. Those files are the branch's, so the
-  // request shows the branch lens.
+  // A file asked for from elsewhere (a session's files, a Source link): open
+  // its card and glide to it once it's drawn. Those files are the branch's,
+  // so the request shows the branch lens. The card is looked up in this
+  // tab's own page, which is another window's when Code is undocked.
   const loaded = code.data?.files;
   const [focusRequest, setFocusRequest] = useState(0);
   useEffect(
     () =>
-      onCodeFileRequest(() => {
+      onCodeFileRequest((asked) => {
+        if (asked !== streamId) return;
         setScope({ type: "branch" });
         setFocusRequest((count) => count + 1);
       }),
-    [],
+    [streamId],
   );
   useEffect(() => {
-    if (loaded === undefined) return;
-    const path = takeCodeFile((wanted) => loaded.some((file) => file.path === wanted));
+    const container = codeRoot.current;
+    if (loaded === undefined || container === null) return;
+    const path = takeCodeFile(
+      streamId,
+      (wanted) =>
+        loaded.some((file) => file.path === wanted) && fileCard(container, wanted) !== null,
+    );
     if (path === null) return;
-    glideToFile(path);
-  }, [loaded, focusRequest]);
+    glideToFile(container, path);
+  }, [loaded, focusRequest, streamId, codeRoot]);
   if (code.isPending)
     return (
       <div className="stream-code">
@@ -1213,29 +1220,34 @@ const STAGING: Record<CodeStaging, string> = {
   partly: "Partly staged",
 };
 
+/** A file's card in the Code tab drawn in `container`. */
+function fileCard(container: HTMLElement, path: string) {
+  return container.querySelector<HTMLDetailsElement>(`.dfile[data-path="${CSS.escape(path)}"]`);
+}
+
 /**
  * Opens a file's card and scrolls it to the top of the tab, smoothly. A tab
  * that just switched in is still laying out, so it waits two frames, then
  * corrects once if what loaded meanwhile moved the card.
  */
-function glideToFile(path: string) {
-  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const find = () =>
-    document.querySelector<HTMLDetailsElement>(`.dfile[data-path="${CSS.escape(path)}"]`);
+function glideToFile(container: HTMLElement, path: string) {
+  const view = windowOf(container);
+  const smooth = !view.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const find = () => fileCard(container, path);
   const glide = (behavior: ScrollBehavior) => {
     find()?.scrollIntoView({ block: "start", behavior });
   };
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
+  view.requestAnimationFrame(() => {
+    view.requestAnimationFrame(() => {
       const card = find();
       if (!card) return;
       card.open = true;
       glide(smooth ? "smooth" : "auto");
       card.classList.remove("dfile-flash");
-      requestAnimationFrame(() => {
+      view.requestAnimationFrame(() => {
         card.classList.add("dfile-flash");
       });
-      window.setTimeout(() => {
+      view.setTimeout(() => {
         const moved = find();
         const scroller = moved?.closest(".stream-tab-scroll");
         if (!moved || !scroller) return;

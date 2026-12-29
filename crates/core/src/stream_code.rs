@@ -321,6 +321,11 @@ impl Reader<'_> {
 
     /// Raw paths and their patches come from one Git invocation, including during edits.
     fn tracked(&self, revisions: &[&str]) -> Result<Vec<CodeFile>, CoreError> {
+        self.tracked_in(revisions, &[])
+    }
+
+    /// [`Self::tracked`] for only `paths` (every path when empty).
+    fn tracked_in(&self, revisions: &[&str], paths: &[&str]) -> Result<Vec<CodeFile>, CoreError> {
         let mut args = PATCH.to_vec();
         // Working-tree paths also drive staging, which needs both sides of a rename.
         if revisions.len() != 2 || revisions.contains(&"--cached") {
@@ -338,6 +343,7 @@ impl Reader<'_> {
         args.push("--end-of-options");
         args.extend(refs);
         args.push("--");
+        args.extend(paths.iter().copied());
         parse_tracked(&self.read(&args)?)
     }
 
@@ -1196,6 +1202,43 @@ impl Core {
     }
 
     /// Reads current code from the stream's recorded environment. No fetch or writes.
+    /// Whether the stream has changes to `file` (from the repository's root)
+    /// in `environment`: since the branch left its base, committed or not, or
+    /// new. What Code's Branch view shows.
+    pub(crate) fn changed_in_stream(
+        &self,
+        environment: &Environment,
+        file: &str,
+    ) -> Result<bool, CoreError> {
+        let git = self.git()?;
+        let path = Path::new(&environment.path);
+        let reader = Reader {
+            git: self.git()?,
+            worktree: path,
+        };
+        let Some(head) = git.resolve_commit(path, "HEAD")? else {
+            return Ok(true);
+        };
+        // The Branch lens's own reads, for this one file, so a file Branch
+        // leaves out (such as one untracked with its content unchanged) isn't
+        // changed here either.
+        let merge_base = reader.base_commit(environment, &head)?;
+        let git_dir = git.git_dir(path)?;
+        let base = reader.branch_diff_base(environment, &git_dir, &merge_base)?;
+        let revisions = [base.as_str()];
+        let tracked = reader.tracked_in(&revisions, &[file])?;
+        let untracked = reader.paths(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            file,
+        ])?;
+        let files = reader.files(&revisions, tracked, &untracked)?;
+        Ok(files.iter().any(|each| each.path == file))
+    }
+
     pub fn stream_code(
         &self,
         stream_id: StreamId,

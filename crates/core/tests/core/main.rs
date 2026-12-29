@@ -19,6 +19,7 @@ mod commits;
 mod completion;
 mod context;
 mod context_comments;
+mod design_system;
 mod device;
 mod discard;
 mod environments;

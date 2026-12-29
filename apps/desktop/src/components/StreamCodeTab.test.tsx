@@ -7,6 +7,7 @@ import type { CodeComment } from "../bindings/CodeComment";
 import type { StreamCode } from "../bindings/StreamCode";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { stream } from "../lib/streamFixture.test-support";
+import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
 import { StreamCodeTab } from "./StreamCodeTab";
 
 const dispatchMutate = vi.fn();
@@ -494,4 +495,57 @@ it("suppresses live typing animation in the Code tab while a git operation is in
   });
   expect(host.querySelector('[aria-label="Writing a.ts"]')).toBeNull();
   expect(host.querySelector('[aria-label="Diff for a.ts"]')).not.toBeNull();
+});
+
+async function showFileFromElsewhere(container: HTMLElement) {
+  await interact(() => {
+    root.unmount();
+  });
+  localStorage.setItem('mergetray.diffCollapsed.["review","a.ts"]', "true");
+  root = createRoot(container);
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+  const card = [...container.querySelectorAll<HTMLDetailsElement>("details.dfile")].find(
+    (d) => d.querySelector(".dfile-path")?.textContent === "a.ts",
+  );
+  if (!card) throw new Error("Missing a.ts");
+  expect(card.open).toBe(false);
+  // Another stream's request isn't this tab's to show.
+  await interact(() => {
+    requestCodeFile("other", "a.ts");
+  });
+  expect(card.open).toBe(false);
+  cancelCodeFile("other");
+  await interact(() => {
+    requestCodeFile("review", "a.ts");
+  });
+  return card;
+}
+
+it("opens a file asked for from elsewhere", async () => {
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    run(0);
+    return 0;
+  });
+  const card = await showFileFromElsewhere(host);
+  expect(card.open).toBe(true);
+});
+
+it("opens a file asked for from elsewhere in an undocked Code panel", async () => {
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    run(0);
+    return 0;
+  });
+  // An undocked panel draws into its own window's page, not this one.
+  const page = document.implementation.createHTMLDocument("Code");
+  const popout = page.createElement("div");
+  popout.className = "stream-tab-scroll";
+  page.body.append(popout);
+  const card = await showFileFromElsewhere(popout);
+  expect(card.open).toBe(true);
 });

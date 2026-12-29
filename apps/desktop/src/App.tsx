@@ -471,10 +471,11 @@ export function App() {
           if (opened.kind === "stream") {
             entry = { kind: "stream", id: opened.id };
             const { tab, sessionId } = opened;
-            // A tab or session applies once the stream shows, even the one already open.
-            if (tab !== null || sessionId !== null) {
+            const file = opened.file ?? null;
+            // A tab, session or file applies once the stream shows, even the one already open.
+            if (tab !== null || sessionId !== null || file !== null) {
               openingSeq.current += 1;
-              opening = { streamId: opened.id, tab, sessionId, seq: openingSeq.current };
+              opening = { streamId: opened.id, tab, sessionId, file, seq: openingSeq.current };
             }
           }
           setStreamOpening(opening);

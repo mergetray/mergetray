@@ -22,6 +22,24 @@ describe("openedView", () => {
     ).toEqual({ kind: "stream", id: stream, tab: "sessions", sessionId: session });
   });
 
+  it("opens a stream's Code at a file", () => {
+    expect(
+      openedView({
+        kind: "stream",
+        streamId: stream,
+        tab: "code",
+        sessionId: null,
+        file: "src/app/page.tsx",
+      }),
+    ).toEqual({
+      kind: "stream",
+      id: stream,
+      tab: "code",
+      sessionId: null,
+      file: "src/app/page.tsx",
+    });
+  });
+
   it("names Overview lists as Home does", () => {
     expect(openedView({ kind: "overview", mode: null })).toEqual({ kind: "home" });
     expect(openedView({ kind: "overview", mode: "inbox" })).toEqual({ kind: "home" });

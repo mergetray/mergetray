@@ -313,13 +313,19 @@ function cachedStreamDeviceId(item: unknown, streamId: StreamId): DeviceId | und
 }
 
 /** Resolves a stream's remote `DeviceId` (`undefined` for local) from cached queries. */
+/**
+ * A device recorded for a stream, or what it holds, is read through
+ * `remoteDeviceIdOf`: one recorded as this Mac's own id before the app knew
+ * that id still counts as local.
+ */
 export function resolveStreamDevice(
   client: QueryClient,
   streamId: StreamId,
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.streams.has(streamId)) return registry.streams.get(streamId);
+  if (registry.streams.has(streamId))
+    return remoteDeviceIdOf(registry.streams.get(streamId), registry.localDeviceId);
   const cached: unknown = client.getQueryData(queryKeys.streams);
   if (Array.isArray(cached)) {
     const items: readonly unknown[] = cached;
@@ -338,7 +344,8 @@ export function resolveSessionDevice(
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.sessions.has(sessionId)) return registry.sessions.get(sessionId);
+  if (registry.sessions.has(sessionId))
+    return remoteDeviceIdOf(registry.sessions.get(sessionId), registry.localDeviceId);
   return remoteDeviceIdOf(fallback, registry.localDeviceId);
 }
 
@@ -349,7 +356,8 @@ export function resolveTerminalDevice(
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.terminals.has(terminalId)) return registry.terminals.get(terminalId);
+  if (registry.terminals.has(terminalId))
+    return remoteDeviceIdOf(registry.terminals.get(terminalId), registry.localDeviceId);
   return remoteDeviceIdOf(fallback, registry.localDeviceId);
 }
 
@@ -377,27 +385,29 @@ function resolveActionDevice(
   if ("terminalId" in action) return resolveTerminalDevice(client, action.terminalId, fallback);
   if ("approvalId" in action) {
     return registry.approvals.has(action.approvalId)
-      ? registry.approvals.get(action.approvalId)
+      ? remoteDeviceIdOf(registry.approvals.get(action.approvalId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("commentId" in action) {
     return registry.reviewComments.has(action.commentId)
-      ? registry.reviewComments.get(action.commentId)
+      ? remoteDeviceIdOf(registry.reviewComments.get(action.commentId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("pullRequestId" in action) {
     return registry.pullRequests.has(action.pullRequestId)
-      ? registry.pullRequests.get(action.pullRequestId)
+      ? remoteDeviceIdOf(registry.pullRequests.get(action.pullRequestId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("runId" in action) {
-    if (registry.streamRuns.has(action.runId)) return registry.streamRuns.get(action.runId);
-    if (registry.workflowRuns.has(action.runId)) return registry.workflowRuns.get(action.runId);
+    if (registry.streamRuns.has(action.runId))
+      return remoteDeviceIdOf(registry.streamRuns.get(action.runId), registry.localDeviceId);
+    if (registry.workflowRuns.has(action.runId))
+      return remoteDeviceIdOf(registry.workflowRuns.get(action.runId), registry.localDeviceId);
     return remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("repositoryId" in action && action.repositoryId !== null) {
     return registry.repositories.has(action.repositoryId)
-      ? registry.repositories.get(action.repositoryId)
+      ? remoteDeviceIdOf(registry.repositories.get(action.repositoryId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   return undefined;

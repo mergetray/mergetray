@@ -7,7 +7,7 @@
 window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   // Each kind of element gets the sections that matter most to it first.
   const ORDERS = {
-    box: ["Position", "Layout", "In its parent", "Appearance", "Fill", "Stroke", "Effects", "Typography", "Text color", "Element"],
+    box: ["Layout", "In its parent", "Position", "Appearance", "Fill", "Stroke", "Effects", "Typography", "Text color", "Element"],
     words: ["Content", "Typography", "Fill ", "Layout", "Position", "In its parent", "Appearance", "Effects", "Type details", "Fill", "Stroke", "Element"],
     last: ["Type details", "Selection colors", "Motion", "Interaction", "All CSS"],
   };
@@ -46,6 +46,20 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     wrapped: "M2.5 3v10M13.5 3v10M5 5.500h6M5 8h6M5 10.500h3.500",
     fixed: "M3 3h10v10H3zM5.500 6h5M5.500 8.250h5M5.500 10.500h3",
     rows: "M3 4.5h10M3 11.5h10M8 6.500v3",
+    // Four values that are usually one: all of them, and each apart.
+    padding: "M2.5 2.5h11v11h-11zM5.5 5.5h5v5h-5z",
+    margin: "M5.5 5.5h5v5h-5zM2.5 4.5v-2h2M11.5 2.5h2v2M13.5 11.5v2h-2M4.5 13.5h-2v-2",
+    inset: "M5.5 5.5h5v5h-5zM8 1.5v2.5M8 12v2.5M1.5 8h2.5M12 8h2.5",
+    strokeWidth: "M2.5 3.5h11M2.5 8h11M2.5 12.5h11",
+    apart: "M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3",
+    check: "M3.5 8.5 6.5 11.5 12.5 4.5",
+    lineSolid: "M2 8h12",
+    lineDashed: "M2 8h3M6.5 8h3M11 8h3",
+    lineDotted: "M2.5 8h1M6 8h1M9.5 8h1M13 8h.5",
+    cornerTopLeft: "M3.5 13V7.5a4 4 0 0 1 4-4H13",
+    cornerTopRight: "M3 3.5h5.5a4 4 0 0 1 4 4V13",
+    cornerBottomRight: "M12.5 3v5.5a4 4 0 0 1-4 4H3",
+    cornerBottomLeft: "M13 12.5H7.5a4 4 0 0 1-4-4V3",
     columns: "M4.5 3v10M11.500 3v10M6.500 8h3",
   };
   const svg = (name) => {
@@ -157,7 +171,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     return element;
   }
   /** A box to type in. `write` turns the text into { property: value }. */
-  function typed(props, { read, write, pre, name, title, step = 0, tall = false, hint = "", list, presets, low = -Infinity, high = Infinity, clears = !/^[@#]/.test(props[0]) }) {
+  function typed(props, { read, write, pre, name, title, step = 0, tall = false, hint = "", list, presets, listed = false, preview, low = -Infinity, high = Infinity, clears = !/^[@#]/.test(props[0]) }) {
     const input = make(tall ? "textarea" : "input");
     input.setAttribute("aria-label", title ?? name ?? props[0]);
     input.spellcheck = false;
@@ -166,10 +180,19 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     if (list) input.setAttribute("list", list);
     const field = make("div", `field${tall ? " tall" : ""}`);
     if (title) field.title = title;
-    const handle = pre && make("span", `pre${step ? " slides" : ""}`, pre in ICONS ? svg(pre) : pre);
+    const handle = pre && make("span", `pre${step ? " slides" : ""}${!(pre in ICONS) && pre.length > 1 ? " words" : ""}`, pre in ICONS ? svg(pre) : pre);
     if (handle) field.append(handle);
     field.append(input);
-    if (presets) {
+    if (presets && listed) {
+      // Its usual values in a list drawn like the panel; see openList.
+      const open = button("presets-button", `${title ?? name}: usual values`, svg("down"));
+      open.setAttribute("aria-haspopup", "listbox");
+      open.setAttribute("aria-expanded", "false");
+      open.addEventListener("click", () =>
+        openList(open, typeof presets === "function" ? presets() : presets, input.value || input.placeholder, (value) => put(value), preview),
+      );
+      field.append(open);
+    } else if (presets) {
       const menu = make("select", "presets", ...presets.map((each) => {
         const [value, label] = [each].flat();
         return Object.assign(make("option", "", label ?? value), { value });
@@ -350,6 +373,176 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   function only(when, element) {
     controls.push({ props: [], element: null, update: () => (element.hidden = !when(data)) });
     return element;
+  }
+
+  /*
+   * A short list to choose from, drawn like the fields around it rather than
+   * the system's menu: one at a time, closed by a choice, Escape, a click
+   * elsewhere, scrolling, or another element selected. `preview` styles each
+   * option, such as a weight in that weight. The list has the focus while
+   * it's open, and names the option the arrow keys are on
+   * (aria-activedescendant).
+   */
+  const listbox = make("div", "listbox");
+  listbox.id = "property-list";
+  listbox.tabIndex = -1;
+  listbox.setAttribute("role", "listbox");
+  listbox.hidden = true;
+  panel.ownerDocument.body.append(listbox);
+  let listing = null; // { from, choose, items, active } while it's open
+  function closeList(refocus = false) {
+    if (!listing) return;
+    const { from } = listing;
+    listing = null;
+    listbox.hidden = true;
+    listbox.removeAttribute("aria-activedescendant");
+    from.setAttribute("aria-expanded", "false");
+    if (refocus) from.focus();
+    else if (listbox.contains(document.activeElement)) listbox.blur();
+  }
+  function lightItem(at) {
+    listing.active = at;
+    [...listbox.children].forEach((each, index) => each.classList.toggle("active", index === at));
+    const item = listbox.children[at];
+    if (item) listbox.setAttribute("aria-activedescendant", item.id);
+    item?.scrollIntoView({ block: "nearest" });
+  }
+  function openList(from, options, current, choose, preview) {
+    if (listing?.from === from) return closeList();
+    closeList();
+    const items = options.map((option) => {
+      const [value, label] = [option].flat();
+      return { value, label: label ?? value };
+    });
+    listbox.replaceChildren(
+      ...items.map(({ value, label }, at) => {
+        const words = make("span", "label", label);
+        if (preview) Object.assign(words.style, preview(value));
+        const item = make("div", "option", words, svg("check"));
+        item.id = `${listbox.id}-${at}`;
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", String(value === current));
+        item.addEventListener("pointermove", () => lightItem(at));
+        item.addEventListener("click", () => {
+          choose(value);
+          closeList(true);
+        });
+        return item;
+      }),
+    );
+    listing = { from, choose, items, active: -1 };
+    from.setAttribute("aria-expanded", "true");
+    from.setAttribute("aria-controls", listbox.id);
+    listbox.style.maxHeight = "";
+    listbox.hidden = false;
+    // Under the field it's for, or over it where it only fits there. Where it
+    // fits on neither side, on the roomier one, as tall as there's room for,
+    // scrolling, so every option can be reached.
+    const box = (from.closest(".field") ?? from).getBoundingClientRect();
+    const [GAP, EDGE] = [4, 8];
+    const below = innerHeight - box.bottom - GAP - EDGE;
+    const above = box.top - GAP - EDGE;
+    let tall = listbox.offsetHeight;
+    const under = tall <= below || (tall > above && below >= above);
+    if (tall > below && tall > above) {
+      listbox.style.maxHeight = `${Math.max(0, Math.floor(under ? below : above))}px`;
+      tall = listbox.offsetHeight;
+    }
+    listbox.style.left = `${Math.round(box.left)}px`;
+    listbox.style.minWidth = `${Math.round(box.width)}px`;
+    listbox.style.top = `${Math.round(under ? box.bottom + GAP : Math.max(EDGE, box.top - GAP - tall))}px`;
+    lightItem(Math.max(0, items.findIndex(({ value }) => value === current)));
+    listbox.focus({ preventScroll: true });
+  }
+  /** Keys for the open list, wherever the focus is: a click doesn't focus a button everywhere. */
+  function listKeys(event) {
+    if (!listing) return false;
+    const { items, active } = listing;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      lightItem(Math.min(items.length - 1, Math.max(0, active + (event.key === "ArrowDown" ? 1 : -1))));
+    } else if (event.key === "Enter") {
+      const item = items[active];
+      if (item) listing.choose(item.value);
+      closeList(true);
+    } else if (event.key === "Escape" || event.key === "Tab") {
+      // Back on the field it's for, so Tab goes on from there.
+      closeList(true);
+      if (event.key === "Tab") return false;
+    } else return false;
+    event.preventDefault();
+    return true;
+  }
+  panel.ownerDocument.addEventListener("keydown", (event) => {
+    if (listKeys(event)) event.stopPropagation();
+  }, true);
+  panel.ownerDocument.addEventListener("pointerdown", (event) => {
+    if (listing && !listbox.contains(event.target) && !listing.from.contains(event.target)) closeList();
+  }, true);
+  $("sections").addEventListener("scroll", () => closeList(listbox.contains(document.activeElement)), { passive: true });
+  addEventListener("resize", () => closeList(listbox.contains(document.activeElement)));
+  /** A choice from a list, as a field: what it is now, and the list under it. */
+  function menuPick(prop, options, { name, title, read = (css) => css[prop], write = (value) => ({ [prop]: value }), preview } = {}) {
+    const shown = make("span", "label");
+    const down = svg("down");
+    down.setAttribute("class", "down");
+    const trigger = button("menu-button", "", shown, down);
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-label", title ?? name ?? prop);
+    const labelOf = (value) => [options.find((each) => [each].flat()[0] === value) ?? value].flat()[1] ?? value;
+    const open = () => openList(trigger, options, read(data.css), (value) => send(write(value)), preview);
+    trigger.addEventListener("click", open);
+    trigger.addEventListener("keydown", (event) => {
+      if (!listing && ["ArrowDown", "ArrowUp", " "].includes(event.key)) {
+        event.preventDefault();
+        open();
+      }
+    });
+    return control([prop], make("div", "field", trigger), () => (shown.textContent = labelOf(read(data.css) ?? "")), name);
+  }
+
+  /*
+   * Four values that are usually one: padding, margin, corner radius, stroke
+   * width, insets. One field sets all four and says Mixed when they differ;
+   * the button beside it gives each its own field. It opens that way by
+   * itself when they differ, until the person says otherwise.
+   */
+  const SIDES = { top: "T", right: "R", bottom: "B", left: "L" };
+  const CORNERS = ["cornerTopLeft", "cornerTopRight", "cornerBottomRight", "cornerBottomLeft"];
+  const CORNER_NAMES = ["Top left", "Top right", "Bottom right", "Bottom left"];
+  const apartChosen = new Map(); // by the first property: whether the person split it
+  function fourWay(props, { name, icon, corners = false, low = -Infinity, spacing, write }) {
+    const key = props[0];
+    const label = (at) => (corners ? CORNER_NAMES[at] : Object.keys(SIDES)[at].replace(/^./, (first) => first.toUpperCase()));
+    const marked = (element, side) => {
+      if (spacing) Object.assign(element.dataset, { spacing, ...(side === null ? {} : { side: String(side) }) });
+      return element;
+    };
+    const all = marked(num(props, { pre: icon, title: `${name}, every ${corners ? "corner" : "side"}`, low, ...(write ? { write: (text) => write(text, props) } : {}) }), null);
+    const each = props.map((prop, at) =>
+      marked(num(prop, {
+        pre: corners ? CORNERS[at] : Object.values(SIDES)[at],
+        title: `${name}, ${label(at).toLowerCase()}`,
+        low,
+        ...(write ? { write: (text) => write(text, [prop]) } : {}),
+      }), at),
+    );
+    const grid = make("div", "sides-each", ...each);
+    const toggle = button("split", `Set each ${corners ? "corner" : "side"}`, svg("apart"));
+    const holder = make("div", corners ? "sides corners" : "sides", all, grid, toggle);
+    const draw = () => {
+      const mixed = new Set(props.map((prop) => tidy(data.css[prop]))).size > 1;
+      const apart = apartChosen.get(key) ?? mixed;
+      holder.classList.toggle("apart", apart);
+      toggle.setAttribute("aria-pressed", String(apart));
+      toggle.title = apart ? `Set every ${corners ? "corner" : "side"} at once` : `Set each ${corners ? "corner" : "side"}`;
+      toggle.setAttribute("aria-label", toggle.title);
+    };
+    toggle.addEventListener("click", () => {
+      apartChosen.set(key, !holder.classList.contains("apart"));
+      draw();
+    });
+    return control([], holder, draw, name);
   }
 
   /* Colors */
@@ -618,13 +811,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
 
   section("Position", always, () => [
     pick("position", [["static", "Static"], ["relative", "Relative"], ["absolute", "Absolute"], ["fixed", "Fixed"], ["sticky", "Sticky"]], { name: "Type" }),
-    only(
-      ({ css }) => css.position !== "static",
-      line(
-        num("top", { pre: "T", title: "Top" }), num("right", { pre: "R", title: "Right" }),
-        num("bottom", { pre: "B", title: "Bottom" }), num("left", { pre: "L", title: "Left" }),
-      ),
-    ),
+    only(({ css }) => css.position !== "static", fourWay(["top", "right", "bottom", "left"], { name: "Inset", icon: "inset" })),
     line(
       half("translate", 0, "0px", { pre: "X", name: "Move", title: "Move across" }),
       half("translate", 1, "0px", { pre: "Y", title: "Move down" }),
@@ -689,21 +876,15 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       );
     }, "Alignment");
   }
-  const box = (kind, pattern, title, inside, low) => {
-    const made = make("div", `box ${kind}`);
-    made.append(...toSides(pattern).map((prop) => num(prop, { title: prop, low })), make("span", "tag", title), inside);
-    return made;
-  };
   /** Lights up the margin or padding on the page while it's pointed at, and while it's being edited. */
   let unlight = () => {};
   function lights(outer) {
     const lit = { over: null, editing: null, left: null };
+    // A spacing field says which it is, and which side (none for every side).
     const find = (target) => {
-      const kind = ["margin", "padding"].find((each) => target?.closest?.(".box")?.classList.contains(each));
-      if (!kind) return null;
-      const field = target.closest(".control");
-      const side = field ? [...field.parentElement.children].indexOf(field) : null;
-      return { kind, side };
+      const field = target?.closest?.("[data-spacing]");
+      if (!field) return null;
+      return { kind: field.dataset.spacing, side: field.dataset.side === undefined ? null : Number(field.dataset.side) };
     };
     const tellLit = () => light(Object.values(lit).filter(Boolean));
     const set = (how, target) => {
@@ -746,7 +927,6 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     return only((each) => much(each) > 0, make("div", "spilling", words, fit));
   };
   const beside = (first, ...rest) => make("div", "beside", first, make("div", "fields", ...rest));
-  const measured = make("div", "box content");
   /** How words take up room: as wide as they are, or wrapped to a width. */
   const resizing = () => {
     const { width, height } = data.sized;
@@ -767,6 +947,15 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       ["hug", "hug", "Hug: as wide as the words"], ["fill", "fill", "Fill: as wide as there's room"],
       ["wrapped", "wrapped", "Fixed width, as tall as it needs"], ["fixed", "fixed", "Fixed width and height"],
     ], { name: "Resizing", read: resizing, write: resize })),
+    // Size, as design tools show it: the letter says which, so there's no label.
+    line(
+      num("width", { pre: "W", title: "Width", low: 0, presets: [["fit-content", "Hug contents"], ["100%", "Fill"], ["auto", "Auto"]] }),
+      num("height", { pre: "H", title: "Height", low: 0, presets: [["auto", "Hug contents"], ["100%", "Fill"]] }),
+    ),
+    spilling("height", "taller", "auto", ({ top, bottom }) => top + bottom),
+    spilling("width", "wider", "fit-content", ({ left, right }) => left + right),
+    line(num("min-width", { pre: "Min W", title: "Min width", low: 0 }), num("max-width", { pre: "Max W", title: "Max width", low: 0 })),
+    line(num("min-height", { pre: "Min H", title: "Min height", low: 0 }), num("max-height", { pre: "Max H", title: "Max height", low: 0 })),
     choose("display", [["block", "Block"], ["flex", "Flex"], ["grid", "Grid"], ["inline", "Inline"], ["none", "None"]], { name: "Display" }),
     only(({ css }) => !["block", "flex", "grid", "inline", "none"].includes(css.display),
       pick("display", ["inline-block", "inline-flex", "inline-grid", "list-item", "table", "contents", "flow-root"], { title: "Display" })),
@@ -786,26 +975,14 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       pick("align-items", PLACES, { name: "Align" }),
     )),
     only(arranges, line(
-      num("column-gap", { name: "Column gap", pre: "columns", low: 0, title: "Space between columns" }),
-      num("row-gap", { name: "Row gap", pre: "rows", low: 0, title: "Space between rows" }),
+      num("column-gap", { name: "Gap", pre: "columns", low: 0, title: "Space between columns" }),
+      num("row-gap", { pre: "rows", low: 0, title: "Space between rows" }),
     )),
     only((each) => isGrid(each) || (isFlex(each) && each.css["flex-wrap"] !== "nowrap"), pick("align-content", SPREAD, { name: "Align lines" })),
-    line(
-      num("width", { name: "Width", pre: "W", title: "Width", low: 0, presets: [["fit-content", "Hug contents"], ["100%", "Fill"], ["auto", "Auto"]] }),
-      num("height", { name: "Height", pre: "H", title: "Height", low: 0, presets: [["auto", "Hug contents"], ["100%", "Fill"]] }),
-    ),
-    spilling("height", "taller", "auto", ({ top, bottom }) => top + bottom),
-    spilling("width", "wider", "fit-content", ({ left, right }) => left + right),
-    line(
-      num("min-width", { name: "Min width", low: 0 }), num("max-width", { name: "Max width", low: 0 }),
-    ),
-    line(
-      num("min-height", { name: "Min height", low: 0 }), num("max-height", { name: "Max height", low: 0 }),
-    ),
-    control([], lights(box("margin", "margin-*", "Margin", box("padding", "padding-*", "Padding", measured, 0))), () => {
-      const { width, height } = data.size;
-      measured.textContent = `${round(width)} × ${round(height)}`;
-    }, "Spacing"),
+    lights(make("div", "fields flat",
+      fourWay(toSides("padding-*"), { name: "Padding", icon: "padding", low: 0, spacing: "padding" }),
+      fourWay(toSides("margin-*"), { name: "Margin", icon: "margin", spacing: "margin" }),
+    )),
     line(
       pick("overflow-x", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow across" }),
       pick("overflow-y", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow down" }),
@@ -817,18 +994,23 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   const percent = (value, css) => `${round((Number.parseFloat(value) / Number.parseFloat(css["font-size"])) * 100)}%`;
   section("Typography", always, () => [
     typed(["font-family"], {
-      list: "fonts", title: "Font", read: (css) => css["font-family"], write: (value) => ({ "font-family": value }),
+      title: "Font", read: (css) => css["font-family"], write: (value) => ({ "font-family": value }),
+      presets: () => data.fonts, listed: true, preview: (font) => ({ fontFamily: font }),
     }),
     line(
-      pick("font-weight", [
+      menuPick("font-weight", [
         ["100", "Thin"], ["200", "Extra light"], ["300", "Light"], ["400", "Regular"], ["500", "Medium"],
         ["600", "Semibold"], ["700", "Bold"], ["800", "Extra bold"], ["900", "Black"],
-      ], { title: "Weight" }),
-      num("font-size", { title: "Size", low: 0, presets: ["10", "11", "12", "13", "14", "16", "20", "24", "32", "40", "48", "64", "96", "128"] }),
+      ], {
+        title: "Weight",
+        // Each weight in itself, in the element's own font.
+        preview: (weight) => ({ fontWeight: weight, fontFamily: data.css["font-family"] }),
+      }),
+      num("font-size", { title: "Size", low: 0, listed: true, presets: ["10", "11", "12", "13", "14", "16", "20", "24", "32", "40", "48", "64", "96", "128"] }),
     ),
     line(
       typed(["line-height"], {
-        name: "Line height", pre: "lineHeight", title: "Line height", step: 1, low: 0, presets: ["Auto", "100%", "120%", "140%", "150%", "175%", "200%"],
+        name: "Line height", pre: "lineHeight", title: "Line height", step: 1, low: 0, listed: true, presets: ["Auto", "100%", "120%", "140%", "150%", "175%", "200%"],
         read: (css) => (css["line-height"] === "normal" ? "Auto" : tidy(css["line-height"])),
         write: (value) => ({ "line-height": /^auto$/i.test(value) ? "normal" : number(value) && !number(value)[2] ? `${Number(value)}px` : value }),
       }),
@@ -854,7 +1036,12 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       choose("font-style", [["normal", "Aa", "Upright"], ["italic", "italic", "Italic"]], { name: "Style" }),
       choose("text-transform", [["none", "–", "As typed"], ["uppercase", "AG", "Uppercase"], ["lowercase", "ag", "Lowercase"], ["capitalize", "Ag", "Title case"]], { name: "Case" }),
     ),
-    choose("text-decoration-line", [["none", "None"], ["underline", "Underline"], ["line-through", "Strike"], ["overline", "Over"]], { name: "Decoration" }),
+    choose("text-decoration-line", [
+      ["none", "–", "No line"],
+      ["underline", make("span", "deco underline", "U"), "Underline"],
+      ["line-through", make("span", "deco strike", "S"), "Strikethrough"],
+      ["overline", make("span", "deco over", "O"), "Overline"],
+    ], { name: "Decoration" }),
     only(({ css }) => css["text-decoration-line"] !== "none", make("div", "fields flat",
       line(
         pick("text-decoration-style", [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["wavy", "Wavy"], ["double", "Double"]], { name: "Line style" }),
@@ -970,13 +1157,10 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
         read: (css) => `${round(Number(css.opacity) * 100)}%`,
         write: (value) => (number(value) ? { opacity: String(within(Number.parseFloat(value) / 100)) } : null),
       }),
-      num(corners, { name: "Corner radius", pre: "corner", low: 0, title: "Every corner" }),
-    ),
-    line(...corners.map((prop, at) => num(prop, { name: ["Top left", "Top right", "Btm right", "Btm left"][at], low: 0 }))),
-    line(
-      choose("visibility", [["visible", "Shown"], ["hidden", "Hidden"]], { name: "Visibility" }),
       pick("mix-blend-mode", BLENDS, { name: "Blend" }),
     ),
+    fourWay(corners, { name: "Corner radius", icon: "corner", corners: true, low: 0 }),
+    choose("visibility", [["visible", "Shown"], ["hidden", "Hidden"]], { name: "Visibility" }),
     only(({ tag }) => ["img", "video", "canvas"].includes(tag), line(
       pick("object-fit", ["fill", "contain", "cover", "none", "scale-down"], { name: "Fit" }), text("object-position", { name: "Fit position" }),
     )),
@@ -1004,20 +1188,20 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   );
   section("Stroke", always, () => [
     control(shades, stroke, () => stroke.show(), "Color"),
-    line(
+    choose(styles[0], [["none", "–", "No line"], ["solid", "lineSolid", "Solid"], ["dashed", "lineDashed", "Dashed"], ["dotted", "lineDotted", "Dotted"]], {
+      name: "Style", write: (value) => Object.fromEntries(styles.map((prop) => [prop, value])),
+    }),
+    fourWay(widths, {
+      name: "Width", icon: "strokeWidth", low: 0,
       // A width needs a style to show, so give it one.
-      num(widths, {
-        name: "Width", low: 0,
-        write: (value) => {
-          const width = number(value) && !number(value)[2] ? `${Number(value)}px` : value;
-          const changes = Object.fromEntries(widths.map((prop) => [prop, width]));
-          if (Number.parseFloat(width) > 0) for (const prop of styles) if (data.css[prop] === "none") changes[prop] = "solid";
-          return changes;
-        },
-      }),
-      pick(styles[0], LINES, { name: "Style", write: (value) => Object.fromEntries(styles.map((prop) => [prop, value])) }),
-    ),
-    line(...widths.map((prop, at) => num(prop, { name: ["Top", "Right", "Bottom", "Left"][at], low: 0 }))),
+      write: (value, which) => {
+        const width = number(value) && !number(value)[2] ? `${Number(value)}px` : value;
+        const changes = Object.fromEntries(which.map((prop) => [prop, width]));
+        if (Number.parseFloat(width) > 0)
+          for (const prop of which.map((each) => each.replace("-width", "-style"))) if (data.css[prop] === "none") changes[prop] = "solid";
+        return changes;
+      },
+    }),
     tint("outline-color", "Outline"),
     line(num("outline-width", { name: "Width", low: 0 }), pick("outline-style", LINES, { name: "Style" }), num("outline-offset", { name: "Offset" })),
     only(({ svg: drawing }) => drawing, line(text("stroke", { name: "SVG stroke" }), num("stroke-width", { name: "Width", low: 0 }))),
@@ -1218,6 +1402,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   }
   function show(next) {
     const other = next?.id !== data?.id;
+    // A list open for the element before: its choice is for that element.
+    if (!next || other) closeList();
     if (!next) {
       closePicker();
       return;

@@ -984,7 +984,9 @@ function PreviewBrowser({
             className="design-frame"
             title="Preview"
             src={page.src}
-            onLoad={() => {
+            onLoad={(event) => {
+              // From now on, white under a page without a background of its own (styles.css).
+              event.currentTarget.dataset["loaded"] = "true";
               command("read");
             }}
             sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads"

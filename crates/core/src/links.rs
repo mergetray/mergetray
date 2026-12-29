@@ -186,6 +186,10 @@ pub enum OpenTarget {
         /// A session to show in Sessions.
         #[serde(default)]
         session_id: Option<SessionId>,
+        /// A file to show in Code, from the repository's root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        file: Option<String>,
     },
     Overview {
         mode: Option<OverviewMode>,
@@ -209,6 +213,7 @@ impl OpenTarget {
             stream_id,
             tab: None,
             session_id: None,
+            file: None,
         }
     }
 
@@ -653,8 +658,16 @@ impl Core {
                     stream_id,
                     tab,
                     session_id,
+                    file,
                 } => {
                     let stream = crate::db::require_stream(&conn, *stream_id)?;
+                    if file.is_some()
+                        && (session_id.is_some() || tab.is_some_and(|tab| tab != StreamTab::Code))
+                    {
+                        return Err(CoreError::invalid(
+                            "A file opens in Code. Leave out the session, and the tab or choose code.",
+                        ));
+                    }
                     if let Some(session_id) = session_id {
                         let session = crate::sessions::store::require_session(&conn, *session_id)?;
                         if session.stream_id != *stream_id {

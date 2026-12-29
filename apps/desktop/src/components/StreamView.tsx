@@ -1,6 +1,6 @@
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { openDialog } from "../lib/keyboardTargets";
-import { requestCodeFile } from "../lib/codeFocus";
+import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
 import { StreamWorkflow } from "./StreamWorkflow";
 import { useVisiblePullRequestUpdates } from "../lib/useVisiblePullRequestUpdates";
 import type { ReadinessTarget } from "../bindings/ReadinessTarget";
@@ -112,6 +112,8 @@ export interface StreamOpening {
   streamId: StreamId;
   tab: StreamTab | null;
   sessionId: SessionId | null;
+  /** A file to show in Code, from the repository's root. */
+  file: string | null;
   seq: number;
 }
 
@@ -465,7 +467,11 @@ function StreamViewContent({
   };
   // A link or the Oracle asked for a tool or session: show it once the dock is ready.
   const openRequested = useEffectEvent((request: StreamOpening) => {
-    if (request.sessionId !== null) {
+    if (request.file !== null) {
+      // A file shows in Code, its card open (as from a session's files).
+      showCode();
+      requestCodeFile(streamId, request.file);
+    } else if (request.sessionId !== null) {
       showSessions();
       setSelectedSession({ kind: "session", id: request.sessionId });
     } else if (request.tab === "sessions") showSessions();
@@ -514,6 +520,13 @@ function StreamViewContent({
     if (dock) revealLiveCode(dock);
     rememberTab(streamId, "code");
   }, [codeShownTimes, streamId, dock]);
+  // A file this stream asked Code to show isn't another stream's to open.
+  useEffect(
+    () => () => {
+      cancelCodeFile(streamId);
+    },
+    [streamId],
+  );
   useEffect(() => {
     activityTargets.delete(streamId);
     sessionTargets.delete(streamId);
@@ -957,7 +970,7 @@ function StreamViewContent({
                 }}
                 onShowInCode={(path) => {
                   showCode();
-                  if (path !== undefined) requestCodeFile(path);
+                  if (path !== undefined) requestCodeFile(streamId, path);
                 }}
               />
             ),

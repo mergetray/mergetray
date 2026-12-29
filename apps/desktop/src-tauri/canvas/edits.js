@@ -50,10 +50,12 @@ globalThis.createEdits = () => {
       waiting.set(++made, { message: structuredClone(message), stepped: false });
       return made;
     },
-    /** What to write for an edit. Answers come in order, so earlier ones are over too. */
+    /** What to write for an edit, or `null` if it isn't waiting (already
+     * answered, or cleared), so nothing it sent counts as refused. Answers come
+     * in order, so earlier ones are over too. */
     answer(edit, writes) {
       const message = waiting.get(edit)?.message;
-      if (!message) return [];
+      if (!message) return null;
       for (const each of waiting.keys()) if (each <= edit) waiting.delete(each);
       return writes
         .filter((each) => fits(message, each))

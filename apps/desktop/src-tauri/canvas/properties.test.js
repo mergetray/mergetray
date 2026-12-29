@@ -1,8 +1,11 @@
 // @vitest-environment happy-dom
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import "./properties.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 it("sends a reset made during a save when the page reloads, to follow that save", async () => {
   document.body.innerHTML = '<p id="unwritten"></p>';
@@ -31,4 +34,119 @@ it("sends a reset made during a save when the page reloads, to follow that save"
   expect(sent[0].turn).toBeTruthy();
   expect(sent).toHaveLength(2);
   expect(sent[1]).toMatchObject({ rule: sent[0].rule, changes: [], written: null, after: sent[0].turn, keepalive: true });
+});
+
+describe("the list of a property's usual values", () => {
+  const element = (id) => ({
+    id,
+    tag: "p",
+    label: "",
+    words: true,
+    svg: false,
+    parent: "block",
+    text: "Hi",
+    every: null,
+    auto: [],
+    sized: { width: "auto", height: "auto" },
+    size: { width: 100, height: 20 },
+    spill: null,
+    changed: [],
+    set: [],
+    fonts: [],
+    colors: [],
+    attributes: {},
+    // Every property the inspector reads, as the helper sends it: "" for what isn't set.
+    css: new Proxy({ "font-weight": "400", display: "block" }, { get: (css, name) => css[name] ?? "" }),
+  });
+  const setUp = () => {
+    // No drawing here: every color reads as black.
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      clearRect() {},
+      fillRect() {},
+      getImageData: () => ({ data: [0, 0, 0, 255] }),
+    });
+    document.body.innerHTML = `<aside id="properties"><h2 id="what"></h2><button id="undo-all"><span></span>Reset</button>
+      <div id="sections"></div></aside><datalist id="fonts"></datalist>
+      <div id="picker" hidden><div id="plane"><span></span></div><div id="hue"><span></span></div><div id="alpha"><span></span></div><div id="used"></div></div>`;
+    const asked = [];
+    const inspector = window.createProperties({
+      ask: (message) => asked.push(message),
+      dragged: () => {},
+      panel: document.getElementById("properties"),
+      picker: document.getElementById("picker"),
+      light: () => {},
+    });
+    inspector.show(element("a"));
+    const trigger = document.querySelector('.menu-button[aria-label="Weight"]');
+    const listbox = document.querySelector(".listbox");
+    const key = (name) => document.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true }));
+    return { inspector, trigger, listbox, asked, key };
+  };
+
+  it("closes when the selection moves to another element, without sending its choice there", () => {
+    const { inspector, trigger, listbox, asked, key } = setUp();
+    trigger.click();
+    expect(listbox.hidden).toBe(false);
+    inspector.show(element("b"));
+    expect(listbox.hidden).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    key("ArrowDown");
+    key("Enter");
+    expect(asked.filter((each) => each.type === "style")).toEqual([]);
+  });
+
+  it("closes when the selection clears, and doesn't focus the old trigger", () => {
+    const { inspector, trigger, listbox } = setUp();
+    trigger.click();
+    inspector.show(null);
+    expect(listbox.hidden).toBe(true);
+    expect(document.activeElement).not.toBe(trigger);
+  });
+
+  it("tells assistive technology which option is active", () => {
+    const { trigger, listbox, key } = setUp();
+    trigger.click();
+    expect(document.activeElement).toBe(listbox);
+    const options = [...listbox.querySelectorAll('[role="option"]')];
+    expect(new Set(options.map((each) => each.id)).size).toBe(options.length);
+    const active = () => listbox.getAttribute("aria-activedescendant");
+    const first = active();
+    expect(document.getElementById(first)?.classList.contains("active")).toBe(true);
+    key("ArrowDown");
+    expect(active()).not.toBe(first);
+    expect(document.getElementById(active())?.classList.contains("active")).toBe(true);
+    key("Escape");
+    expect(listbox.hidden).toBe(true);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  describe("where it opens", () => {
+    const place = ({ top, bottom, tall }) => {
+      vi.stubGlobal("innerHeight", 800);
+      const { trigger, listbox } = setUp();
+      vi.spyOn(trigger.closest(".field"), "getBoundingClientRect").mockReturnValue({ top, bottom, left: 20, width: 120, height: bottom - top });
+      Object.defineProperty(listbox, "offsetHeight", { configurable: true, get: () => Math.min(tall, parseFloat(listbox.style.maxHeight) || Infinity) });
+      trigger.click();
+      return listbox.style;
+    };
+
+    it("goes under the field when it fits there", () => {
+      expect(place({ top: 100, bottom: 127, tall: 262 }).top).toBe("131px");
+    });
+
+    // 800px high, a field at 580 to 607 and a list 262px high: under it, it
+    // would end at 873px. Over it, it fits.
+    it("goes over the field when it only fits there", () => {
+      const style = place({ top: 580, bottom: 607, tall: 262 });
+      expect(style.top).toBe(`${580 - 4 - 262}px`);
+      expect(style.maxHeight).toBe("");
+    });
+
+    it("fits the room on the roomier side, and scrolls, when it fits on neither", () => {
+      const style = place({ top: 300, bottom: 327, tall: 700 });
+      // Under: 800 - 327 - 4 - 8 = 461. Over: 300 - 4 - 8 = 288.
+      expect(style.maxHeight).toBe("461px");
+      expect(style.top).toBe("331px");
+    });
+  });
 });
