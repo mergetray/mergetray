@@ -5,7 +5,9 @@ use mergetray_core::domain::StreamOrigin;
 use mergetray_core::external_actions::ControlServer;
 use mergetray_core::metrics::MetricsQuery;
 use mergetray_core::sessions::{ApprovalDecision, ApprovalLevel, SessionProvider, SessionState};
-use mergetray_core::settings::{OracleConfig, OracleVoiceConfig, OracleVoiceMode};
+use mergetray_core::settings::{
+    OracleConfig, OracleVoiceConfig, OracleVoiceMode, OracleVoicePause,
+};
 use mergetray_core::workflows::{
     NodeBody, ReviewChoice, WorkflowNode, WorkflowTarget, WorkflowTriggerSource,
 };
@@ -48,6 +50,7 @@ fn oracle_settings_persist_and_validate() {
             model: Some("gpt-realtime".to_owned()),
             voice: Some("alloy".to_owned()),
             speed_percent: 125,
+            pause: OracleVoicePause::Patient,
         }),
     };
 
@@ -97,6 +100,7 @@ fn oracle_settings_persist_and_validate() {
         let mut legacy: OracleVoiceConfig =
             serde_json::from_value(json!({"voice": "nova"})).unwrap();
         assert_eq!(legacy.speed_percent, 100);
+        assert_eq!(legacy.pause, OracleVoicePause::Balanced);
         legacy.speed_percent = 151;
         settings.oracle = Some(OracleConfig {
             voice: Some(legacy),

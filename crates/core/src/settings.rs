@@ -172,6 +172,17 @@ text_enum!(
     }
 );
 
+text_enum!(
+    /// How long Dingus waits in silence before ending a spoken turn.
+    #[derive(Default)]
+    OracleVoicePause {
+        Quick => "quick",
+        #[default]
+        Balanced => "balanced",
+        Patient => "patient",
+    }
+);
+
 /// Voice settings for the Oracle, persisted alongside its agent config so
 /// two-way voice plugs in cleanly without another settings schema rewrite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -183,6 +194,7 @@ pub struct OracleVoiceConfig {
     pub model: Option<String>,
     pub voice: Option<String>,
     pub speed_percent: u8,
+    pub pause: OracleVoicePause,
 }
 
 impl Default for OracleVoiceConfig {
@@ -193,6 +205,7 @@ impl Default for OracleVoiceConfig {
             model: None,
             voice: None,
             speed_percent: 100,
+            pause: OracleVoicePause::Balanced,
         }
     }
 }
