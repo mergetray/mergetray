@@ -394,6 +394,8 @@ export function createAttachedWorkflowsMock(
   isRevising: (streamId: string) => boolean,
   /** Whether an agent is working in the stream; a running step waits for it, as in the core. */
   isWorking: (streamId: string) => boolean,
+  /** Whether the stream's repository is on GitHub; without it, pull request steps offer nothing. */
+  hasGithubRemote: (streamId: string) => boolean = () => true,
 ) {
   const runs = new Map<string, StreamRun>();
   const defaults = new Map<string, string>();
@@ -779,6 +781,7 @@ export function createAttachedWorkflowsMock(
           break;
         }
         case "your_turn": {
+          if (!hasGithubRemote(streamId)) break;
           if (currentNode.body.task === "open_pull_request") {
             actions.push({
               id: `flow:${currentNode.id}:open_pr`,

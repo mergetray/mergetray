@@ -537,7 +537,8 @@ fn push_flow_step_actions(
     default_agent: SessionProvider,
     busy_reason: Option<&str>,
     has_sessions: bool,
-    pull_open: bool,
+    // Whether the pull request is open, and whether there can be one.
+    (pull_open, github_remote): (bool, bool),
 ) {
     let Some(cursor) = run.cursor.as_deref() else {
         return;
@@ -565,6 +566,9 @@ fn push_flow_step_actions(
                 (has_sessions, None),
             );
         }
+        // Without a GitHub remote there's no pull request to open, update,
+        // or respond to.
+        NodeBody::YourTurn { .. } if !github_remote => {}
         // The runner moves past this step on its next pass. Once the pull
         // request is open, there's nothing left to create.
         NodeBody::YourTurn {
@@ -693,6 +697,15 @@ fn is_ambient_state_action(action: &StreamWorkflowAction) -> bool {
     )
 }
 
+/// Whether the stream's repository is on GitHub. A stream with no repository
+/// keeps the GitHub steps, as before.
+fn has_github_remote(conn: &Connection, summary: &StreamSummary) -> Result<bool, CoreError> {
+    let Some(id) = summary.stream.repository_id else {
+        return Ok(true);
+    };
+    Ok(db::load_repository(conn, id)?.is_none_or(|repository| repository.repo.is_some()))
+}
+
 /// The current step's actions, then matching State → Action rules. An Issue
 /// stays at Planning wherever its run is.
 fn push_step_actions(
@@ -723,7 +736,10 @@ fn push_step_actions(
             default_agent,
             busy_reason,
             has_sessions,
-            pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+            (
+                pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+                has_github_remote(conn, summary)?,
+            ),
         );
 
         // 3. Matching State → Action rules in the workflow's saved list order.

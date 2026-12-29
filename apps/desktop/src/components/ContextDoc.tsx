@@ -422,7 +422,8 @@ function IssueBar({
             fill={false}
             label="Link a GitHub issue"
             placeholder={
-              stream.repositoryId === null
+              // `#123` names an issue in the stream's own GitHub repository.
+              stream.repositoryId === null || detail.repository?.repository.repo === null
                 ? "Link a GitHub issue — paste a URL or owner/repo#123"
                 : "Link a GitHub issue — paste a URL or type #"
             }

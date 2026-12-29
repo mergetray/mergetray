@@ -1042,6 +1042,7 @@ const attachedMock = createAttachedWorkflowsMock(
     hasUncommittedChanges(streamId),
   (streamId) =>
     mockSessions.some((m) => m.session.streamId === streamId && m.session.state === "working"),
+  (streamId) => repositoryOf(streamId)?.repo !== null,
 );
 const workflowsMock = mockWorkflows({
   fail,
@@ -2102,8 +2103,16 @@ function mockSteps(
     const first = agents(rule === "local_comments_open" ? open : null).map((action) =>
       step(action),
     );
-    return [...lead(first, first.length > 0), commit, create, ...(planning ? [step(build)] : [])];
+    return [
+      ...lead(first, first.length > 0),
+      commit,
+      ...(mockLocalOnly(stream) ? [] : [create]),
+      ...(planning ? [step(build)] : []),
+    ];
   }
+  if (rule === "local_ready_to_commit") return [{ ...commit, primary: true }];
+  if (rule === "local_ready_to_merge")
+    return [step({ kind: "open_place", name: "Open Code", place: "code" })];
   if (rule === "pr_ready_to_create")
     return [{ ...create, primary: true }, commit, ...(planning ? [step(build)] : [])];
   const pr = openPull(streamId);
@@ -2172,6 +2181,14 @@ function mockSteps(
   );
 }
 
+/** The stream's repository has no GitHub remote. */
+function mockLocalOnly(stream: Stream) {
+  return (
+    repositories.find((view) => view.repository.id === stream.repositoryId)?.repository.repo ===
+    null
+  );
+}
+
 /** The core's `local_change_rules` and `local_comment_rules`, approximately. */
 function mockLocalRule(stream: Stream): [RuleId, string] | null {
   const environment = environments.get(stream.id);
@@ -2193,14 +2210,28 @@ function mockLocalRule(stream: Stream): [RuleId, string] | null {
   const latest = reviews
     .filter((review) => review.kind === "review" && review.commentsClearedAt === null)
     .at(-1);
+  const localOnly = mockLocalOnly(stream);
+  const dirty = code.uncommittedFiles > 0;
   if (latest === undefined)
-    return ["local_review_available", "Review changes before creating a pull request"];
+    return [
+      "local_review_available",
+      localOnly
+        ? dirty
+          ? "Review changes before committing"
+          : "Review changes before merging"
+        : "Review changes before creating a pull request",
+    ];
   if (latest.status === "failed") return ["local_review_available", "Retry the failed review"];
   if (latest.status !== "completed") return ["local_review_available", "Finish reviewing changes"];
   // The preview has no pinned trees: addressing comments since stands for changed code.
-  return reviews.some((review) => review.kind === "address" && review.createdAt > latest.createdAt)
-    ? ["local_re_review_available", "Review changes since the last review"]
-    : ["pr_ready_to_create", "Create a pull request"];
+  if (reviews.some((review) => review.kind === "address" && review.createdAt > latest.createdAt))
+    return ["local_re_review_available", "Review changes since the last review"];
+  if (!localOnly) return ["pr_ready_to_create", "Create a pull request"];
+  if (dirty) return ["local_ready_to_commit", "Commit your changes"];
+  const base =
+    repositories.find((view) => view.repository.id === stream.repositoryId)?.repository
+      .defaultBranch ?? "main";
+  return ["local_ready_to_merge", `Continue building or merge into ${base}`];
 }
 
 function mockMergeQueueRejection(s: PullRequestSnapshot): string | null {
@@ -8937,6 +8968,16 @@ export const mockBackend: Backend = {
       const contextRepo = repositories.find((view) => view.repository.id === repositoryId)
         ?.repository.repo;
       const reference = parseMockReference(trimmed, contextRepo ?? undefined);
+      if (reference === null && /^#?\d+$/.test(trimmed)) {
+        // As in the core: shorthand needs the stream's own GitHub repository.
+        fail({
+          kind: "source",
+          message:
+            contextRepo === null
+              ? "This repository has no GitHub remote, so name the issue's repository, like owner/repo#123, or paste its URL."
+              : "Include the repository, like owner/repo#123, or choose a repository first.",
+        });
+      }
       if (reference === null) {
         fail({
           kind: "source",
