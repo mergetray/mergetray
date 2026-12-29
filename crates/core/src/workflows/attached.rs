@@ -2280,8 +2280,8 @@ impl Core {
         let stop_result = advanced
             .stopped
             .map(|session_id| self.stop_run_session(session_id));
-        // The run has ended either way. A stream that can't close yet (another
-        // session still working or asking) stays open for the person, and the
+        // The run has ended either way. A stream that can't close yet (a
+        // required sub-stream still open) stays open for the person, and the
         // refusal stays in the action log.
         if advanced.resolve_stream {
             let stopped_session = advanced

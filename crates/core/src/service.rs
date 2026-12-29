@@ -188,14 +188,17 @@ pub struct Core {
     pub(crate) sessions: Arc<SessionRuntime>,
     /// Streams whose environment is being prepared, and repositories being removed.
     pub(crate) preparing: Mutex<crate::workspace::PreparingState>,
-    /// Done streams whose worktree stayed because the agent that resolved
-    /// them was still working in it, keyed to that session. The runner
-    /// retries each once, after the session ends.
+    /// Done streams whose worktree stayed because a session was still
+    /// winding down in it, keyed to that session. The runner retries each
+    /// once, after the stream's sessions have stopped.
     pub(crate) deferred_retirements: Mutex<HashMap<StreamId, SessionId>>,
     /// While automation closes a stream, the workflow step session it just
-    /// stopped, which may still be winding its turn down. It doesn't hold the
-    /// stream open, like an agent closing its own stream.
+    /// stopped, which may still be winding its turn down. Closing leaves it
+    /// running, like an agent closing its own stream.
     pub(crate) closing_past: Mutex<HashMap<StreamId, SessionId>>,
+    /// Sessions closing interrupted, with the closing action, still to be
+    /// ended once their turn settles. The runner ends each.
+    pub(crate) ending_after_close: Mutex<HashMap<SessionId, ActionId>>,
     /// Which terminal serves each stream's preview.
     pub(crate) previews: crate::previews::Previews,
     /// Who watches which simulator, and the devices looked up this run.
@@ -455,6 +458,7 @@ impl Core {
             preparing: Mutex::new(crate::workspace::PreparingState::default()),
             deferred_retirements: Mutex::new(HashMap::new()),
             closing_past: Mutex::new(HashMap::new()),
+            ending_after_close: Mutex::new(HashMap::new()),
             previews: crate::previews::Previews::default(),
             simulators: crate::simulator::Simulators::default(),
             starting: Mutex::new(HashSet::new()),
@@ -756,18 +760,14 @@ impl Core {
             (actor, actor_device_id)
         };
         if let Some(detail) = self.retire_when_done(retire_actor, retire_device_id, stream_id) {
-            if let Actor::Agent { session_id } = actor
-                && self
-                    .lock()
-                    .ok()
-                    .and_then(|conn| {
-                        crate::sessions::store::load_session(&conn, session_id)
-                            .ok()
-                            .flatten()
-                    })
-                    .is_some_and(|session| session.stream_id == stream_id)
-            {
-                self.defer_retirement(stream_id, session_id);
+            // A session closing stopped, or the agent that closed its own
+            // stream, may still be winding down in the worktree.
+            match self.stopping_session(stream_id) {
+                Ok(Some(session)) => self.defer_retirement(stream_id, session.id),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%stream_id, %error, "could not check the stream's sessions");
+                }
             }
             tracing::info!(%stream_id, %detail, "done stream worktree retained");
         }
@@ -3016,21 +3016,23 @@ impl Core {
         let _preview_claim = (attention == Attention::Done)
             .then(|| self.claim_preview_operation(stream_id, None))
             .transpose()?;
+        let mut interrupted = Vec::new();
         if attention == Attention::Done {
             {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction()?;
                 if db::require_stream(&tx, stream_id)?.attention != Attention::Done {
-                    self.check_for_closing(&tx, actor, stream_id)?;
+                    Self::check_for_closing(&tx, actor, stream_id)?;
                 }
             }
-            self.tear_down_preview(id, stream_id, None)?;
+            let keep = self.closing_exemptions(actor, stream_id)?;
+            interrupted = self.stop_stream_processes(id, stream_id, &keep)?;
         }
         let outcome = self.commit(id, |tx| {
             let mut stream = db::require_stream(tx, stream_id)?;
             let from = stream.attention;
             if attention == Attention::Done && from != Attention::Done {
-                self.check_for_closing(tx, actor, stream_id)?;
+                Self::check_for_closing(tx, actor, stream_id)?;
             }
             // Closing a done stream again only records a different reason;
             // an unknown historical reason is left alone by a plain Done.
@@ -3096,6 +3098,11 @@ impl Core {
         })?;
         if attention == Attention::Done {
             self.evict_git_observation(stream_id);
+            // The close stands; a session that fails to end now is retried
+            // by the runner.
+            if let Err(error) = self.end_after_close(id, &interrupted) {
+                tracing::warn!(%stream_id, %error, "could not end a closed stream's session");
+            }
         }
         Ok(outcome)
     }
@@ -3162,15 +3169,16 @@ impl Core {
 }
 
 impl Core {
-    /// Refuses closing when the shared completion rule has blockers.
+    /// Refuses closing while required sub-streams are open. Closing stops the
+    /// stream's sessions, whoever closes it, so they don't hold it open. The
+    /// one exception is an agent closing its own stream while it is itself
+    /// waiting for an answer.
     fn check_for_closing(
-        &self,
         tx: &Transaction<'_>,
         actor: Actor,
         stream_id: StreamId,
     ) -> Result<(), CoreError> {
-        // An agent closing its own stream is necessarily still working.
-        let exempt = match actor {
+        let caller = match actor {
             Actor::Agent { session_id } => Some(session_id),
             Actor::Human
             | Actor::Hook
@@ -3179,21 +3187,14 @@ impl Core {
             | Actor::External { .. }
             | Actor::Source { .. } => None,
         };
-        // The workflow step session automation just stopped may still be
-        // winding its turn down, working or showing the approval or question
-        // the stop expired. Nothing of it holds the stream open.
-        let stopped = if matches!(actor, Actor::Automation) {
-            self.closing_past
-                .lock()
-                .map_err(|_poisoned| CoreError::LockPoisoned)?
-                .get(&stream_id)
-                .copied()
-        } else {
-            None
-        };
-        let blocker = crate::lifecycle::completion_blockers(tx, stream_id, exempt)?
+        // `completion_blockers` already drops the caller's own working
+        // blocker, so a caller's session left here is waiting for an answer.
+        let blocker = crate::lifecycle::completion_blockers(tx, stream_id, caller)?
             .into_iter()
-            .find(|blocker| stopped.is_none() || blocker.session_id() != stopped);
+            .find(|blocker| match blocker.session_id() {
+                None => true,
+                Some(session) => Some(session) == caller,
+            });
         if let Some(blocker) = blocker {
             return Err(CoreError::invalid(blocker.message()));
         }

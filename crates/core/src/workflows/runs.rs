@@ -926,6 +926,88 @@ impl Core {
         run_id: WorkflowRunId,
         stop: StopRequest,
     ) -> Result<ActionOutcome, CoreError> {
+        self.request_workflow_run_stop(id, run_id, stop)?;
+        self.commit(id, |tx| Ok(updated(load(tx, run_id)?)))
+    }
+
+    /// Cancels the unfinished workflow runs working in a stream that is
+    /// closing, with the session of a step still running. A run whose current
+    /// step is the one closing the stream (a direct action, or its agent in
+    /// `keep`) is left to record it, and a run waiting for its results to be
+    /// reviewed has nothing left running.
+    pub(crate) fn stop_runs_for_closed_stream(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        keep: &[SessionId],
+    ) -> Result<(), CoreError> {
+        let runs: Vec<WorkflowRun> = {
+            let conn = self.lock()?;
+            let mut statement = conn.prepare(
+                "SELECT run_json FROM workflow_runs
+                 WHERE stream_id = ?1 AND status IN ('queued', 'preparing', 'running', 'waiting')",
+            )?;
+            statement
+                .query_map([stream_id], |row| db::json_column(row, 0))?
+                .collect::<Result<_, _>>()?
+        };
+        // A step agent closing its own stream is its run's work, not in its way.
+        let closing_step = |run: &WorkflowRun| {
+            run.steps
+                .last()
+                .and_then(|step| step.session_id)
+                .is_some_and(|session| keep.contains(&session))
+        };
+        for run in runs
+            .iter()
+            .filter(|run| !closes_its_stream(run) && !closing_step(run))
+        {
+            if let Err(error) = self.request_workflow_run_stop(id, run.id, StopRequest::Cancel)
+                && self.run_still_going(run.id)?
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a run that closing failed to stop still has something going:
+    /// it hasn't finished and either has no stop recorded or its step session
+    /// is still working. One that finished, or whose step session settled,
+    /// since it was listed has nothing left to stop.
+    fn run_still_going(&self, run_id: WorkflowRunId) -> Result<bool, CoreError> {
+        let conn = self.lock()?;
+        let run = load(&conn, run_id)?;
+        if !matches!(
+            run.status,
+            Status::Queued | Status::Preparing | Status::Running | Status::Waiting | Status::Review
+        ) {
+            return Ok(false);
+        }
+        if run.stop_requested.is_none() {
+            return Ok(true);
+        }
+        let Some(session_id) = run
+            .steps
+            .last()
+            .filter(|step| step.status == StepStatus::Running)
+            .and_then(|step| step.session_id)
+        else {
+            return Ok(false);
+        };
+        Ok(crate::sessions::store::require_session(&conn, session_id)?
+            .state
+            .is_active())
+    }
+
+    /// Records the stop on an unfinished run and stops its running step's
+    /// session. A run that isn't working yet stops at once.
+    fn request_workflow_run_stop(
+        &self,
+        id: ActionId,
+        run_id: WorkflowRunId,
+        stop: StopRequest,
+    ) -> Result<(), CoreError> {
         let session_id = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
@@ -969,7 +1051,7 @@ impl Core {
         if let Some(session_id) = session_id {
             self.stop_run_session(session_id)?;
         }
-        self.commit(id, |tx| Ok(updated(load(tx, run_id)?)))
+        Ok(())
     }
 
     /// Claim one node before its effects. A crash never replays a claimed effect.
@@ -2029,6 +2111,25 @@ fn render_instructions(run: &WorkflowRun, template: &str) -> Result<String, Core
             .as_str()
             .map_or_else(|| value.to_string(), ToOwned::to_owned))
     })
+}
+
+/// Whether the run's current step is the one that marks its stream Done.
+fn closes_its_stream(run: &WorkflowRun) -> bool {
+    run.definition
+        .nodes
+        .iter()
+        .find(|node| node.id == run.cursor)
+        .is_some_and(|node| {
+            matches!(
+                node.body,
+                NodeBody::DirectAction {
+                    action: super::DirectActionKind::MarkStreamDone
+                } | NodeBody::End {
+                    resolve_stream: true,
+                    ..
+                }
+            )
+        })
 }
 
 fn direct_action(

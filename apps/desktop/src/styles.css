@@ -1,5 +1,8 @@
 /* Design tokens. Light by default, dark when selected or requested by macOS. */
 :root {
+  /* The focus ring, wherever focus shows: buttons, fields, and the voice bar. */
+  --focus-ring: 2px solid var(--focus);
+  --focus-ring-offset: 1px;
   --scroll-shadow: rgb(0 0 0 / 0.1);
   /* The selected stream, picked streams and the selected nav page: a blue
      fill and nothing else. Text 12.9:1 and muted text 5.5:1 on it. */
@@ -264,8 +267,8 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
+    outline: var(--focus-ring);
+    outline-offset: var(--focus-ring-offset);
   }
 }
 
@@ -3351,6 +3354,13 @@ button.action-summary:hover .action-chevron {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.session-file-icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
 }
 
 .session-file {
@@ -16390,6 +16400,110 @@ button.cc-quote:hover:not(:disabled) {
   flex-wrap: wrap;
 }
 
+/* Files for the next spoken turn sit on their own row above the meter and buttons. */
+.oracle-voice-bar {
+  position: relative;
+  flex-wrap: wrap;
+}
+
+.oracle-voice-files {
+  flex-basis: 100%;
+  order: -1;
+  min-width: 0;
+}
+
+/* The tray: what goes with the next thing said, in one row that scrolls sideways, and the
+   arrow that sends it now. */
+.oracle-voice-tray {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.oracle-voice-tray-files {
+  flex: 1;
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.oracle-voice-tray-files > * {
+  flex: none;
+}
+
+.oracle-voice-tray .oracle-voice-send {
+  border-radius: 14px;
+}
+
+.oracle-voice-caption {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* The meter and the drop zone share one place. Files dragged over the panel fold the bars
+   away and the zone opens in their place; dragged off, the bars unfold again. */
+.oracle-voice-stage {
+  display: grid;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+}
+
+.oracle-voice-stage > * {
+  grid-area: 1 / 1;
+}
+
+.oracle-voice-stage > .oracle-voice-meter {
+  width: 100%;
+  transition:
+    transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease-out;
+}
+
+.oracle-voice-bar[data-drag] .oracle-voice-stage > .oracle-voice-meter {
+  transform: scale(0.6, 0.1);
+  opacity: 0;
+}
+
+.oracle-voice-dropzone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+  animation: oracle-voice-unfold 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.oracle-voice-dropzone svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes oracle-voice-unfold {
+  from {
+    transform: scale(0.6, 0.2);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oracle-voice-stage > .oracle-voice-meter {
+    transition: none;
+  }
+
+  .oracle-voice-dropzone {
+    animation: none;
+  }
+}
+
 /* In the panel the bar is the composer's glass pill, corners and all, in the composer's place. */
 .oracle-flyout .oracle-voice-bar,
 .oracle-flyout .oracle-voice-notice {
@@ -16439,7 +16553,7 @@ button.cc-quote:hover:not(:disabled) {
 }
 
 /* End sits evenly inside the bar's rounded corners: their radius less the bar's padding. */
-.oracle-flyout .oracle-voice-bar button {
+.oracle-flyout .oracle-voice-bar > button {
   border-radius: 14px;
 }
 
@@ -16447,7 +16561,6 @@ button.cc-quote:hover:not(:disabled) {
 /* The meter: the person's bars in their purple (border colour), Dingus's in orange (text
    colour), and "Thinking" in muted text (caret colour). The canvas reads all three. */
 .oracle-voice-meter {
-  flex: 1;
   min-width: 0;
   height: 28px;
   border: 0 solid var(--voice-you, #8433f5);
@@ -16463,6 +16576,25 @@ button.cc-quote:hover:not(:disabled) {
 .oracle-voice-bar[data-phase="thinking"] .oracle-voice-level,
 .oracle-voice-bar[data-phase="speaking"] .oracle-voice-level {
   color: var(--text-muted);
+}
+
+/* The bar has focus, so Space mutes: the app's focus ring says whose Space it is. On
+   `:focus`, not `:focus-visible`, since it takes focus from a click (or as voice starts) and
+   still has to show it. */
+.oracle-voice-bar:focus {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+/* Muted: the mic red and slashed, with no ring, and the person's bars red and flat (the
+   conversation reports no level or bands while muted). After the phase colours, so it wins. */
+.oracle-voice-bar[data-muted] .oracle-voice-level {
+  color: var(--danger);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.oracle-voice-bar[data-muted] .oracle-voice-meter {
+  border-color: var(--danger);
 }
 
 .oracle-voice-label {

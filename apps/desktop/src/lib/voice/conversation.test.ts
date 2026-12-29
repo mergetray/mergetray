@@ -9,6 +9,7 @@ import {
   CHIME_LIMIT_MS,
   CHIME_TAIL_MS,
   IDLE_LIMIT_MS,
+  UNMUTE_PAUSE_MS,
   VoiceConversation,
   type VoiceDependencies,
   type VoiceSessionView,
@@ -26,6 +27,7 @@ interface FakeBuffer {
 
 interface FakeSource {
   buffer: FakeBuffer | null;
+  stopped: boolean;
   onended: (() => void) | null;
   connect: () => void;
   start: () => void;
@@ -36,6 +38,8 @@ interface FakeSource {
 let port: { onmessage: ((message: { data: unknown }) => void) | null };
 /** Every piece of his voice started, and how to end it. */
 let playing: FakeSource[];
+/** The mic's one track. */
+let mic: { enabled: boolean; stop: () => void };
 
 class FakeNode {
   gain = {
@@ -66,12 +70,15 @@ class FakeAudioContext {
   createBufferSource = (): FakeSource => {
     const source: FakeSource = {
       buffer: null,
+      stopped: false,
       onended: null,
       connect: () => undefined,
       start: () => {
         playing.push(source);
       },
-      stop: () => undefined,
+      stop: () => {
+        source.stopped = true;
+      },
     };
     return source;
   };
@@ -90,8 +97,12 @@ async function frames(ms: number, rms: number) {
 function core() {
   const actions: Action[] = [];
   const attached: string[] = [];
+  const cancelled: string[] = [];
   const commits: boolean[] = [];
   const chimes: string[] = [];
+  const started: { text: string; files: string[] }[] = [];
+  /** Audio sent to be transcribed. */
+  const heard = { count: 0 };
   let hearing: (event: HearingEvent) => void = () => undefined;
   let voice: (event: VoiceEvent) => void = () => undefined;
   let release: (() => void) | null = null;
@@ -101,7 +112,10 @@ function core() {
       hearing = onEvent;
       return Promise.resolve(1);
     },
-    hear: () => Promise.resolve(),
+    hear: () => {
+      heard.count++;
+      return Promise.resolve();
+    },
     endListening: (_token, commit) => {
       commits.push(commit);
       return Promise.resolve();
@@ -112,7 +126,10 @@ function core() {
       return Promise.resolve(attached.length);
     },
     detachVoice: () => Promise.resolve(),
-    cancelVoice: () => Promise.resolve(),
+    cancelVoice: (id) => {
+      cancelled.push(id);
+      return Promise.resolve();
+    },
     dispatch: (action) => {
       actions.push(action);
       return new Promise<ActionOutcome>((resolve) => {
@@ -121,7 +138,8 @@ function core() {
         };
       });
     },
-    startSession: async (_text, onStarted) => {
+    startSession: async (text, files, onStarted) => {
+      started.push({ text, files });
       onStarted("new");
       await new Promise<void>((resolve) => {
         loaded = resolve;
@@ -140,9 +158,16 @@ function core() {
   return {
     actions,
     attached,
+    cancelled,
     chimes,
+    started,
+    heard,
     commits,
     deps,
+    /** Sends a hearing event for the most recently opened turn. */
+    hearEvent(event: HearingEvent) {
+      hearing(event);
+    },
     /** The person says `words`, and pauses until the turn ends and is heard. */
     async say(words: string) {
       await frames(600, LOUD);
@@ -203,6 +228,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   port = { onmessage: null };
   playing = [];
+  mic = { enabled: true, stop: () => undefined };
   vi.stubGlobal("AudioContext", FakeAudioContext);
   vi.stubGlobal(
     "AudioWorkletNode",
@@ -214,7 +240,7 @@ beforeEach(() => {
     },
   );
   vi.stubGlobal("navigator", {
-    mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [] }) },
+    mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [mic] }) },
   });
 });
 
@@ -328,6 +354,208 @@ it("ignores a late line_done from a muted line while the next line is streaming"
   expect(playing).toHaveLength(1);
   finishPlaying();
   expect(talk.getSnapshot().phase).toBe("listening");
+});
+
+describe("pausing playback when the person speaks", () => {
+  it("pauses immediately, buffers incoming audio, and resumes on a brief acknowledgement", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    expect(playing[0]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+
+    // Person starts speaking: active playback stops promptly.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(playing[0]?.stopped).toBe(true);
+
+    // Incoming audio for the same line waits instead of playing over them.
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Brief acknowledgement resumes playback from the paused point without cancelling.
+    await frames(400, LOUD);
+    dingus.hearEvent({ type: "words", text: "Okay." });
+    await frames(1400, 0);
+    dingus.hearEvent({ type: "heard", text: "Okay." });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.cancelled).toEqual([]);
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+  });
+
+  it("resumes paused playback when speech is dropped as noise or a phantom transcript", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(1);
+
+    // Too short to be words (< 300 ms): pauses, then resumes when dropped.
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    await frames(2600, 0);
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+
+    // Phantom transcript: pauses, then resumes once heard as phantom.
+    await dingus.say("Thank you.");
+    expect(playing[1]?.stopped).toBe(true);
+    expect(playing).toHaveLength(3);
+    expect(playing[2]?.stopped).toBe(false);
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.cancelled).toEqual([]);
+    expect(talk.getSnapshot().phase).toBe("speaking");
+  });
+
+  it("discards paused and incoming stale audio on stop, steer, and follow-up", async () => {
+    // Stop while working -> interrupts session and discards buffered audio.
+    const stopCase = core();
+    const stopTalk = await begin(stopCase.deps, view({ working: true }));
+    stopCase.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    stopCase.speakChunk(0, 12_000);
+    stopCase.finishLine(0);
+    await frames(400, LOUD);
+    stopCase.hearEvent({ type: "words", text: "Stop." });
+    await frames(1400, 0);
+    stopCase.hearEvent({ type: "heard", text: "Stop." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopCase.cancelled).toEqual(["session"]);
+    expect(stopCase.actions).toEqual([{ type: "interrupt_session", sessionId: "session" }]);
+    expect(playing).toHaveLength(1);
+    await stopCase.release();
+    expect(stopTalk.getSnapshot().phase).toBe("listening");
+    stopTalk.stop();
+
+    // Steer while working -> cancels voice, discards buffered audio, dispatches steer.
+    playing = [];
+    const steerCase = core();
+    const steerTalk = await begin(steerCase.deps, view({ working: true }));
+    steerCase.speakChunk(0, 12_000);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    steerCase.speakChunk(0, 12_000);
+    await frames(400, LOUD);
+    steerCase.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    steerCase.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(steerCase.cancelled).toEqual(["session"]);
+    expect(steerCase.actions[0]).toMatchObject({
+      type: "steer_session",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+    expect(playing).toHaveLength(1);
+    steerTalk.stop();
+
+    // Follow-up when idle and speaking -> cancels voice, discards buffered audio, sends follow-up.
+    playing = [];
+    const followCase = core();
+    const followTalk = await begin(followCase.deps, view({ working: false }));
+    followCase.speakChunk(0, 12_000);
+    followCase.finishLine(0);
+    await frames(200, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    await frames(400, LOUD);
+    followCase.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    followCase.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(followCase.cancelled).toEqual(["session"]);
+    expect(followCase.actions[0]).toMatchObject({
+      type: "send_follow_up",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+    expect(playing).toHaveLength(1);
+    followTalk.stop();
+  });
+
+  it("holds incoming audio that starts while the person is already speaking", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+
+    // Person resumes speaking before any audio arrives.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Dingus's reply audio arrives mid-sentence: must stay paused, not speak over them.
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(0);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+
+    // Real interruption discards the held audio and steers.
+    await frames(400, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check checkout instead." });
+    await frames(1400, 0);
+    dingus.hearEvent({ type: "heard", text: "Check checkout instead." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(0);
+    expect(dingus.cancelled).toEqual(["session"]);
+    expect(dingus.actions[0]).toMatchObject({
+      type: "steer_session",
+      text: "Check checkout instead.",
+      spoken: true,
+    });
+  });
+
+  it("keeps audio paused when an earlier turn resolves while the person resumed speaking", async () => {
+    const dingus = core();
+    const listeners: ((event: HearingEvent) => void)[] = [];
+    const overlap = await begin({
+      ...dingus.deps,
+      listen: (onEvent) => {
+        listeners.push(onEvent);
+        return Promise.resolve(listeners.length);
+      },
+    });
+
+    // Turn 1 ends after a brief pause; transcript hasn't returned yet.
+    await frames(600, LOUD);
+    listeners[0]?.({ type: "words", text: "Check payments." });
+    await frames(1400, 0);
+    expect(overlap.getSnapshot().phase).toBe("heard");
+
+    // Person resumes speaking Turn 2 before Turn 1 finishes transcribing.
+    await frames(200, LOUD);
+    expect(overlap.getSnapshot().phase).toBe("hearing");
+
+    // Turn 1 transcribes and sends while Turn 2 is still in progress; its ack audio arrives.
+    listeners[0]?.({ type: "heard", text: "Check payments." });
+    await vi.advanceTimersByTimeAsync(0);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    expect(playing).toHaveLength(0);
+    expect(overlap.getSnapshot().phase).toBe("hearing");
+
+    // Turn 2 finishes and discards Turn 1's buffered ack audio.
+    await dingus.release();
+    overlap.update(view({ working: true }));
+    await frames(400, LOUD);
+    listeners[1]?.({ type: "words", text: "Actually check checkout." });
+    await frames(1400, 0);
+    listeners[1]?.({ type: "heard", text: "Actually check checkout." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(0);
+    expect(dingus.actions).toHaveLength(2);
+    expect(dingus.actions[1]).toMatchObject({
+      type: "steer_session",
+      text: "Actually check checkout.",
+      spoken: true,
+    });
+  });
 });
 
 it("drops buffered audio and leaves speaking when switching sessions mid-line", async () => {
@@ -461,5 +689,435 @@ describe("chimes", () => {
     await talk.start();
     expect(talk.getSnapshot().problem).toEqual({ kind: "no_key" });
     expect(dingus.chimes).toEqual([]);
+  });
+});
+
+/** The files an action sent along, if it sends any. */
+function filesOf(action: Action | undefined): string[] | undefined {
+  return action !== undefined && "files" in action ? action.files : undefined;
+}
+
+/** A pick the person hasn't finished yet, and how to finish it. */
+function pending() {
+  let finish: () => void = () => undefined;
+  const picked = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  return { picked, finish };
+}
+
+describe("attached files", () => {
+  it("go with the next spoken turn, and are gone once it's sent", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFiles(["/stream-files/screenshot.png"]);
+    expect(talk.getSnapshot().files).toEqual(["/stream-files/screenshot.png"]);
+    await dingus.say("What's wrong in this screenshot?");
+    expect(dingus.actions[0]).toMatchObject({
+      type: "send_follow_up",
+      text: "What's wrong in this screenshot?",
+      spoken: true,
+    });
+    expect(filesOf(dingus.actions[0])).toEqual(["/stream-files/screenshot.png"]);
+    expect(talk.getSnapshot().files).toEqual([]);
+    await dingus.release();
+    await vi.advanceTimersByTimeAsync(5000);
+    await dingus.say("And now?");
+    expect(filesOf(dingus.actions[1])).toEqual([]);
+  });
+
+  it("leaves out a file removed before the turn", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFiles(["/a.png", "/b.pdf"]);
+    talk.setFiles((current) => current.filter((path) => path !== "/a.png"));
+    await dingus.say("Read this one.");
+    expect(filesOf(dingus.actions[0])).toEqual(["/b.pdf"]);
+  });
+
+  it("go with a steer while he works, and with a new chat", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+    talk.setFiles(["/a.png"]);
+    await dingus.say("Use this design instead.");
+    expect(dingus.actions[0]?.type).toBe("steer_session");
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+    talk.stop();
+
+    const fresh = core();
+    const chat = await begin(fresh.deps, null);
+    chat.setFiles(["/b.pdf"]);
+    await fresh.say("Summarize this document.");
+    expect(fresh.started).toEqual([{ text: "Summarize this document.", files: ["/b.pdf"] }]);
+  });
+
+  it("stay for the next turn when this one isn't sent", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFiles(["/a.png"]);
+    // A short noise, too brief to be speech.
+    await frames(100, LOUD);
+    await frames(1400, 0);
+    expect(dingus.actions).toEqual([]);
+    expect(talk.getSnapshot().files).toEqual(["/a.png"]);
+  });
+
+  it("are dropped when voice ends, and can't be added while it's off", async () => {
+    const talk = await begin(core().deps);
+    talk.setFiles(["/a.png"]);
+    talk.stop();
+    expect(talk.getSnapshot().files).toEqual([]);
+    talk.setFiles(["/b.png"]);
+    expect(talk.getSnapshot().files).toEqual([]);
+  });
+
+  it("don't end voice or get heard as speech while they're being picked", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    const pick = pending();
+    void talk.attaching(pick.picked);
+    // Clicks and keys in the picker, and as long as it takes.
+    await frames(1000, LOUD);
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS + 10_000);
+    expect(talk.active).toBe(true);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    expect(dingus.commits).toEqual([]);
+    talk.setFiles(["/a.png"]);
+    pick.finish();
+    // The click that closed the picker isn't heard either.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    await frames(1000, 0);
+    await dingus.say("Look at this screenshot.");
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+  });
+
+  it("wait for a pick that's open when the turn ends", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await frames(600, LOUD);
+    const pick = pending();
+    void talk.attaching(pick.picked);
+    await dingus.say("Look at this screenshot.");
+    expect(dingus.actions).toEqual([]);
+    talk.setFiles(["/a.png"]);
+    pick.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+  });
+});
+
+/** Presses a key on `target` (the window when not given), returning both events. */
+function press(key: string, target: EventTarget = window, shiftKey = false) {
+  const down = new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true });
+  const up = new KeyboardEvent("keyup", { key, shiftKey, bubbles: true, cancelable: true });
+  target.dispatchEvent(down);
+  target.dispatchEvent(up);
+  return { down, up };
+}
+
+describe("muting", () => {
+  it("mutes and unmutes with Space while Dingus has focus", async () => {
+    const talk = await begin(core().deps);
+    talk.setFocused(true);
+    expect(talk.getSnapshot()).toMatchObject({ muted: false, focused: true });
+    const { down, up } = press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(true);
+    // Not a scroll, nor a press of a focused button.
+    expect(down.defaultPrevented).toBe(true);
+    expect(up.defaultPrevented).toBe(true);
+    press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(false);
+    // Held down, it doesn't flicker.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", repeat: true }));
+    expect(talk.getSnapshot().muted).toBe(false);
+  });
+
+  it("leaves Space to the rest of the app once focus is elsewhere, until Dingus has it again", async () => {
+    const talk = await begin(core().deps);
+    talk.setFocused(true);
+    talk.setFocused(false);
+    expect(talk.getSnapshot().focused).toBe(false);
+    const { down, up } = press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(false);
+    expect(down.defaultPrevented).toBe(false);
+    expect(up.defaultPrevented).toBe(false);
+    talk.setFocused(true);
+    press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(true);
+  });
+
+  it("never takes Space from a text field or a terminal, even with Dingus focused", async () => {
+    const talk = await begin(core().deps);
+    talk.setFocused(true);
+    const editor = document.createElement("div");
+    editor.contentEditable = "true";
+    const terminal = document.createElement("div");
+    terminal.className = "xterm";
+    const screen = terminal.appendChild(document.createElement("div"));
+    for (const target of [
+      document.createElement("input"),
+      document.createElement("textarea"),
+      editor,
+      screen,
+    ]) {
+      document.body.append(target.parentElement === null ? target : terminal);
+      const { down } = press(" ", target);
+      expect(down.defaultPrevented).toBe(false);
+      expect(talk.getSnapshot().muted).toBe(false);
+    }
+  });
+
+  it("leaves Space with a modifier alone, such as a dictation shortcut", async () => {
+    const talk = await begin(core().deps);
+    talk.setFocused(true);
+    for (const modifier of ["shiftKey", "altKey", "ctrlKey", "metaKey"] as const) {
+      const down = new KeyboardEvent("keydown", { key: " ", [modifier]: true, cancelable: true });
+      window.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(false);
+      expect(talk.getSnapshot().muted).toBe(false);
+    }
+  });
+
+  it("captures and sends nothing while muted, and listens again once unmuted", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.toggleMute();
+    expect(mic.enabled).toBe(false);
+    await frames(1000, LOUD);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    expect(talk.micLevel()).toBe(0);
+    expect(talk.micSpectrum()).toHaveLength(0);
+    expect(dingus.heard.count).toBe(0);
+    talk.toggleMute();
+    expect(mic.enabled).toBe(true);
+    await frames(UNMUTE_PAUSE_MS, 0);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(dingus.heard.count).toBeGreaterThan(0);
+  });
+
+  it("doesn't hear the key press or click that unmuted", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFocused(true);
+    press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(true);
+    press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(false);
+    // The key's click right after unmuting is loud, but isn't a turn.
+    await frames(200, LOUD);
+    expect(talk.getSnapshot().phase).toBe("listening");
+    expect(dingus.heard.count).toBe(0);
+    await frames(1000, 0);
+    expect(dingus.commits).toEqual([]);
+    expect(dingus.actions).toEqual([]);
+    // Then it listens as usual.
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+  });
+
+  it("drops what it was hearing when muted", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    talk.toggleMute();
+    expect(talk.getSnapshot()).toMatchObject({ phase: "listening", words: "" });
+    expect(dingus.commits).toEqual([false]);
+    await frames(3000, 0);
+    expect(dingus.actions).toEqual([]);
+  });
+
+  it("doesn't count muted time as quiet, and plays no chime", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.toggleMute();
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS * 2);
+    expect(talk.active).toBe(true);
+    talk.toggleMute();
+    await vi.advanceTimersByTimeAsync(IDLE_LIMIT_MS + 10_000);
+    expect(talk.active).toBe(false);
+    expect(dingus.chimes).toEqual(["on", "off"]);
+  });
+
+  it("starts live each time, and does nothing while voice is off", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.toggleMute();
+    talk.stop();
+    expect(talk.getSnapshot().muted).toBe(false);
+    talk.toggleMute();
+    expect(talk.getSnapshot().muted).toBe(false);
+    await talk.start();
+    expect(talk.getSnapshot().muted).toBe(false);
+    expect(mic.enabled).toBe(true);
+  });
+
+  it("has focus only as the voice bar reports it, and none once voice ends", async () => {
+    const talk = await begin(core().deps);
+    // Starting voice doesn't claim it; the bar does, by taking real focus.
+    expect(talk.getSnapshot().focused).toBe(false);
+    press(" ", document.body);
+    expect(talk.getSnapshot().muted).toBe(false);
+    talk.setFocused(true);
+    talk.stop();
+    expect(talk.getSnapshot().focused).toBe(false);
+    talk.setFocused(true);
+    expect(talk.getSnapshot().focused).toBe(false);
+  });
+});
+
+describe("sending attached files", () => {
+  it("shows the files with their words as their message, as the chat will", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFiles(["/a.png"]);
+    await dingus.say("What's wrong with this screenshot?");
+    expect(talk.getSnapshot().sending).toBe(
+      "What's wrong with this screenshot?\n\nFiles to inspect:\n- /a.png",
+    );
+  });
+
+  it("sends them now, with no words, as a spoken turn he answers aloud", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.setFiles(["/a.png", "/b.pdf"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toEqual([
+      {
+        type: "send_follow_up",
+        sessionId: "session",
+        text: "Please inspect the attached files.",
+        files: ["/a.png", "/b.pdf"],
+        model: null,
+        effort: null,
+        spoken: true,
+      },
+    ]);
+    expect(talk.getSnapshot()).toMatchObject({
+      phase: "thinking",
+      files: [],
+      sending: "Please inspect the attached files.\n\nFiles to inspect:\n- /a.png\n- /b.pdf",
+    });
+    // Nothing to send, nothing sent.
+    await dingus.release();
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toHaveLength(1);
+  });
+
+  it("sends them now while muted, which is the only way then", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    talk.toggleMute();
+    talk.setFiles(["/a.png"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+    expect(talk.getSnapshot().muted).toBe(true);
+  });
+
+  it("sends them now into his turn while he works, or as a new chat", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+    talk.setFiles(["/a.png"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions[0]).toMatchObject({ type: "steer_session", files: ["/a.png"] });
+    talk.stop();
+
+    const fresh = core();
+    const chat = await begin(fresh.deps, null);
+    chat.setFiles(["/b.pdf"]);
+    chat.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.started).toEqual([
+      { text: "Please inspect the attached files.", files: ["/b.pdf"] },
+    ]);
+  });
+
+  it("waits for an upload under way before sending now", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    const upload = pending();
+    void talk.attaching(upload.picked);
+    talk.setFiles(["/a.png"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toEqual([]);
+    talk.setFiles((current) => [...current, "/b.pdf"]);
+    upload.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png", "/b.pdf"]);
+  });
+});
+
+describe("pausing playback with muting and attached files", () => {
+  it("resumes paused playback when muting drops what was being heard", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    expect(playing[0]?.stopped).toBe(true);
+    talk.toggleMute();
+    expect(playing).toHaveLength(2);
+    expect(playing[1]?.stopped).toBe(false);
+    expect(talk.getSnapshot()).toMatchObject({ phase: "speaking", muted: true, words: "" });
+    expect(dingus.cancelled).toEqual([]);
+  });
+
+  it("stays paused when muted until a turn that already ended is decided", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Okay." });
+    await frames(1400, 0);
+    talk.toggleMute();
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    dingus.hearEvent({ type: "heard", text: "Okay." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(2);
+    expect(talk.getSnapshot()).toMatchObject({ phase: "speaking", muted: true });
+  });
+
+  it("holds incoming audio while a turn waits for a file being picked", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    await frames(600, LOUD);
+    const pick = pending();
+    void talk.attaching(pick.picked);
+    await dingus.say("Look at this screenshot.");
+    dingus.speakChunk(0, 12_000);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    talk.setFiles(["/a.png"]);
+    pick.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(playing).toHaveLength(1);
+    expect(dingus.cancelled).toEqual(["session"]);
+    expect(filesOf(dingus.actions[0])).toEqual(["/a.png"]);
+  });
+
+  it("holds new audio when files are sent while the person is speaking", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    dingus.speakChunk(0, 12_000);
+    dingus.finishLine(0);
+    await frames(600, LOUD);
+    talk.setFiles(["/a.png"]);
+    talk.sendFiles();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toHaveLength(1);
+    dingus.speakChunk(1, 12_000);
+    dingus.finishLine(1);
+    expect(playing).toHaveLength(1);
+    expect(talk.getSnapshot().phase).toBe("hearing");
   });
 });

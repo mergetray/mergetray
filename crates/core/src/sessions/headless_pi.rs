@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::headless_provider::HeadlessProvider;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::processes::Processes;
 use super::runtime::SessionRuntime;
 use super::store;
@@ -265,6 +265,12 @@ impl HeadlessProvider for PiProcess {
     fn models(core: &Core) -> Result<Vec<super::ModelOption>, CoreError> {
         let tools = &core.deps.tools;
         super::pi::models(&tools.pi()?, &tools.path_env)
+    }
+}
+
+impl ApprovalResponder for PiProcess {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        Ok(self.respond_ui(request_id, response)?)
     }
 }
 

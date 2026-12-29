@@ -8,7 +8,8 @@ export type Chime = "on" | "off";
 
 /** Their level next to his voice; the files peak near full scale. */
 const VOLUME = 0.5;
-const FILES: Record<Chime, string> = {
+/** Fetched from the app's own origin, so its CSP needs 'self' in `connect-src`. */
+export const CHIME_FILES: Record<Chime, string> = {
   on: "/sfx/mic-on.m4a",
   off: "/sfx/mic-off.m4a",
 };
@@ -24,9 +25,9 @@ function audio(): AudioContext {
 function load(chime: Chime): Promise<AudioBuffer> {
   const loaded = sounds.get(chime);
   if (loaded !== undefined) return loaded;
-  const loading = fetch(FILES[chime])
+  const loading = fetch(CHIME_FILES[chime])
     .then((response) => {
-      if (!response.ok) throw new Error(`${FILES[chime]}: ${String(response.status)}`);
+      if (!response.ok) throw new Error(`${CHIME_FILES[chime]}: ${String(response.status)}`);
       return response.arrayBuffer();
     })
     .then((data) => audio().decodeAudioData(data));
@@ -36,14 +37,21 @@ function load(chime: Chime): Promise<AudioBuffer> {
   return loading;
 }
 
+/** Voice works without chimes, but a failure is logged rather than hidden. */
+function skipped(what: string): (error: unknown) => void {
+  return (error) => {
+    console.warn(`Chime ${what} skipped (audio ${context?.state ?? "not started"}):`, error);
+  };
+}
+
 /**
  * Wakes chime audio and loads both chimes. Call it from the click: WebKit only lets
  * audio start from one, and a context woken then can play later on its own.
  */
 export function primeChimes(): void {
   const chimes = audio();
-  if (chimes.state !== "running") void chimes.resume().catch(() => undefined);
-  for (const chime of ["on", "off"] as const) void load(chime).catch(() => undefined);
+  if (chimes.state !== "running") void chimes.resume().catch(skipped("resume"));
+  for (const chime of ["on", "off"] as const) void load(chime).catch(skipped(chime));
 }
 
 /**
@@ -69,7 +77,7 @@ export async function playChime(chime: Chime): Promise<void> {
     });
     source.start();
     await ended;
-  } catch {
-    // Skipped.
+  } catch (error) {
+    skipped(chime)(error);
   }
 }

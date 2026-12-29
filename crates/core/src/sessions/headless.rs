@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use super::headless_provider::HeadlessProvider;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::processes::Processes;
 use super::runtime::{SessionRuntime, lock};
 use super::sandbox::{self, Sandbox};
@@ -233,6 +233,12 @@ impl HeadlessProvider for ClaudeProcess {
             &tools.path_env,
             &core.claude_models,
         ))
+    }
+}
+
+impl ApprovalResponder for ClaudeProcess {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        Ok(self.respond(request_id, response)?)
     }
 }
 

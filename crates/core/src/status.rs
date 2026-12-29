@@ -163,8 +163,10 @@ impl LifecycleStatus {
     }
 }
 
-/// Why closing the stream would be refused right now. The close action
-/// rechecks the same conditions when it runs.
+/// What keeps the stream from being finished right now. Open work refuses
+/// any close. Closing stops working and waiting sessions, whoever closes the
+/// stream; only the closing agent's own session refuses, while it waits for
+/// an answer. The close action rechecks these when it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(
     tag = "kind",

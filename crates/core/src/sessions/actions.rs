@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::antigravity::{self, Antigravity};
-use super::headless_provider::HeadlessProvider;
+use super::antigravity::Antigravity;
+use super::headless_provider::{ApprovalResponder, HeadlessProvider};
 use super::runtime::SessionSink;
 use super::store;
 use super::{
@@ -161,7 +161,7 @@ impl Core {
         // A spoken steer makes the rest of the running turn spoken; a typed
         // one leaves it as it was. Marked once the turn is known to take a
         // steer, so a refused one doesn't touch it.
-        let marked = (spoken && session.provider != SessionProvider::Antigravity)
+        let marked = (spoken && supports_steer(session.provider))
             .then(|| self.sessions.set_spoken(session_id, true));
         if marked.is_some() {
             // Taken: his quick reaction to it is said now, before his reply.
@@ -206,9 +206,7 @@ impl Core {
                 return self.steer_headless::<PiProcess>(id, session, turn_id, text);
             }
             SessionProvider::Antigravity => {
-                return Err(CoreError::invalid(
-                    "Antigravity doesn't support steering mid-turn. Queue the message for the next turn instead.",
-                ));
+                return self.steer_headless::<Antigravity>(id, session, turn_id, text);
             }
             SessionProvider::Codex => {}
         }
@@ -647,11 +645,6 @@ impl Core {
                 self.launch_headless_session::<PiProcess, _>(id, launch, outcome)
             }
             SessionProvider::Antigravity => {
-                {
-                    let conn = self.lock()?;
-                    let stream = db::require_stream(&conn, launch.stream_id)?;
-                    antigravity::require_repository_trust(&conn, stream.repository_id)?;
-                }
                 self.launch_headless_session::<Antigravity, _>(id, launch, outcome)
             }
             SessionProvider::Codex => self.launch_codex_session(id, launch, outcome),
@@ -1048,7 +1041,6 @@ impl Core {
                 );
             }
             SessionProvider::Antigravity => {
-                antigravity::require_repository_trust(&*self.lock()?, environment.repository_id)?;
                 return self.headless_follow_up::<Antigravity>(
                     id,
                     session,
@@ -1367,31 +1359,22 @@ impl Core {
         &self,
         session: &Session,
         generation: u64,
-    ) -> Option<ApprovalConnection> {
+    ) -> Option<Arc<dyn ApprovalResponder>> {
         match session.provider {
             SessionProvider::Codex => self
                 .codex
                 .running()
                 .filter(|rpc| rpc.generation == generation)
-                .map(ApprovalConnection::Codex),
-            SessionProvider::ClaudeCode => self
-                .sessions
-                .claude
-                .running(session.id)
-                .filter(|process| process.generation == generation)
-                .map(ApprovalConnection::Claude),
-            SessionProvider::Pi => self
-                .sessions
-                .pi
-                .running(session.id)
-                .filter(|process| process.generation == generation)
-                .map(ApprovalConnection::Pi),
-            SessionProvider::Antigravity => self
-                .sessions
-                .antigravity
-                .running(session.id)
-                .filter(|process| process.generation == generation)
-                .map(ApprovalConnection::Antigravity),
+                .map(|rpc| -> Arc<dyn ApprovalResponder> { rpc }),
+            SessionProvider::ClaudeCode => {
+                self.headless_approval_responder::<ClaudeProcess>(session.id, generation)
+            }
+            SessionProvider::Pi => {
+                self.headless_approval_responder::<PiProcess>(session.id, generation)
+            }
+            SessionProvider::Antigravity => {
+                self.headless_approval_responder::<Antigravity>(session.id, generation)
+            }
         }
     }
 
@@ -1445,18 +1428,7 @@ impl Core {
                 ));
             }
             // Keep an immediate provider result from expiring the request before its decision commits.
-            match &connection {
-                ApprovalConnection::Claude(process) => {
-                    process.respond(&stored.rpc_request_id, &response)?;
-                }
-                ApprovalConnection::Pi(process) => {
-                    process.respond_ui(&stored.rpc_request_id, &response)?;
-                }
-                ApprovalConnection::Antigravity(process) => {
-                    process.respond(&stored.rpc_request_id, &response)?;
-                }
-                ApprovalConnection::Codex(rpc) => rpc.respond(&stored.rpc_request_id, &response)?,
-            }
+            connection.respond_approval(&stored.rpc_request_id, &response)?;
             let mut session = store::require_session(tx, session_id)?;
             db::insert_event(
                 tx,
@@ -1610,26 +1582,7 @@ impl Core {
         // A headless agent's process isn't needed until a follow-up resumes it.
         self.sessions.remove_headless(session_id);
         let outcome = self.commit(id, |tx| {
-            let mut session = store::require_session(tx, session_id)?;
-            if session.state.is_active() {
-                return Err(CoreError::invalid(
-                    "The session is still working. Interrupt it first, then end it.",
-                ));
-            }
-            if session.ended_at.is_none() {
-                session.ended_at = Some(self.now());
-                session.updated_at = self.now();
-                store::save_session_marks(tx, &session)?;
-                db::insert_event(
-                    tx,
-                    &self.event(
-                        id,
-                        Some(session.stream_id),
-                        None,
-                        EventPayload::SessionEnded { session_id },
-                    ),
-                )?;
-            }
+            let session = self.write_session_end(tx, id, session_id)?;
             Ok(ActionOutcome::SessionUpdated {
                 stream: db::require_stream(tx, session.stream_id)?,
                 session: Box::new(session),
@@ -1638,6 +1591,64 @@ impl Core {
         self.revoke_control_session(session_id);
         self.sessions.changed(session_id);
         Ok(outcome)
+    }
+
+    /// Ends an inactive session as one step of action `id` (closing its
+    /// stream), leaving that action's log to the action. One that started
+    /// working again in the meantime is left alone.
+    pub(crate) fn end_inactive_session(
+        &self,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<(), CoreError> {
+        let admission = self.sessions.follow_up_admission(session_id)?;
+        let _admission = admission.lock()?;
+        if store::require_session(&*self.lock()?, session_id)?
+            .state
+            .is_active()
+        {
+            return Ok(());
+        }
+        self.sessions.remove_headless(session_id);
+        {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let _session = self.write_session_end(&tx, id, session_id)?;
+            tx.commit()?;
+        }
+        self.revoke_control_session(session_id);
+        self.sessions.changed(session_id);
+        Ok(())
+    }
+
+    /// Marks an inactive session ended, once, with its event.
+    fn write_session_end(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: ActionId,
+        session_id: SessionId,
+    ) -> Result<Session, CoreError> {
+        let mut session = store::require_session(tx, session_id)?;
+        if session.state.is_active() {
+            return Err(CoreError::invalid(
+                "The session is still working. Interrupt it first, then end it.",
+            ));
+        }
+        if session.ended_at.is_none() {
+            session.ended_at = Some(self.now());
+            session.updated_at = self.now();
+            store::save_session_marks(tx, &session)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(session.stream_id),
+                    None,
+                    EventPayload::SessionEnded { session_id },
+                ),
+            )?;
+        }
+        Ok(session)
     }
 
     /// Streams a session's live updates to `sink`: first what's being written
@@ -1914,11 +1925,19 @@ fn model_option(model: &Value) -> Option<ModelOption> {
     })
 }
 
-enum ApprovalConnection {
-    Claude(Arc<ClaudeProcess>),
-    Pi(Arc<PiProcess>),
-    Antigravity(Arc<Antigravity>),
-    Codex(Arc<RpcConnection>),
+fn supports_steer(provider: SessionProvider) -> bool {
+    match provider {
+        SessionProvider::ClaudeCode => ClaudeProcess::SUPPORTS_STEER,
+        SessionProvider::Pi => PiProcess::SUPPORTS_STEER,
+        SessionProvider::Antigravity => Antigravity::SUPPORTS_STEER,
+        SessionProvider::Codex => true,
+    }
+}
+
+impl ApprovalResponder for RpcConnection {
+    fn respond_approval(&self, request_id: &Value, response: &Value) -> Result<(), CoreError> {
+        Ok(self.respond(request_id, response)?)
+    }
 }
 
 /// What the agent is told about a person's answer, in its own protocol.
