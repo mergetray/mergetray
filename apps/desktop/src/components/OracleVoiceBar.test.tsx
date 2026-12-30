@@ -94,6 +94,7 @@ function Listening({
   const [files, setFiles] = useState<string[]>(initial);
   const value: OracleVoice = {
     enabled: true,
+    assistant: "Dingus",
     snapshot: {
       phase: "listening",
       problem: null,

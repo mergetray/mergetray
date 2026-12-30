@@ -18,6 +18,7 @@ pub mod design_progress;
 pub mod design_sniff;
 mod design_system;
 pub mod device;
+pub mod dingus_skins;
 pub mod environments;
 pub mod error;
 pub mod events;

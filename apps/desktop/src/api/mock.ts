@@ -1,5 +1,9 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import type { DingusPrompt } from "../bindings/DingusPrompt";
+import type { DingusSkin } from "../bindings/DingusSkin";
+import { assistantNameOf, MAX_ASSISTANT_NAME_CHARS } from "../lib/dingus/assistantName";
+import { sourceProblems } from "../lib/dingus/source";
+import { mockLeftOut, mockSkinSource } from "./mockDingusSkin";
 import type { PromptPart } from "../bindings/PromptPart";
 import defaultPersonaText from "../../../../crates/core/src/sessions/oracle/persona.md?raw";
 import limitsText from "../../../../crates/core/src/sessions/oracle/limits.md?raw";
@@ -195,6 +199,63 @@ let updateStatus: UpdateStatus = {
 };
 /** The person's own persona for Dingus, or null on the bundled default. */
 let dingusPersona: string | null = null;
+/** Dingus's saved skins, newest first, and the one in use (null for the wizard). */
+let dingusSkins: DingusSkin[] = [];
+let activeDingusSkin: string | null = null;
+
+/** The line the core adds when a skin names the assistant. */
+function activeSkinNamePart(): PromptPart[] {
+  const skin = dingusSkins.find((candidate) => candidate.id === activeDingusSkin);
+  return skin === undefined
+    ? []
+    : [
+        {
+          title: "Name",
+          source: "live",
+          text: `The person has named you ${assistantNameOf(skin)}; answer to it.`,
+        },
+      ];
+}
+
+/** Roughly the core's checks (`crates/core/src/dingus_skins.rs`); its tests are the real check. */
+function checkedMockSkin(name: string, source: string, picture: string): string {
+  const trimmed = name.trim();
+  if (trimmed === "") fail({ kind: "invalid", message: "Give the skin a name." });
+  if (/\p{Cc}/u.test(trimmed))
+    fail({ kind: "invalid", message: "A skin's name has to fit on one line." });
+  if (Array.from(trimmed).length > MAX_ASSISTANT_NAME_CHARS)
+    fail({
+      kind: "invalid",
+      message: `A skin's name can be at most ${String(MAX_ASSISTANT_NAME_CHARS)} characters.`,
+    });
+  const problems = sourceProblems(source);
+  if (problems.length > 0) fail({ kind: "invalid", message: problems.join(" ") });
+  if (!picture.startsWith("data:image/png;base64,"))
+    fail({ kind: "invalid", message: "A skin needs a picture, as a PNG data URL." });
+  return trimmed;
+}
+
+function mockSkin(id: string): DingusSkin {
+  const skin = dingusSkins.find((candidate) => candidate.id === id);
+  if (skin === undefined) fail({ kind: "not_found", message: `Dingus skin ${id} does not exist` });
+  return skin;
+}
+
+function addMockSkin(name: string, description: string, source: string, picture: string) {
+  const now = Date.now();
+  const skin: DingusSkin = {
+    id: crypto.randomUUID(),
+    name: checkedMockSkin(name, source, picture),
+    description: description.trim(),
+    source,
+    picture,
+    leftOut: mockLeftOut(source),
+    createdAt: now,
+    updatedAt: now,
+  };
+  dingusSkins = [skin, ...dingusSkins];
+  return skin;
+}
 
 /** Roughly what the core composes; the core's tests are the real check. */
 function mockDingusPrompt(): DingusPrompt {
@@ -210,6 +271,7 @@ function mockDingusPrompt(): DingusPrompt {
       source: dingusPersona === null ? "default" : "customized",
       text: dingusPersona ?? defaultText,
     },
+    ...activeSkinNamePart(),
     { title: "Hard limits", source: "fixed", text: limitsText.trim() },
     {
       title: "How they talk",
@@ -3865,6 +3927,70 @@ function execute(action: Action, notify = true): ActionOutcome {
           fail({ kind: "invalid", message: "Write a persona, or reset to the default." });
         dingusPersona = text === defaultPersonaText.trim() ? null : text;
         return { type: "dingus_persona_saved", persona: mockDingusPrompt().persona };
+      }
+      case "save_dingus_skin": {
+        if (action.skinId === null) {
+          return {
+            type: "dingus_skin_saved",
+            skin: addMockSkin(action.name, action.description, action.source, action.picture),
+          };
+        }
+        const saved: DingusSkin = {
+          ...mockSkin(action.skinId),
+          name: checkedMockSkin(action.name, action.source, action.picture),
+          description: action.description.trim(),
+          source: action.source,
+          picture: action.picture,
+          leftOut: mockLeftOut(action.source),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === saved.id ? saved : skin));
+        return { type: "dingus_skin_saved", skin: saved };
+      }
+      case "rename_dingus_skin": {
+        const current = mockSkin(action.skinId);
+        const renamed: DingusSkin = {
+          ...current,
+          name: checkedMockSkin(action.name, current.source, current.picture),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === renamed.id ? renamed : skin));
+        return { type: "dingus_skin_saved", skin: renamed };
+      }
+      case "describe_dingus_skin": {
+        const current = mockSkin(action.skinId);
+        if (Array.from(action.description.trim()).length > 10_000)
+          fail({ kind: "invalid", message: "A description can be at most 10000 characters." });
+        const described: DingusSkin = {
+          ...current,
+          description: action.description.trim(),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === described.id ? described : skin));
+        return { type: "dingus_skin_saved", skin: described };
+      }
+      case "delete_dingus_skin":
+        mockSkin(action.skinId);
+        dingusSkins = dingusSkins.filter((skin) => skin.id !== action.skinId);
+        if (activeDingusSkin === action.skinId) activeDingusSkin = null;
+        return { type: "dingus_skin_deleted", skinId: action.skinId };
+      case "use_dingus_skin":
+        if (action.skinId !== null) mockSkin(action.skinId);
+        activeDingusSkin = action.skinId;
+        return { type: "dingus_skin_chosen", skinId: action.skinId };
+      case "import_dingus_skin": {
+        const file: unknown = JSON.parse(action.contents);
+        const field = (name: string): string => {
+          const value: unknown =
+            typeof file === "object" && file !== null ? Reflect.get(file, name) : undefined;
+          return typeof value === "string" ? value : "";
+        };
+        if (field("format") !== "mergetray-dingus-skin")
+          fail({ kind: "invalid", message: "That file isn't a Dingus skin." });
+        return {
+          type: "dingus_skin_saved",
+          skin: addMockSkin(field("name"), field("description"), field("source"), field("picture")),
+        };
       }
       case "reset_dingus_persona":
         dingusPersona = null;
@@ -8732,6 +8858,57 @@ export const mockBackend: Backend = {
       isMockRemote(deviceId) ? [] : streams.filter((s) => s.origin !== "oracle").map(summarize),
     ),
   dingusPrompt: () => delay(mockDingusPrompt),
+  dingusSkins: () => delay(() => ({ skins: dingusSkins, active: activeDingusSkin })),
+  // No agent here: the preview writes a demo orb, after a moment's "thought".
+  generateDingusSkin: async (description, previous, feedback) => {
+    if (description.trim() === "" && previous === null)
+      fail({ kind: "invalid", message: "Describe the skin you want." });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const source = mockSkinSource(description, feedback);
+    return { source, problems: sourceProblems(source), leftOut: mockLeftOut(source) };
+  },
+  saveDingusSkinFile: (skinId) => {
+    const skin = mockSkin(skinId);
+    const contents = JSON.stringify(
+      {
+        format: "mergetray-dingus-skin",
+        version: 1,
+        name: skin.name,
+        description: skin.description,
+        source: skin.source,
+        picture: skin.picture,
+      },
+      null,
+      2,
+    );
+    const url = URL.createObjectURL(new Blob([contents], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${skin.name}.dingus-skin.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return Promise.resolve(true);
+  },
+  pickDingusSkinFile: () =>
+    new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".json,application/json";
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        void file.text().then(resolve, () => {
+          resolve(null);
+        });
+      };
+      input.oncancel = () => {
+        resolve(null);
+      };
+      input.click();
+    }),
   oracleStream: () => {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);

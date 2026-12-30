@@ -807,6 +807,23 @@ impl Core {
             Action::ClearOpenAiKey => self.clear_openai_key(id),
             Action::SetDingusPersona { text } => self.set_dingus_persona(id, &text),
             Action::ResetDingusPersona => self.reset_dingus_persona(id),
+            Action::SaveDingusSkin {
+                skin_id,
+                name,
+                description,
+                source,
+                picture,
+            } => self.save_dingus_skin(id, skin_id, &name, &description, &source, &picture),
+            Action::RenameDingusSkin { skin_id, name } => {
+                self.rename_dingus_skin(id, skin_id, &name)
+            }
+            Action::DescribeDingusSkin {
+                skin_id,
+                description,
+            } => self.describe_dingus_skin(id, skin_id, &description),
+            Action::DeleteDingusSkin { skin_id } => self.delete_dingus_skin(id, skin_id),
+            Action::UseDingusSkin { skin_id } => self.use_dingus_skin(id, skin_id),
+            Action::ImportDingusSkin { contents } => self.import_dingus_skin(id, &contents),
             Action::SetRemoteAccessConfig { enabled, port } => {
                 self.set_remote_access_config(id, enabled, port)
             }

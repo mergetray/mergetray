@@ -8,6 +8,7 @@ import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
 import { OracleVoiceSettings } from "./OracleVoiceSettings";
 
 vi.mock("../api/queries", () => ({
+  useAssistantName: () => "Dingus",
   useVoiceStatus: () => ({
     data: {
       key: "saved",

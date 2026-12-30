@@ -45,6 +45,9 @@ import type { VoiceEvent } from "../bindings/VoiceEvent";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { Settings } from "../bindings/Settings";
 import type { DingusPrompt } from "../bindings/DingusPrompt";
+import type { DingusSkinDraft } from "../bindings/DingusSkinDraft";
+import type { DingusSkinId } from "../bindings/DingusSkinId";
+import type { DingusSkins } from "../bindings/DingusSkins";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { TerminalEvent } from "../bindings/TerminalEvent";
 import type { TerminalId } from "../bindings/TerminalId";
@@ -188,6 +191,21 @@ export interface Backend {
   oracleStream(): Promise<StreamDetail | null>;
   /** What a new Dingus conversation would be told, part by part. Always this Mac's. */
   dingusPrompt(): Promise<DingusPrompt>;
+  /** The saved Dingus skins and the one in use. Always this Mac's. */
+  dingusSkins(): Promise<DingusSkins>;
+  /**
+   * Has the default agent write a skin from `description`, or revise `previous` as
+   * `feedback` asks. Takes minutes; saves nothing.
+   */
+  generateDingusSkin(
+    description: string,
+    previous: string | null,
+    feedback: string | null,
+  ): Promise<DingusSkinDraft>;
+  /** Writes a skin to a file the person picks. False when they cancel. */
+  saveDingusSkinFile(skinId: DingusSkinId): Promise<boolean>;
+  /** A skin file's contents, from a file the person picks, or null when they cancel. */
+  pickDingusSkinFile(): Promise<string | null>;
   streamCode(streamId: StreamId, scope: CodeScope, deviceId?: DeviceId): Promise<StreamCode | null>;
   streamDetail(streamId: StreamId, deviceId?: DeviceId): Promise<StreamDetail>;
   /** The stream's context doc versions, newest first. */

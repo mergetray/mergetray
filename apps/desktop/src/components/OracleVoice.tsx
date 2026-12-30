@@ -21,7 +21,13 @@ import {
 } from "react";
 
 import { backend } from "../api";
-import { useCheckVoiceKey, useDispatch, useLoadSession } from "../api/queries";
+import {
+  useActiveDingusSkin,
+  useAssistantName,
+  useCheckVoiceKey,
+  useDispatch,
+  useLoadSession,
+} from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionState } from "../bindings/SessionState";
 import type { OracleConfig } from "../bindings/OracleConfig";
@@ -29,6 +35,7 @@ import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
 import { defaultApproval } from "../lib/approvalPreference";
+import { reportSkinFailure, skinKey } from "../lib/dingus/skinHealth";
 import { isEditableTarget, isTypingTarget } from "../lib/keyboardTargets";
 import { useSetupTools } from "../lib/useSetupTools";
 import { playChime, primeChimes } from "../lib/voice/chimes";
@@ -53,6 +60,8 @@ const WORKING: readonly SessionState[] = ["starting", "working", "waiting_for_ap
 
 export interface OracleVoice {
   enabled: boolean;
+  /** The assistant's name, for the voice bar's words. */
+  assistant: string;
   snapshot: VoiceSnapshot;
   conversation: VoiceConversation;
   start: () => void;
@@ -256,9 +265,11 @@ export function OracleVoiceProvider({
     if (id !== null) setStarted((current) => (current === id ? current : null));
   }, []);
 
+  const assistant = useAssistantName();
   const value = useMemo<OracleVoice>(
     () => ({
       enabled,
+      assistant,
       snapshot,
       conversation,
       start,
@@ -284,12 +295,13 @@ export function OracleVoiceProvider({
       streamId,
       setFiles,
       attaching,
+      assistant,
     ],
   );
   const active = snapshot.phase !== "off";
   const composer = useMemo<ComposerVoice | null>(
-    () => (enabled ? { onVoice: startFrom, active } : null),
-    [enabled, startFrom, active],
+    () => (enabled ? { onVoice: startFrom, active, assistant } : null),
+    [enabled, startFrom, active, assistant],
   );
 
   return (
@@ -349,7 +361,19 @@ export function OracleFabVoice() {
 export function OracleFabDingus(props: ComponentProps<typeof Dingus>) {
   const voice = useOracleVoice();
   const speaking = voice?.snapshot.phase === "speaking";
-  return <Dingus {...props} mood={speaking ? "idle" : props.mood} />;
+  // He wears the skin the person chose. One that fails gives way to the wizard,
+  // and Settings says why.
+  const skin = useActiveDingusSkin();
+  return (
+    <Dingus
+      {...props}
+      mood={speaking ? "idle" : props.mood}
+      skin={skin}
+      onSkinFailed={(detail) => {
+        if (skin !== null) reportSkinFailure(skinKey(skin), detail);
+      }}
+    />
+  );
 }
 
 const PHASE_LABEL: Record<VoicePhase, string> = {
@@ -569,7 +593,9 @@ export function OracleVoiceBar() {
   return (
     <div className="oracle-voice-notice" role="alert">
       <span className="oracle-voice-notice-text">
-        {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
+        {problem.kind === "no_key"
+          ? `Add an OpenAI API key to talk to ${voice.assistant}.`
+          : problem.message}
       </span>
       <div className="oracle-voice-notice-actions">
         {problem.kind === "no_key" && (
@@ -758,7 +784,7 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
               size="standard"
               variant="solid"
               className="oracle-voice-send"
-              label="Send to Dingus now"
+              label={`Send to ${voice.assistant} now`}
               title="Send now, without speaking"
               disabled={attachments.busy}
               onClick={() => {
@@ -782,7 +808,9 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
         size="standard"
         className="oracle-voice-mic"
         label={micAction}
-        title={focused ? `${micAction} (Space)` : `${micAction} · click Dingus to use Space`}
+        title={
+          focused ? `${micAction} (Space)` : `${micAction} · click ${voice.assistant} to use Space`
+        }
         pressed={muted}
         onClick={() => {
           conversation.toggleMute();
@@ -809,7 +837,7 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
         {dropTarget && (
           <div className="oracle-voice-dropzone" role="status">
             <ImageIcon />
-            <span>Drop to show Dingus</span>
+            <span>Drop to show {voice.assistant}</span>
           </div>
         )}
       </div>

@@ -196,7 +196,7 @@ export function SessionComposer({
               <Button
                 type="button"
                 className="composer-send composer-mic"
-                title="Talk to Dingus"
+                title={`Talk to ${voice.assistant}`}
                 variant="solid"
                 size="standard"
                 loading={voice.active}
@@ -206,7 +206,7 @@ export function SessionComposer({
                 }}
               >
                 {!voice.active && <MicrophoneIcon aria-hidden="true" />}
-                <span className="sr-only">Talk to Dingus</span>
+                <span className="sr-only">Talk to {voice.assistant}</span>
               </Button>
             ) : (
               <Button

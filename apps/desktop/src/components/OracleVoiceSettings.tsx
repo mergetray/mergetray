@@ -1,7 +1,7 @@
 import { useState } from "react";
 
 import { apiErrorOf, backend } from "../api";
-import { useDispatch, useVoiceStatus } from "../api/queries";
+import { useAssistantName, useDispatch, useVoiceStatus } from "../api/queries";
 import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
 import type { OracleVoicePause } from "../bindings/OracleVoicePause";
 import { playSample } from "../lib/voice/player";
@@ -65,6 +65,7 @@ export function OracleVoiceSettings({
   config: OracleVoiceConfig;
   onChange: (config: OracleVoiceConfig) => void;
 }) {
+  const assistant = useAssistantName();
   const status = useVoiceStatus();
   const save = useDispatch();
   const remove = useDispatch();
@@ -141,7 +142,7 @@ export function OracleVoiceSettings({
       {remove.isError && <ErrorNotice error={apiErrorOf(remove.error)} />}
       {status.isError && <ErrorNotice error={apiErrorOf(status.error)} />}
       <p className="text-xs text-[var(--text-muted)]">
-        Used only for Dingus's voice. Stored in your Keychain.{" "}
+        Used only for {assistant}'s voice. Stored in your Keychain.{" "}
         <Button
           variant="link"
           onClick={() => {
@@ -193,7 +194,7 @@ export function OracleVoiceSettings({
       </div>
       {config.voice !== null && voice !== null && !voices.includes(config.voice) && (
         <p className="text-xs text-[var(--text-muted)]">
-          {voiceLabel(config.voice)} is unavailable. Dingus uses {voiceLabel(voice)} until you
+          {voiceLabel(config.voice)} is unavailable. {assistant} uses {voiceLabel(voice)} until you
           choose another voice.
         </p>
       )}
@@ -232,8 +233,8 @@ export function OracleVoiceSettings({
       <p className="text-xs text-[var(--text-muted)]">{pauseSummary(config.pause)}</p>
       {sampleError !== null && <ErrorNotice error={apiErrorOf(sampleError)} />}
       <p className="text-xs text-[var(--text-muted)]">
-        Click the mic in Dingus's chat to talk to him. What you say and what he says aloud go to
-        OpenAI; nothing is recorded.
+        Click the mic in {assistant}'s chat to talk. What you say and what {assistant} says aloud go
+        to OpenAI; nothing is recorded.
       </p>
     </div>
   );
