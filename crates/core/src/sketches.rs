@@ -941,6 +941,8 @@ impl Core {
         };
         if let Some(root) = open_root {
             let folder = root.join(DRAFTS_DIR).join(&found.key);
+            // A link on the way there would take the delete out of the worktree.
+            no_links(&root, &folder)?;
             if folder.exists() {
                 std::fs::remove_dir_all(&folder)?;
             }
@@ -1115,6 +1117,15 @@ impl Core {
             if !folder.is_dir() {
                 continue;
             }
+            if let Err(error) = no_links(&root, &folder) {
+                tracing::warn!(sketch = %sketch.id, %error, "didn't save a sketch back");
+                continue;
+            }
+            // An editor or agent may have added or taken out drafts: the route's list follows,
+            // whether or not anything is new to save.
+            if let Err(error) = write_index(&root) {
+                tracing::warn!(sketch = %sketch.id, %error, "couldn't list a sketch's drafts");
+            }
             let home = self.sketch_home(sketch.repository_id, sketch.id);
             let files = snapshot(&folder)?;
             if home.is_dir() && snapshot(&home)? == files {
@@ -1168,9 +1179,11 @@ impl Core {
             if !folder.is_dir() {
                 continue;
             }
-            let saved = snapshot(&folder).and_then(|files| {
-                restore(&self.sketch_home(sketch.repository_id, sketch.id), &files)
-            });
+            let saved = no_links(&root, &folder)
+                .and_then(|()| snapshot(&folder))
+                .and_then(|files| {
+                    restore(&self.sketch_home(sketch.repository_id, sketch.id), &files)
+                });
             match saved {
                 Ok(()) => {}
                 Err(error) if force => {

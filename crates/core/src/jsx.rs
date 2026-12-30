@@ -455,25 +455,50 @@ fn jsx_text_value(raw: &str) -> String {
     decode_entities(&kept.join(" "))
 }
 
+/// The entities a string attribute's text is read with, `&amp;` last.
+const ENTITIES: [(&str, &str); 9] = [
+    ("&lt;", "<"),
+    ("&gt;", ">"),
+    ("&quot;", "\""),
+    ("&apos;", "'"),
+    ("&#39;", "'"),
+    ("&nbsp;", "\u{a0}"),
+    ("&#123;", "{"),
+    ("&#125;", "}"),
+    ("&amp;", "&"),
+];
+
 fn decode_entities(text: &str) -> String {
     if !text.contains('&') {
         return text.to_owned();
     }
-    [
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&apos;", "'"),
-        ("&#39;", "'"),
-        ("&nbsp;", "\u{a0}"),
-        ("&#123;", "{"),
-        ("&#125;", "}"),
-        ("&amp;", "&"),
-    ]
-    .iter()
-    .fold(text.to_owned(), |text, (entity, letter)| {
-        text.replace(entity, letter)
-    })
+    ENTITIES
+        .iter()
+        .fold(text.to_owned(), |text, (entity, letter)| {
+            text.replace(entity, letter)
+        })
+}
+
+/// Text to write between an attribute's `quote`s that reads back as itself:
+/// the quote is written as an entity, and so is an `&` that would start one.
+/// Any other `&` stays, so a class like `[&>*]:p-2` is still in the file as
+/// Tailwind reads it.
+pub(crate) fn attr_value(text: &str, quote: u8) -> String {
+    let mut written = String::with_capacity(text.len());
+    for (at, letter) in text.char_indices() {
+        match letter {
+            '"' if quote == b'"' => written.push_str("&quot;"),
+            '\'' if quote == b'\'' => written.push_str("&apos;"),
+            '&' if ENTITIES
+                .iter()
+                .any(|(entity, _)| text.get(at..).is_some_and(|rest| rest.starts_with(entity))) =>
+            {
+                written.push_str("&amp;");
+            }
+            _ => written.push(letter),
+        }
+    }
+    written
 }
 
 /// Text as JSX children: plain when it reads back the same, else a string.

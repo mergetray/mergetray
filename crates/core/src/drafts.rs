@@ -565,17 +565,38 @@ fn changed_classes(now: &[String], add: &[String], remove: &[String]) -> Vec<Str
 }
 
 /// Sets a string attribute, adding it after the others when it's not there.
+/// The value is written so it reads back as itself, inside its quotes.
 fn set_attr(source: &str, element: &Element, name: &str, value: &str) -> String {
     let mut next = source.to_owned();
     match element.attr(name) {
         Some(Attr {
             value: Some(Value::Text { inner, .. }),
             ..
-        }) => next.replace_range(inner.clone(), value),
-        Some(attr) => next.replace_range(attr.range.clone(), &format!("{name}=\"{value}\"")),
-        None => next.insert_str(attrs_end(element), &format!(" {name}=\"{value}\"")),
+        }) => {
+            let quote = quote_of(source, inner);
+            next.replace_range(inner.clone(), &jsx::attr_value(value, quote));
+        }
+        Some(attr) => next.replace_range(
+            attr.range.clone(),
+            &format!("{name}=\"{}\"", jsx::attr_value(value, b'"')),
+        ),
+        None => next.insert_str(
+            attrs_end(element),
+            &format!(" {name}=\"{}\"", jsx::attr_value(value, b'"')),
+        ),
     }
     next
+}
+
+/// The quote a string attribute's text (`inner`) is written between.
+fn quote_of(source: &str, inner: &std::ops::Range<usize>) -> u8 {
+    inner
+        .start
+        .checked_sub(1)
+        .and_then(|at| source.as_bytes().get(at))
+        .copied()
+        .filter(|quote| *quote == b'\'')
+        .unwrap_or(b'"')
 }
 
 fn set_classes(source: &str, element: &Element, classes: &[String]) -> String {
@@ -1338,27 +1359,33 @@ fn fresh_copy(folder: &mut Folder, source: &str) -> Result<(String, String, Need
         .get(element.start..element.end)
         .unwrap_or_default()
         .to_owned();
-    // Each element gets a new id where its old one was, the root first.
-    let mut fresh = std::collections::HashSet::new();
-    let mut root = None;
-    loop {
-        let element = jsx::parse_element(&text, 0).map_err(refused)?;
-        let Some(stale) = first_stale(&element, &fresh) else {
-            break;
-        };
-        if let Some(Value::Expression(_)) = stale
+    // Each element gets a new id where its old one was, the root first. Every
+    // element is given one once, whatever id it had: an old one can be a new one's.
+    let element = jsx::parse_element(&text, 0).map_err(refused)?;
+    let mut elements = Vec::new();
+    every_element(&element, &mut elements);
+    let mut given = Vec::new();
+    for each in elements {
+        if let Some(Value::Expression(_)) = each
             .attr("data-mt-node")
             .and_then(|attr| attr.value.as_ref())
         {
             return Err(refused("an id is code".to_owned()));
         }
-        let id = folder.new_id();
-        put_id(&mut text, stale, &id);
-        let _root = root.get_or_insert_with(|| id.clone());
-        let _new = fresh.insert(id);
+        given.push((each, folder.new_id()));
     }
-    let id = root.ok_or_else(|| refused("it has no element".to_owned()))?;
-    Ok((renamed(folder, &text).map_err(refused)?, id, needs))
+    let id = given
+        .first()
+        .map(|(_, id)| id.clone())
+        .ok_or_else(|| refused("it has no element".to_owned()))?;
+    // From the end, so the places before each one still hold.
+    for (each, new) in given.iter().rev() {
+        put_id(&mut text, each, new);
+    }
+    let text = renamed(folder, &text).map_err(refused)?;
+    // What's saved is what was checked: the final markup is plain too.
+    let _checked = jsx::plain(&text, &|name| imports.contains_key(name)).map_err(refused)?;
+    Ok((text, id, needs))
 }
 
 /// "Rectangle 2" as ("Rectangle", 2).
@@ -1393,7 +1420,8 @@ fn renamed(folder: &Folder, text: &str) -> Result<String, String> {
         .map(|(range, base)| {
             let most = highest.entry(base.clone()).or_default();
             *most = most.saturating_add(1);
-            (range, format!("{base} {most}"))
+            let quote = quote_of(text, &range);
+            (range, jsx::attr_value(&format!("{base} {most}"), quote))
         })
         .collect();
     // From the end, so the ranges before each one still hold.
@@ -1419,21 +1447,14 @@ fn numbered_names(element: &Element, into: &mut Vec<(std::ops::Range<usize>, Str
     }
 }
 
-/// The first element, here or inside, without one of the new ids.
-fn first_stale<'a>(
-    element: &'a Element,
-    fresh: &std::collections::HashSet<String>,
-) -> Option<&'a Element> {
-    if !element.name.is_empty()
-        && !element
-            .text_attr("data-mt-node")
-            .is_some_and(|id| fresh.contains(id))
-    {
-        return Some(element);
+/// Every element, here and inside, in the order they're written.
+fn every_element<'a>(element: &'a Element, into: &mut Vec<&'a Element>) {
+    if !element.name.is_empty() {
+        into.push(element);
     }
-    element
-        .elements()
-        .find_map(|child| first_stale(child, fresh))
+    for child in element.elements() {
+        every_element(child, into);
+    }
 }
 
 fn count_unstamped(element: &Element) -> u32 {
@@ -1894,11 +1915,17 @@ fn clean_folder(folder: &str) -> Result<String, CoreError> {
 fn add_import(source: &str, import: &str) -> String {
     let mut lines_end = 0;
     let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        offset += line.len();
-        if line.starts_with("import ") {
+    while let Some(rest) = source.get(offset..).filter(|rest| !rest.is_empty()) {
+        let line_len = rest.find('\n').map_or(rest.len(), |at| at + 1);
+        let line = rest.get(..line_len).unwrap_or(rest);
+        if line.starts_with("import ") || line.starts_with("import{") {
+            // The statement runs to the end of the line its module's quote closes on.
+            let statement_len = import_len(rest).unwrap_or(line_len);
+            offset += statement_len;
             lines_end = offset;
-        } else if !line.trim().is_empty() {
+        } else if line.trim().is_empty() {
+            offset += line_len;
+        } else {
             break;
         }
     }
@@ -1909,6 +1936,16 @@ fn add_import(source: &str, import: &str) -> String {
         next.insert_str(lines_end, import);
     }
     next
+}
+
+/// How long the import statement `rest` starts with is, through the end of
+/// the line its module's closing quote is on.
+fn import_len(rest: &str) -> Option<usize> {
+    let open = rest.find(['"', '\''])?;
+    let quote = rest.get(open..)?.chars().next()?;
+    let close = open + 1 + rest.get(open + 1..)?.find(quote)?;
+    let after = rest.get(close..)?;
+    Some(close + after.find('\n').map_or(after.len(), |at| at + 1))
 }
 
 /// Words JavaScript keeps for itself, which can't name a destructured prop.
@@ -2237,5 +2274,28 @@ mod tests {
             add_import("export x;\n", "import b;\n"),
             "import b;\n\nexport x;\n"
         );
+        // After the whole statement, however many lines it takes.
+        assert_eq!(
+            add_import(
+                "import {\n  Card,\n} from \"./card\";\n\nexport x;\n",
+                "import { Other } from \"./other\";\n"
+            ),
+            "import {\n  Card,\n} from \"./card\";\nimport { Other } from \"./other\";\n\nexport x;\n"
+        );
+    }
+
+    #[test]
+    fn attribute_text_reads_back_as_written() {
+        for text in ["a\"b", "a'b", "&quot;", "a & b", "&amp;lt;", "[&>*]:p-2"] {
+            for quote in *b"\"'" {
+                let written = jsx::attr_value(text, quote);
+                assert!(!written.contains(char::from(quote)), "{written}");
+                let source = format!("<p title={q}{written}{q} />", q = char::from(quote));
+                let element = jsx::parse_element(&source, 0).unwrap();
+                assert_eq!(element.text_attr("title"), Some(text), "{source}");
+            }
+        }
+        // Classes Tailwind reads from the file stay as they are.
+        assert_eq!(jsx::attr_value("[&>*]:p-2", b'"'), "[&>*]:p-2");
     }
 }

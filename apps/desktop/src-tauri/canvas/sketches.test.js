@@ -809,6 +809,38 @@ describe("switching sketches", () => {
     expect(document.querySelector("#board-marks .editor")).toBe(null);
   });
 
+  it("writes a change still resting to its own sketch before opening another", async () => {
+    await openA();
+    asked.length = 0;
+    // The board's color, an inspector change and a nudge, each waiting to rest.
+    helperSays({ type: "board-selected", node: null });
+    await settle();
+    canvasColor.put("#00ff00");
+    helperSays({ type: "step", changes: [{ node: "n3", name: "opacity", after: "0.3" }] });
+    helperSays({ type: "board-selected", node: "n3" });
+    await settle();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await openRow("s2");
+    await settle(350);
+    const edits = asked.filter((body) => body.ask === "edit");
+    expect(edits.map((body) => body.sketchId)).toEqual(["s1", "s1", "s1"]);
+    expect(edits.flatMap((body) => body.ops.map((op) => op.type)).sort()).toEqual(["place", "set_background", "set_classes"]);
+    // The other sketch shows its own background, not the color chosen on the first.
+    expect(ground()).toBe("");
+  });
+
+  it("opens Convert to component for a frame", async () => {
+    await openA();
+    helperSays({ type: "board-selected", node: "n1" });
+    await settle();
+    document.querySelector("#sketch-actions .buttons button").click();
+    await settle();
+    const dialog = document.querySelector("#sketch-convert [role=dialog]");
+    expect(dialog).not.toBe(null);
+    expect([...dialog.querySelectorAll("label > span")].map((label) => label.textContent)).toEqual(expect.arrayContaining(["Name", "Folder"]));
+    dialog.querySelector("button[type=button]").click();
+  });
+
   it("stays on the open sketch when another's board can't be read", async () => {
     await openA();
     boardFails = true;

@@ -1412,3 +1412,55 @@ fn a_write_or_undo_that_cant_be_saved_home_changes_nothing() {
     let _undone = undo(false).unwrap();
     assert!(!d.file("n1").exists());
 }
+
+#[test]
+fn pasted_attribute_text_stays_inside_its_attribute() {
+    let d = drawn();
+    let source = r#"<div className="w-4&quot; title={globalThis.probe()} lang=&quot;x" data-mt-node="n9" data-mt-name="Box&quot; title={globalThis.probe()} lang=&quot; 2" data-mt-kind="frame" />"#;
+    let created = d.edit(vec![paste(None, None, 0, 0, source)]).unwrap();
+    let written = d.read(&created[0]);
+    // Still the three attributes it came with, and no others.
+    assert!(
+        written.contains(r#"className="w-4&quot; title={globalThis.probe()} lang=&quot;x""#),
+        "{written}"
+    );
+    let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
+    let root = &board.drafts[0].root;
+    assert_eq!(root.name, "Box\" title={globalThis.probe()} lang=\" 1");
+    assert!(
+        root.classes
+            .iter()
+            .flatten()
+            .any(|class| class == "title={globalThis.probe()}"),
+        "{:?}",
+        root.classes
+    );
+}
+
+#[test]
+fn every_pasted_element_gets_an_id_of_its_own() {
+    let d = drawn();
+    // Its child's old id is the one the root is given.
+    let created = d
+        .edit(vec![paste(
+            None,
+            None,
+            0,
+            0,
+            r#"<div data-mt-node="n3" data-mt-kind="frame"><p data-mt-node="n1" data-mt-kind="text">Hi</p></div>"#,
+        )])
+        .unwrap();
+    assert_eq!(created, ["n1"]);
+    let written = d.read("n1");
+    assert_eq!(
+        written.matches("data-mt-node=\"n1\"").count(),
+        1,
+        "{written}"
+    );
+    assert_eq!(
+        written.matches("data-mt-node=\"n2\"").count(),
+        1,
+        "{written}"
+    );
+    assert!(!written.contains("\"n3\""), "{written}");
+}

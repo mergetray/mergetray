@@ -175,6 +175,8 @@
     element.append(...children.filter((child) => child !== null && child !== undefined));
     return element;
   };
+  /** A labelled control: the label's text above its field. */
+  const field = (label, control) => el("label", {}, el("span", { textContent: label }), control);
   document.head.append(el("style", { textContent: css }));
   const $ = (id) => document.getElementById(id);
 
@@ -488,11 +490,26 @@
     showBackground(none ? null : color);
     clearTimeout(backgroundTimer);
     // A drag in the picker writes once it rests.
-    backgroundTimer = setTimeout(async () => {
-      const chosen = backgroundWaiting;
-      await write([{ type: "set_background", color: chosen || null }]);
-      if (backgroundWaiting === chosen) backgroundWaiting = null;
-    }, 300);
+    backgroundTimer = setTimeout(writeBackground, 300);
+  }
+  async function writeBackground() {
+    clearTimeout(backgroundTimer);
+    if (backgroundWaiting === null) return null;
+    const chosen = backgroundWaiting;
+    const written = await write([{ type: "set_background", color: chosen || null }]);
+    if (backgroundWaiting === chosen) backgroundWaiting = null;
+    return written;
+  }
+  /**
+   * Changes still resting (the board's color, the inspector's, a nudge) are written now,
+   * while the sketch they were made on is the open one: a timer that fired later would
+   * write them to whichever sketch is open then.
+   */
+  function flushResting() {
+    const written = [writeBackground(), flushSteps(), writeNudge()];
+    // Started against this sketch; another one's board shows its own color.
+    backgroundWaiting = null;
+    return Promise.all(written);
   }
   /** One gesture's ops, written by the core; the page catches up on its own. */
   async function write(ops, { standIns = [] } = {}) {
@@ -684,10 +701,14 @@
         if (elsewhere && !confirm(elsewhere)) return;
         sketches = (await ask({ ask: "open", sketchId: id })).sketches;
       }
-      // Text being typed goes to its own sketch before another one opens.
+      // Text being typed, and changes still resting, go to their own sketch before another one opens.
       await finishEditing();
+      await flushResting();
       // The sketch on the board stays the one everything goes to until the other's board is read.
       const next = await ask({ ask: "board", sketchId: id });
+      // Anything made while that was read is written to this sketch too, before it changes.
+      finishEditing();
+      flushResting();
       opening += 1;
       openId = id;
       selected = [];
@@ -707,6 +728,7 @@
   function show(on) {
     if (!on) {
       finishEditing();
+      flushResting();
       opening += 1;
       openId = null;
       board = null;
@@ -866,7 +888,7 @@
   }
   function flushSteps() {
     clearTimeout(stepTimer);
-    if (!steps.size) return;
+    if (!steps.size) return null;
     const taken = steps;
     steps = new Map();
     const ops = [];
@@ -904,7 +926,7 @@
     }
     unsupported = [...refused];
     drawActions();
-    write(ops);
+    return write(ops);
   }
 
   /** The sketch's own part of the properties panel. */
@@ -1142,7 +1164,8 @@
   function writeNudge() {
     const done = nudging;
     nudging = null;
-    if (!done) return;
+    if (!done) return null;
+    clearTimeout(done.timer);
     const ops = [];
     for (const [id, [dx, dy]] of Object.entries(done.offsets)) {
       const item = byId(id);
@@ -1155,8 +1178,9 @@
         ops.push(...placeOps(item, at.x, at.y));
       }
     }
-    if (ops.length) write(ops);
-    else toPage({ type: "board-clear" });
+    if (ops.length) return write(ops);
+    toPage({ type: "board-clear" });
+    return null;
   }
   /** Along an auto layout frame, a slot earlier or later, as if dragged there: the others slide. */
   function nudgeSlot(item, parent, direction, key) {

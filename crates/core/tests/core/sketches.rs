@@ -519,3 +519,87 @@ fn a_next_app_without_tailwind_4_gets_no_route() {
     assert!(root.join(".mergetray/drafts/ideas/board.json").is_file());
     assert!(!h.core.sketch_board(stream, id).unwrap().renderable);
 }
+
+#[test]
+fn deleting_a_sketch_never_deletes_through_a_symlinked_folder() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    // The drafts folder now points out of the worktree, at a folder with an `ideas` of its own.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("ideas")).unwrap();
+    std::fs::write(outside.path().join("ideas/keep.txt"), "keep me").unwrap();
+    std::fs::remove_dir_all(root.join(".mergetray/drafts")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join(".mergetray/drafts")).unwrap();
+    let message = h
+        .dispatch(Action::DeleteSketch {
+            stream_id: stream,
+            sketch_id: id,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("symlink"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("ideas/keep.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn save_back_never_reads_through_a_symlinked_folder() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let _made = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let saved = home(&h, &fixture, id);
+    assert!(saved.join("board.json").is_file());
+    // The sketch's folder swapped for a link to an empty folder elsewhere.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::remove_dir_all(root.join(".mergetray/drafts/ideas")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join(".mergetray/drafts/ideas")).unwrap();
+    assert_eq!(h.core.save_sketches_back().unwrap(), 0);
+    assert!(saved.join("board.json").is_file());
+    // Retiring stops, saying why, rather than saving the empty folder home.
+    let message = h
+        .dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: false,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("symlink"), "{message}");
+    assert!(saved.join("board.json").is_file());
+}
+
+#[test]
+fn save_back_lists_the_drafts_an_editor_added_or_took_out() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let (_, created) = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let folder = root.join(".mergetray/drafts/ideas");
+    let index = || std::fs::read_to_string(root.join(".mergetray/drafts/index.ts")).unwrap();
+    let card = format!("./ideas/{}.draft\"", created[0]);
+    assert!(index().contains(&card), "{}", index());
+    // An editor takes the draft out and adds another, stamped, with its place on the board.
+    let draft = std::fs::read_to_string(folder.join(format!("{}.draft.tsx", created[0])))
+        .unwrap()
+        .replace(&format!("\"{}\"", created[0]), "\"n90\"");
+    std::fs::remove_file(folder.join(format!("{}.draft.tsx", created[0]))).unwrap();
+    std::fs::write(folder.join("n90.draft.tsx"), draft).unwrap();
+    let mut board: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(folder.join("board.json")).unwrap()).unwrap();
+    board["drafts"] = serde_json::json!([{ "id": "n90", "x": 0, "y": 0 }]);
+    std::fs::write(folder.join("board.json"), board.to_string()).unwrap();
+
+    assert_eq!(h.core.save_sketches_back().unwrap(), 1);
+    assert!(!index().contains(&card), "{}", index());
+    assert!(index().contains("./ideas/n90.draft\""), "{}", index());
+    // Home already matches: the list is still put right.
+    std::fs::remove_file(root.join(".mergetray/drafts/index.ts")).unwrap();
+    assert_eq!(h.core.save_sketches_back().unwrap(), 0);
+    assert!(index().contains("./ideas/n90.draft\""), "{}", index());
+}
