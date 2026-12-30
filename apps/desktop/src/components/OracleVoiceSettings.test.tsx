@@ -89,19 +89,7 @@ afterEach(() => {
 it("shows and updates the pause before sending preset", async () => {
   const onChange = vi.fn<(config: OracleVoiceConfig) => void>();
   act(() => {
-    root.render(
-      <Harness
-        initial={{
-          mode: "off",
-          provider: null,
-          model: null,
-          voice: "ballad",
-          speedPercent: 100,
-          pause: "balanced",
-        }}
-        onChange={onChange}
-      />,
-    );
+    root.render(<Harness initial={{ ...NO_VOICE, voice: "ballad" }} onChange={onChange} />);
   });
 
   const label = [...host.querySelectorAll("label")].find(
@@ -140,19 +128,7 @@ it("brings the voice section into view and focuses the key field when asked", ()
   });
   requestSettingsFocus("openai-key");
   act(() => {
-    root.render(
-      <Harness
-        initial={{
-          mode: "off",
-          provider: null,
-          model: null,
-          voice: null,
-          speedPercent: 100,
-          pause: "balanced",
-        }}
-        onChange={() => undefined}
-      />,
-    );
+    root.render(<Harness initial={NO_VOICE} onChange={() => undefined} />);
   });
   const input = host.querySelector('input[type="password"]');
   expect(input).not.toBeNull();
@@ -167,19 +143,7 @@ it("brings the voice section into view and focuses the key field when asked", ()
   root = createRoot(host);
   scrolled.mockClear();
   act(() => {
-    root.render(
-      <Harness
-        initial={{
-          mode: "off",
-          provider: null,
-          model: null,
-          voice: null,
-          speedPercent: 100,
-          pause: "balanced",
-        }}
-        onChange={() => undefined}
-      />,
-    );
+    root.render(<Harness initial={NO_VOICE} onChange={() => undefined} />);
   });
   expect(scrolled).not.toHaveBeenCalled();
 });
@@ -190,6 +154,7 @@ const NO_VOICE: OracleVoiceConfig = {
   model: null,
   voice: null,
   speedPercent: 100,
+  volumePercent: 50,
   pause: "balanced",
 };
 

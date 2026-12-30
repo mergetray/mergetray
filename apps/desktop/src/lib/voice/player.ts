@@ -5,6 +5,8 @@
 import { decodePcm, joinSamples, SPEECH_SAMPLE_RATE } from "./pcm";
 import { levelOf } from "./turnDetection";
 
+export const DEFAULT_VOICE_VOLUME = 50;
+
 /** A little slack so a line starting from idle doesn't click in. */
 const LEAD_SECONDS = 0.03;
 /**
@@ -22,6 +24,7 @@ interface ScheduledAudio {
 
 export class VoicePlayer {
   private readonly context: AudioContext;
+  private readonly volume: WaveShaperNode;
   private readonly analyser: AnalyserNode;
   private readonly samples: Float32Array<ArrayBuffer>;
   private readonly bands: Uint8Array<ArrayBuffer>;
@@ -36,7 +39,7 @@ export class VoicePlayer {
   /** Called when the last scheduled audio has played. */
   onIdle: (() => void) | null = null;
 
-  constructor() {
+  constructor(volumePercent = DEFAULT_VOICE_VOLUME) {
     this.context = new AudioContext();
     this.analyser = this.context.createAnalyser();
     // The same bands as the mic's, so his bars read like the person's.
@@ -46,7 +49,26 @@ export class VoicePlayer {
     this.analyser.maxDecibels = -30;
     this.samples = new Float32Array(this.analyser.fftSize);
     this.bands = new Uint8Array(this.analyser.frequencyBinCount);
-    this.analyser.connect(this.context.destination);
+    this.volume = this.context.createWaveShaper();
+    this.analyser.connect(this.volume);
+    this.volume.connect(this.context.destination);
+    this.setVolume(volumePercent);
+  }
+
+  setVolume(percent: number): void {
+    const gain = percent / DEFAULT_VOICE_VOLUME;
+    if (gain <= 1) {
+      this.volume.curve = gain === 1 ? null : new Float32Array([-gain, gain]);
+      return;
+    }
+    // Boost quiet speech, tapering smoothly to unity at full scale on either side.
+    const knee = gain ** 6 - 1;
+    const curve = new Float32Array(2049);
+    for (let i = 0; i < curve.length; i++) {
+      const x = (2 * i) / (curve.length - 1) - 1;
+      curve[i] = (gain * x) / (1 + knee * x ** 6) ** (1 / 6);
+    }
+    this.volume.curve = curve;
   }
 
   /**
@@ -227,8 +249,9 @@ export class VoicePlayer {
 /** Plays one voice sample to the end, for Settings. */
 export async function playSample(
   load: (onChunk: (pcm: string) => void) => Promise<void>,
+  volumePercent = DEFAULT_VOICE_VOLUME,
 ): Promise<void> {
-  const player = new VoicePlayer();
+  const player = new VoicePlayer(volumePercent);
   try {
     await player.resume();
     await load((pcm) => {

@@ -38,8 +38,11 @@ function voiceLabel(name: string) {
 const samples = new Map<string, string[]>();
 
 /** Plays `voice`'s sample, from the cache after the first time. */
-async function playVoiceSample(voice: string, speed: number): Promise<void> {
-  const key = `${voice}:${String(speed)}`;
+async function playVoiceSample(
+  voice: string,
+  { speedPercent, volumePercent }: OracleVoiceConfig,
+): Promise<void> {
+  const key = `${voice}:${String(speedPercent)}`;
   const cached = samples.get(key);
   await playSample(async (play) => {
     if (cached !== undefined) {
@@ -53,7 +56,7 @@ async function playVoiceSample(voice: string, speed: number): Promise<void> {
       play(event.pcm);
     });
     if (chunks.length > 0) samples.set(key, chunks);
-  });
+  }, volumePercent);
 }
 
 /** Voice sections on screen, so a pending focus request is dropped once none are. */
@@ -214,7 +217,7 @@ export function OracleVoiceSettings({
             if (voice === null) return;
             setSampling(voice);
             setSampleError(null);
-            void playVoiceSample(voice, config.speedPercent)
+            void playVoiceSample(voice, config)
               .catch((error: unknown) => {
                 setSampleError(error);
               })
@@ -233,6 +236,20 @@ export function OracleVoiceSettings({
           choose another voice.
         </p>
       )}
+      <Field label="Voice volume">
+        <Slider
+          label="Voice volume"
+          min={0}
+          max={100}
+          step={5}
+          value={config.volumePercent}
+          format={(volume) => `${String(volume)}%`}
+          disabled={disabled || !saved}
+          onChange={(volumePercent) => {
+            onChange({ ...config, volumePercent });
+          }}
+        />
+      </Field>
       <Field label="Speaking speed">
         <Slider
           label="Speaking speed"

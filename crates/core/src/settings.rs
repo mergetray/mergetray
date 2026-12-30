@@ -194,6 +194,7 @@ pub struct OracleVoiceConfig {
     pub model: Option<String>,
     pub voice: Option<String>,
     pub speed_percent: u8,
+    pub volume_percent: u8,
     pub pause: OracleVoicePause,
 }
 
@@ -205,6 +206,7 @@ impl Default for OracleVoiceConfig {
             model: None,
             voice: None,
             speed_percent: 100,
+            volume_percent: 50,
             pause: OracleVoicePause::Balanced,
         }
     }
@@ -502,14 +504,17 @@ fn validate_settings(settings: &Settings) -> Result<(), CoreError> {
         ));
     }
     if let Some(choice) = settings.oracle.as_ref() {
-        if choice
-            .voice
-            .as_ref()
-            .is_some_and(|voice| !(75..=150).contains(&voice.speed_percent))
-        {
-            return Err(CoreError::invalid(
-                "Choose a speaking speed between 0.75× and 1.5×.",
-            ));
+        if let Some(voice) = &choice.voice {
+            if !(75..=150).contains(&voice.speed_percent) {
+                return Err(CoreError::invalid(
+                    "Choose a speaking speed between 0.75× and 1.5×.",
+                ));
+            }
+            if voice.volume_percent > 100 {
+                return Err(CoreError::invalid(
+                    "Choose a voice volume between 0% and 100%.",
+                ));
+            }
         }
         if choice
             .model
