@@ -377,22 +377,6 @@ function GeneralSettings() {
                 Split sidebar streams into Planning and Delivery sections.
               </p>
             </div>
-            <div className="flex flex-col gap-1">
-              <Switch
-                checked={settings.alphaFeatures.includes("voice_for_dingus")}
-                onChange={(on) => {
-                  change({
-                    ...settings,
-                    alphaFeatures: toggled(settings.alphaFeatures, "voice_for_dingus", on),
-                  });
-                }}
-                label={`Voice for ${name}`}
-                disabled={busy}
-              />
-              <p className="text-[var(--text-muted)]">
-                Talk to {name} and hear the answers aloud. Set it up in the {name} tab.
-              </p>
-            </div>
           </SettingsGroup>
         </>
       )}

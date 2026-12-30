@@ -94,6 +94,7 @@ import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
 import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
+import { requestSettingsFocus } from "./lib/settingsFocus";
 import { openedView } from "./lib/openTarget";
 import type { StreamOpening } from "./components/StreamView";
 import type { AutomateTab } from "./lib/workflow/automate";
@@ -929,7 +930,8 @@ export function App() {
       <OracleOverlay
         sidebarWidth={sidebarOpen ? sidebarWidth : 0}
         onSidebarLimit={setSidebarLimit}
-        onOpenSettings={() => {
+        onAddVoiceKey={() => {
+          requestSettingsFocus("openai-key");
           navigate({ kind: "settings", tab: "dingus" });
         }}
       />

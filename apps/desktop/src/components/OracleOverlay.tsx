@@ -269,13 +269,14 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 export function OracleOverlay({
   sidebarWidth = 0,
   onSidebarLimit,
-  onOpenSettings,
+  onAddVoiceKey,
 }: {
   /** The room the sidebar would like, or 0 while it's hidden. */
   sidebarWidth?: number;
   /** Called with the widest the sidebar can be beside the dock, or at all while there's none. */
   onSidebarLimit?: (max: number) => void;
-  onOpenSettings: () => void;
+  /** Opens Settings at the OpenAI key field, for a mic click with no key. */
+  onAddVoiceKey: () => void;
 }) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
@@ -767,12 +768,7 @@ export function OracleOverlay({
   if (hidden && !leaving && !open) return docks;
 
   return (
-    <OracleVoiceProvider
-      enabled={settings.alphaFeatures.includes("voice_for_dingus")}
-      settings={settings}
-      detail={detail}
-      onOpenSettings={onOpenSettings}
-    >
+    <OracleVoiceProvider settings={settings} detail={detail} onAddKey={onAddVoiceKey}>
       {docks}
       {open && (
         <div
@@ -1065,7 +1061,7 @@ function OracleFlyout({
     setShownStarted(voiceStarted);
     setSelection({ kind: "session", id: voiceStarted });
   }
-  const voiceOn = voice?.enabled === true && voice.snapshot.phase !== "off";
+  const voiceOn = voice !== null && voice.snapshot.phase !== "off";
   // What they're saying to Dingus, as their bubble in the chat until it's sent.
   const liveWords =
     voiceOn && (voice.snapshot.phase === "hearing" || voice.snapshot.phase === "heard")

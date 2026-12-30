@@ -141,9 +141,6 @@ export const tauriBackend: Backend = {
   detachSession: (sessionId, token, deviceId) =>
     call("detach_session", deviceArgs({ sessionId, token }, deviceId)),
   voiceStatus: () => call("voice_status"),
-  voiceWarm: () => call("voice_warm"),
-  voicePrepareAck: (sessionId, words) => call("voice_prepare_ack", { sessionId, words }),
-  voiceCancelAck: () => call("voice_cancel_ack"),
   async voiceListen(onEvent) {
     const channel = new Channel<HearingEvent>();
     channel.onmessage = onEvent;

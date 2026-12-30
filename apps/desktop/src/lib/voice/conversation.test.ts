@@ -104,8 +104,6 @@ function core() {
   const commits: boolean[] = [];
   const chimes: string[] = [];
   const started: { text: string; files: string[] }[] = [];
-  const preparedAcks: { sessionId: string; words: string }[] = [];
-  let cancelledAcks = 0;
   /** Audio sent to be transcribed. */
   const heard = { count: 0 };
   let hearing: (event: HearingEvent) => void = () => undefined;
@@ -151,15 +149,6 @@ function core() {
       });
     },
     hasKey: () => Promise.resolve(true),
-    warm: () => Promise.resolve(),
-    prepareAck: (sessionId, words) => {
-      preparedAcks.push({ sessionId, words });
-      return Promise.resolve();
-    },
-    cancelAck: () => {
-      cancelledAcks++;
-      return Promise.resolve();
-    },
     primeChimes: () => undefined,
     chime: (which) => {
       chimes.push(which);
@@ -172,10 +161,6 @@ function core() {
     cancelled,
     chimes,
     started,
-    preparedAcks,
-    get cancelledAcks() {
-      return cancelledAcks;
-    },
     heard,
     commits,
     deps,
@@ -697,6 +682,107 @@ describe("chimes", () => {
     expect(dingus.chimes).toEqual(["on", "off", "on", "off", "on", "off"]);
   });
 
+  it('sounds "got it" once per turn, when what they said is heard and on its way', async () => {
+    const dingus = core();
+    await begin(dingus.deps);
+    await dingus.say("Check the payments stream.");
+    expect(dingus.actions).toHaveLength(1);
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    await dingus.release();
+    await vi.advanceTimersByTimeAsync(5000);
+    // Nothing more for the same turn, his reply included.
+    dingus.speak(0);
+    finishPlaying();
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    await dingus.say("And the docs stream.");
+    expect(dingus.chimes).toEqual(["on", "gotIt", "gotIt"]);
+  });
+
+  it('sounds "got it" for a steer, a queued message, and a new chat', async () => {
+    const steer = core();
+    const steerTalk = await begin(steer.deps, view({ working: true }));
+    await steer.say("Check checkout instead.");
+    expect(steer.actions[0]?.type).toBe("steer_session");
+    expect(steer.chimes).toEqual(["on", "gotIt"]);
+    steerTalk.stop();
+
+    const queue = core();
+    const queueTalk = await begin(queue.deps, view({ working: true, provider: "antigravity" }));
+    await queue.say("Check checkout instead.");
+    expect(queue.actions[0]?.type).toBe("steer_session");
+    expect(queue.chimes).toEqual(["on", "gotIt"]);
+    queueTalk.stop();
+
+    const fresh = core();
+    await begin(fresh.deps, null);
+    await fresh.say("Check the payments stream.");
+    expect(fresh.started).toHaveLength(1);
+    expect(fresh.chimes).toEqual(["on", "gotIt"]);
+  });
+
+  it("stays quiet for a turn that's interrupted, dropped, or never sent", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+    // "Stop" ends his turn: nothing was asked of him.
+    await dingus.say("Stop.");
+    expect(dingus.actions).toEqual([{ type: "interrupt_session", sessionId: "session" }]);
+    await dingus.release();
+    // A filler word while he works is ignored.
+    await dingus.say("Okay.");
+    // A phantom transcript of silence is dropped.
+    talk.update(view());
+    await dingus.say("Thank you.");
+    // Typing over what they were saying drops it.
+    await frames(600, LOUD);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await frames(FINISHED_SILENCE_MS, 0);
+    // So does muting.
+    await frames(2000, 0);
+    await frames(600, LOUD);
+    talk.toggleMute();
+    await frames(FINISHED_SILENCE_MS, 0);
+    expect(dingus.actions).toHaveLength(1);
+    expect(dingus.chimes).toEqual(["on"]);
+  });
+
+  it("stays quiet for a turn heard after voice ended", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check the payments stream." });
+    await frames(FINISHED_SILENCE_MS, 0);
+    talk.stop();
+    dingus.hearEvent({ type: "heard", text: "Check the payments stream." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.chimes).toEqual(["on", "off"]);
+  });
+
+  it('doesn\'t hear its own "got it"', async () => {
+    const dingus = core();
+    let ended: () => void = () => undefined;
+    const talk = await begin({
+      ...dingus.deps,
+      chime: (which) => {
+        dingus.chimes.push(which);
+        return which === "gotIt"
+          ? new Promise<void>((resolve) => {
+              ended = resolve;
+            })
+          : Promise.resolve();
+      },
+    });
+    await dingus.say("Check the payments stream.");
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    // Still playing: a loud moment now isn't them talking.
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("thinking");
+    ended();
+    await frames(CHIME_TAIL_MS + FRAME_MS, 0);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+  });
+
   it("stays quiet when the mic never came on", async () => {
     const dingus = core();
     const talk = new VoiceConversation({ ...dingus.deps, hasKey: () => Promise.resolve(false) });
@@ -1190,6 +1276,16 @@ describe("turn timing and pause detection", () => {
     expect(dingus.actions).toHaveLength(1);
   });
 
+  it("ends an unfinished turn at the longest pause", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check the payments stream and" });
+    await frames(VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].endSilenceMs + 400, 0);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    expect(dingus.commits).toEqual([true]);
+  });
+
   it("respects quick and patient pause presets", async () => {
     // Quick: sends after 1 s on a finished sentence.
     const quickCore = core();
@@ -1213,97 +1309,5 @@ describe("turn timing and pause detection", () => {
     await frames(900, 0);
     expect(patientCore.commits).toEqual([true]);
     patientTalk.stop();
-  });
-
-  it("waits to prepare an early reaction until the turn is nearly ready to end", async () => {
-    const dingus = core();
-    const prepared: string[] = [];
-    const cancelledAck: number[] = [];
-    const talk = await begin({
-      ...dingus.deps,
-      prepareAck: (_sessionId, words) => {
-        prepared.push(words);
-        return Promise.resolve();
-      },
-      cancelAck: () => {
-        cancelledAck.push(1);
-        return Promise.resolve();
-      },
-    });
-
-    // Mid-thought pause on unfinished words does not fire an early reaction at 2 s.
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Check the payments stream and" });
-    await frames(2000, 0);
-    expect(prepared).toEqual([]);
-
-    // Resume, finish sentence, pause 1 s (past the 800 ms lead threshold), then resume again.
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Check the payments stream." });
-    await frames(1000, 0);
-    expect(prepared).toEqual(["Check the payments stream."]);
-    expect(talk.getSnapshot().phase).toBe("hearing");
-
-    // Resuming before the turn ends cancels the early reaction.
-    await frames(200, LOUD);
-    expect(cancelledAck).toHaveLength(1);
-  });
-
-  it("keeps the prepared early reaction when an unfinished turn ends at endSilenceMs", async () => {
-    const dingus = core();
-    const prepared: string[] = [];
-    const cancelledAck: number[] = [];
-    const talk = await begin({
-      ...dingus.deps,
-      prepareAck: (_sessionId, words) => {
-        prepared.push(words);
-        return Promise.resolve();
-      },
-      cancelAck: () => {
-        cancelledAck.push(1);
-        return Promise.resolve();
-      },
-    });
-
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Check the payments stream and" });
-    await frames(VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].endSilenceMs + 400, 0);
-
-    expect(talk.getSnapshot().phase).toBe("heard");
-    expect(dingus.commits).toEqual([true]);
-    expect(prepared).toEqual(["Check the payments stream and"]);
-    expect(cancelledAck).toEqual([]);
-  });
-});
-
-describe("early quick reaction", () => {
-  it("passes the active session id with the live words on a brief pause", async () => {
-    const dingus = core();
-    await begin(dingus.deps, view({ id: "session-42" }));
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Yeah, go ahead." });
-    await frames(1000, 0);
-    expect(dingus.preparedAcks).toEqual([{ sessionId: "session-42", words: "Yeah, go ahead." }]);
-  });
-
-  it("does not prepare an early reaction when no session exists yet", async () => {
-    const dingus = core();
-    await begin(dingus.deps, null);
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Check payments." });
-    await frames(1000, 0);
-    expect(dingus.preparedAcks).toEqual([]);
-  });
-
-  it("drops an early reaction if the active session changes during the pause", async () => {
-    const dingus = core();
-    const talk = await begin(dingus.deps, view({ id: "session-1" }));
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Yeah, go ahead." });
-    await frames(1000, 0);
-    expect(dingus.preparedAcks).toHaveLength(1);
-    const before = dingus.cancelledAcks;
-    talk.update(view({ id: "session-2" }));
-    expect(dingus.cancelledAcks).toBe(before + 1);
   });
 });

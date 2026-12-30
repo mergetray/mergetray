@@ -17,6 +17,7 @@ mod db;
 pub mod design_progress;
 pub mod design_sniff;
 mod design_system;
+pub mod design_tokens;
 pub mod device;
 pub mod dingus_skins;
 pub mod environments;

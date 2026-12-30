@@ -1099,40 +1099,6 @@ pub(crate) async fn voice_status(core: State<'_, SharedCore>) -> Result<VoiceSta
     blocking(&core, Core::voice_status).await
 }
 
-/// The mic just came on: open the connection to OpenAI ahead of the first reply.
-#[tauri::command]
-pub(crate) async fn voice_warm(core: State<'_, SharedCore>) -> Result<(), ApiError> {
-    blocking(&core, |core| {
-        core.warm_voice();
-        Ok(())
-    })
-    .await
-}
-
-/// They paused at the end of a turn: start Dingus's quick reaction on their live words.
-#[tauri::command]
-pub(crate) async fn voice_prepare_ack(
-    core: State<'_, SharedCore>,
-    session_id: SessionId,
-    words: String,
-) -> Result<(), ApiError> {
-    blocking(&core, move |core| {
-        core.prepare_ack(session_id, &words);
-        Ok(())
-    })
-    .await
-}
-
-/// They went on talking: the early reaction no longer fits.
-#[tauri::command]
-pub(crate) async fn voice_cancel_ack(core: State<'_, SharedCore>) -> Result<(), ApiError> {
-    blocking(&core, |core| {
-        core.cancel_ack();
-        Ok(())
-    })
-    .await
-}
-
 /// Starts hearing one turn; its words come over the channel. Returns a token.
 #[tauri::command]
 pub(crate) async fn voice_listen(

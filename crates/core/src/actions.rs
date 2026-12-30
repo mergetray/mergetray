@@ -763,6 +763,16 @@ pub enum Action {
         #[ts(optional = nullable)]
         provider: Option<SessionProvider>,
     },
+    /// Start an agent session that adds the design tokens a person approved
+    /// to the stream's repository's own theme (Tailwind `@theme` or config,
+    /// or CSS variables), light and dark, without changing any usage.
+    AddDesignTokens {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        tokens: Vec<crate::design_tokens::ApprovedToken>,
+    },
     /// Save what preview setup found for the stream's repository: the
     /// command that serves it, or why it can't be served.
     SavePreviewSetup {
@@ -1605,6 +1615,7 @@ impl Action {
             | Self::SetUpPreview { .. }
             | Self::DetectDesignSystem { .. }
             | Self::CreateDesignSystem { .. }
+            | Self::AddDesignTokens { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }

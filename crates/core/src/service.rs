@@ -1241,6 +1241,11 @@ impl Core {
                 stream_id,
                 provider,
             } => self.create_design_system(id, stream_id, provider),
+            Action::AddDesignTokens {
+                stream_id,
+                provider,
+                tokens,
+            } => self.add_design_tokens(id, stream_id, provider, &tokens),
             Action::SavePreviewSetup { stream_id, setup } => match approval_tx {
                 Some(tx) => self.save_preview_setup_in_tx(tx, id, stream_id, &setup),
                 None => self.save_preview_setup(id, stream_id, &setup),
@@ -1267,12 +1272,9 @@ impl Core {
                 }
                 if spoken {
                     self.require_spoken_to_dingus(actor, stream_id)?;
-                    // A new chat has no reaction (nobody's listening to it yet), so an
-                    // early one mustn't wait around for a later turn.
-                    self.cancel_ack();
                 }
                 let sent = if spoken {
-                    crate::voice::note::wrap(&prompt, None)
+                    crate::voice::note::wrap(&prompt)
                 } else {
                     prompt.clone()
                 };
