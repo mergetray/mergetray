@@ -831,9 +831,10 @@ impl SessionRuntime {
 
     /// Before a finished agent message of a spoken turn is kept: its spoken
     /// line opens the text without its tags, and whatever wasn't said while
-    /// streaming is said now. A short plain reply is read in full; one with a
-    /// table, list, or code only has its spoken line said (or, without one,
-    /// its first sentences).
+    /// streaming is said now. A short plain reply is read in full; when details
+    /// are left on screen (a table, list, code, or a long reply), only the
+    /// spoken line (or first sentences) is read, followed by a brief audible
+    /// cue.
     pub(super) fn voice_item(&self, session_id: SessionId, record: &mut SessionItemRecord) {
         let super::SessionItem::AgentMessage { text, .. } = &mut record.item else {
             return;
@@ -858,19 +859,7 @@ impl SessionRuntime {
         if reported_again {
             return;
         }
-        let mut say = Vec::new();
-        if !line_said && let Some(line) = &line {
-            say.push(line.clone());
-        }
-        let reworded = line
-            .as_deref()
-            .is_some_and(|line| crate::voice::spoken::restates(line, &rest));
-        match crate::voice::spoken::readable(&rest) {
-            Some(_) if reworded => {}
-            Some(all) => say.push(all),
-            None if line.is_none() => say.extend(crate::voice::spoken::fallback(&rest)),
-            None => {}
-        }
+        let say = crate::voice::spoken::remaining_speech(line.as_deref(), line_said, &rest);
         for line in say {
             self.send(
                 session_id,

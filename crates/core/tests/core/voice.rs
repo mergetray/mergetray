@@ -15,6 +15,7 @@ use mergetray_core::sessions::{
     SessionState,
 };
 use mergetray_core::voice::provider::{Heard, Hearing, VoiceProvider};
+use mergetray_core::voice::spoken::MORE_DETAIL_CUE;
 use mergetray_core::voice::{HearingEvent, VoiceEvent, VoiceKey};
 
 use super::sessions::first_turn_params;
@@ -431,14 +432,17 @@ fn an_empty_reply_says_and_shows_nothing() {
 }
 
 #[test]
-fn a_reply_full_of_data_only_has_its_spoken_line_read() {
-    let h = harness();
+fn a_reply_with_details_left_on_screen_ends_with_an_audible_cue() {
+    let (h, _voice) = voiced();
+    save_key(&h);
     let oracle = h.oracle();
     let session = h
         .start_with(oracle, SessionProvider::Codex, "reply ready", false)
         .unwrap();
     let _first = h.after_turns(session.id, 1);
     let (token, events) = h.watch(session.id);
+    let (voice_token, voice_events) = listen(&h, session.id);
+
     h.tell(
         session.id,
         "speak Two streams need you. | Ready:\n- Payments\n- Docs",
@@ -446,11 +450,53 @@ fn a_reply_full_of_data_only_has_its_spoken_line_read() {
     )
     .unwrap();
     let detail = h.after_turns(session.id, 2);
-    h.core.detach_session(session.id, token).unwrap();
-    assert_eq!(speech(&events.lock().unwrap()), ["Two streams need you."]);
+    wait_for_lines(&voice_events, 2);
+    assert_eq!(
+        speech(&events.lock().unwrap()),
+        ["Two streams need you.", MORE_DETAIL_CUE]
+    );
+    assert_eq!(
+        heard(&voice_events.lock().unwrap()),
+        ["Two streams need you.", MORE_DETAIL_CUE]
+    );
+    // The cue is spoken only; the chat keeps just the reply.
     assert_eq!(
         agent_messages(&detail).last().map(String::as_str),
         Some("Two streams need you.\n\nReady:\n- Payments\n- Docs")
+    );
+
+    // A long untagged reply reads its opening sentences, then cues the listener.
+    let long_reply = format!(
+        "Payments is ready. Docs needs review. {}",
+        "More detail here. ".repeat(40).trim_end()
+    );
+    h.tell(session.id, &format!("reply {long_reply}"), true)
+        .unwrap();
+    let detail = h.after_turns(session.id, 3);
+    wait_for_lines(&voice_events, 4);
+    h.core.detach_voice(session.id, voice_token).unwrap();
+    h.core.detach_session(session.id, token).unwrap();
+    assert_eq!(
+        speech(&events.lock().unwrap()),
+        [
+            "Two streams need you.",
+            MORE_DETAIL_CUE,
+            "Payments is ready. Docs needs review.",
+            MORE_DETAIL_CUE,
+        ]
+    );
+    assert_eq!(
+        heard(&voice_events.lock().unwrap()),
+        [
+            "Two streams need you.",
+            MORE_DETAIL_CUE,
+            "Payments is ready. Docs needs review.",
+            MORE_DETAIL_CUE,
+        ]
+    );
+    assert_eq!(
+        agent_messages(&detail).last().map(String::as_str),
+        Some(long_reply.as_str())
     );
 }
 
