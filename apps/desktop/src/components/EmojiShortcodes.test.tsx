@@ -86,6 +86,31 @@ it("turns a typed shortcode into its emoji in a text input", () => {
   expect(input.value).toBe("🚀");
 });
 
+it("replaces only the shortcode through an undoable edit when the browser has one", () => {
+  act(() => {
+    root.render(<Area />);
+  });
+  const area = textArea();
+  type(area, "ship it :100");
+  const edits: { command: string; value: string; selected: string }[] = [];
+  const execCommand = (command: string, _ui: boolean, value: string): boolean => {
+    const { selectionStart, selectionEnd } = area;
+    edits.push({ command, value, selected: area.value.slice(selectionStart, selectionEnd) });
+    area.setRangeText(value, selectionStart, selectionEnd, "end");
+    area.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: command }));
+    return true;
+  };
+  Object.defineProperty(document, "execCommand", { configurable: true, value: execCommand });
+  try {
+    type(area, ":");
+  } finally {
+    Reflect.deleteProperty(document, "execCommand");
+  }
+  expect(edits).toEqual([{ command: "insertText", value: "💯", selected: ":100:" }]);
+  expect(area.value).toBe("ship it 💯");
+  expect(area.selectionStart).toBe("ship it 💯".length);
+});
+
 it("leaves pasted shortcodes alone", () => {
   act(() => {
     root.render(<Area />);
