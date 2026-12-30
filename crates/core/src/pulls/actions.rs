@@ -968,6 +968,17 @@ impl Core {
             .cloned())
     }
 
+    /// Snapshot of remembered pushes, for callers that read them before taking the database lock.
+    pub(crate) fn recorded_pushes(
+        &self,
+    ) -> Result<HashMap<StreamId, super::PushedHead>, CoreError> {
+        Ok(self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .clone())
+    }
+
     /// Whether GitHub reports the last push here, as `snapshot`, before
     /// queuing the checks it should run.
     pub(crate) fn awaiting_checks(
