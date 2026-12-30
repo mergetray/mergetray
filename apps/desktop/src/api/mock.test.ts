@@ -133,3 +133,37 @@ it("records a steer with its attached files, as the core does", async () => {
     promptText("Look", ["/a.png"]),
   );
 });
+
+it("pins and unpins a stream in the mock backend and records events without duplicates", async () => {
+  const id = await createStream("Pin me", "delivery");
+  const pinned = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: true,
+  });
+  if (pinned.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(pinned.stream.pinnedAt).not.toBeNull();
+
+  // Pinning again is a no-op and preserves pinnedAt.
+  const again = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: true,
+  });
+  if (again.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(again.stream.pinnedAt).toBe(pinned.stream.pinnedAt);
+
+  const unpinned = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: false,
+  });
+  if (unpinned.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(unpinned.stream.pinnedAt).toBeNull();
+
+  const detail = await mockBackend.streamDetail(id);
+  expect(detail.summary.stream.pinnedAt).toBeNull();
+  expect(
+    detail.events.filter(({ payload }) => payload.type === "stream_pinned_changed"),
+  ).toMatchObject([{ payload: { pinned: false } }, { payload: { pinned: true } }]);
+});

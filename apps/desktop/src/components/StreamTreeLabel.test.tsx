@@ -38,7 +38,12 @@ async function baseSummary(): Promise<StreamSummary> {
 
 function mount(
   summary: StreamSummary,
-  props?: { deviceLabel?: string | null; offlineDevice?: string | null; showNextAction?: boolean },
+  props?: {
+    deviceLabel?: string | null;
+    offlineDevice?: string | null;
+    showNextAction?: boolean;
+    showPin?: boolean;
+  },
 ): HTMLElement {
   const host = document.createElement("div");
   document.body.append(host);
@@ -48,6 +53,7 @@ function mount(
       <StreamTreeLabel
         summary={summary}
         showNextAction={props?.showNextAction ?? true}
+        {...(props?.showPin === undefined ? {} : { showPin: props.showPin })}
         {...(props?.deviceLabel === undefined ? {} : { deviceLabel: props.deviceLabel })}
         {...(props?.offlineDevice === undefined ? {} : { offlineDevice: props.offlineDevice })}
         onClick={() => undefined}
@@ -197,4 +203,17 @@ it("renders offline streams with '<device> is offline' and suppresses live statu
   expect(host.querySelector(".tree-offline")?.textContent).toBe("Studio is offline");
   expect(host.querySelector(".tree-dot .status-dot-pulse")).toBeNull();
   expect(host.querySelector(".tree-dot .status-spinner")).toBeNull();
+});
+
+it("shows a pin indicator on pinned streams unless suppressed by the Pinned section", async () => {
+  const summary = await baseSummary();
+  const unpinnedHost = mount(summary);
+  expect(unpinnedHost.querySelector(".tree-pin")).toBeNull();
+
+  const pinned = { ...summary, stream: { ...summary.stream, pinnedAt: 1000 } };
+  const pinnedHost = mount(pinned);
+  expect(pinnedHost.querySelector(".tree-pin")).not.toBeNull();
+
+  const suppressedHost = mount(pinned, { showPin: false });
+  expect(suppressedHost.querySelector(".tree-pin")).toBeNull();
 });

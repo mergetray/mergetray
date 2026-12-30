@@ -364,6 +364,11 @@ impl Action {
                 denial: "Only a person can change a stream's workflow.",
                 ..HUMAN
             },
+            Action::SetStreamPinned { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can pin or unpin a stream.",
+                ..HUMAN
+            },
             Action::SetAttention { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::StreamTree(*stream_id),

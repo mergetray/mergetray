@@ -44,6 +44,7 @@ mod notifications;
 mod observation;
 mod oracle;
 mod page_styles;
+mod pinned;
 mod planning;
 mod pr_streams;
 mod prepare_pull_request;

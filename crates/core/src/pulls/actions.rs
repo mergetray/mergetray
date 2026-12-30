@@ -2787,6 +2787,7 @@ fn tracked_stream(
         note: None,
         work_type: None,
         kind: crate::domain::StreamKind::Delivery,
+        pinned_at: None,
         device_id: Some(device_id),
         created_at: now,
         updated_at: now,

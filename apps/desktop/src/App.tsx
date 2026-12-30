@@ -99,8 +99,10 @@ import { openedView } from "./lib/openTarget";
 import type { StreamOpening } from "./components/StreamView";
 import type { AutomateTab } from "./lib/workflow/automate";
 import {
+  activeAttentionGroups,
   buildForest,
   buildAttentionGroups,
+  buildSidebarAttentionGroups,
   neighborsOf,
   sidebarOrder,
   nextMove,
@@ -360,7 +362,9 @@ export function App() {
     const options = { includeInactive: false };
     return sidebarOrder(
       grouping === "attention"
-        ? buildAttentionGroups(summaries, isNew)
+        ? activeAttentionGroups(
+            buildSidebarAttentionGroups(summaries, buildAttentionGroups(summaries, isNew)),
+          )
         : buildForest(summaries, allRepositories, options),
     );
   };

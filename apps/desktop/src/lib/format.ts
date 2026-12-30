@@ -126,6 +126,7 @@ const ACTION_LABELS: Record<string, string> = {
   set_note: "Set the note",
   set_work_type: "Changed the label",
   set_stream_kind: "Changed the type",
+  set_stream_pinned: "Changed pin",
   add_context_image: "Added a context image",
   upload_context_image: "Uploaded a context image",
   upload_stream_file: "Uploaded a file attachment",

@@ -579,6 +579,11 @@ pub enum Action {
         stream_id: StreamId,
         kind: crate::domain::StreamKind,
     },
+    /// Pin or unpin the stream at the top of the sidebar.
+    SetStreamPinned {
+        stream_id: StreamId,
+        pinned: bool,
+    },
     /// Link another external source to an existing stream, such as a second
     /// issue that will be solved in the same pull request. The first issue a
     /// person links moves a stream that hasn't started work to the issue's
@@ -1538,6 +1543,7 @@ impl Action {
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
             | Self::SetStreamKind { .. }
+            | Self::SetStreamPinned { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
@@ -1783,6 +1789,9 @@ pub enum ActionOutcome {
     StreamKindSet {
         stream: Stream,
     },
+    StreamPinnedSet {
+        stream: Stream,
+    },
     /// The context doc's text or its waiting proposals changed.
     ContextChanged {
         stream: Stream,
@@ -1981,6 +1990,7 @@ impl ActionOutcome {
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
             | Self::StreamKindSet { stream }
+            | Self::StreamPinnedSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -2101,6 +2111,7 @@ impl ActionOutcome {
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
             | Self::StreamKindSet { .. }
+            | Self::StreamPinnedSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }

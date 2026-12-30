@@ -2691,6 +2691,7 @@ function seedTheirPullRequest(
     note: null,
     workType: null,
     kind: "delivery",
+    pinnedAt: null,
     deviceId: deviceIdentity.id,
     createdAt: now,
     updatedAt: now,
@@ -4200,6 +4201,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             (action.parentId !== null && findStream(action.parentId).kind === "issue")
               ? "delivery"
               : "issue"),
+          pinnedAt: null,
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -4259,6 +4261,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           note: null,
           workType: null,
           kind: "delivery",
+          pinnedAt: null,
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -4612,6 +4615,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           (streamWorkflows.get(stream.id)?.stage ?? "planning") !== "planning" ||
           stream.intent.trim() !== "" ||
           stream.note !== null ||
+          stream.pinnedAt !== null ||
           links.some((l) => l.streamId === stream.id) ||
           streams.some((s) => s.parentId === stream.id);
         if (touched)
@@ -4670,6 +4674,16 @@ function execute(action: Action, notify = true): ActionOutcome {
         stream.updatedAt = now;
         emit(actionId, stream, { type: "stream_kind_changed", from, to: action.kind }, now);
         return { type: "stream_kind_set", stream: { ...stream } };
+      }
+      case "set_stream_pinned": {
+        const stream = findStream(action.streamId);
+        if ((stream.pinnedAt !== null) === action.pinned) {
+          return { type: "stream_pinned_set", stream: { ...stream } };
+        }
+        stream.pinnedAt = action.pinned ? now : null;
+        stream.updatedAt = now;
+        emit(actionId, stream, { type: "stream_pinned_changed", pinned: action.pinned }, now);
+        return { type: "stream_pinned_set", stream: { ...stream } };
       }
       case "link_source": {
         const stream = findStream(action.streamId);

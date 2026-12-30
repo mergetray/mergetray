@@ -44,14 +44,12 @@ import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { offlineDeviceName, remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import {
-  buildTeamGroup,
-  buildSnoozedGroup,
+  buildSidebarAttentionGroups,
   buildForest,
   groupsInStage,
   inStage,
   stageOf,
   stageToReveal,
-  withStreams,
   needsAttention,
   stageClosure,
   toggleStageState,
@@ -238,10 +236,24 @@ export function Sidebar(props: SidebarProps) {
     () => (byAttention ? placeAttentionGroups(streams, attentionGroups, viewed.placement) : []),
     [byAttention, streams, attentionGroups, viewed.placement],
   );
+  const pinnedIds = useMemo(
+    () =>
+      new Set(
+        streams
+          .filter(
+            (s) =>
+              s.stream.pinnedAt !== null &&
+              s.status.lifecycle.state === "open" &&
+              s.status.snooze.effective === null,
+          )
+          .map((s) => s.stream.id),
+      ),
+    [streams],
+  );
   const flatGroups = useMemo(() => {
     if (splitByPhase) return [];
     const groups = byAttention
-      ? withStreams([...placed, buildTeamGroup(streams), buildSnoozedGroup(streams)])
+      ? buildSidebarAttentionGroups(streams, placed)
       : buildForest(streams, repositories, { includeInactive: false });
     return groups.map((group) => ({
       key: group.key,
@@ -258,11 +270,7 @@ export function Sidebar(props: SidebarProps) {
       const stageStreams = inStage(streams, stage);
       // Attention groups with nothing in this stage are left out.
       const groups = byAttention
-        ? withStreams([
-            ...groupsInStage(placed, stage),
-            buildTeamGroup(stageStreams),
-            buildSnoozedGroup(stageStreams),
-          ])
+        ? buildSidebarAttentionGroups(stageStreams, groupsInStage(placed, stage))
         : buildForest(stageStreams, repositories, { includeInactive: false });
       return {
         stage,
@@ -481,6 +489,8 @@ export function Sidebar(props: SidebarProps) {
   const pickedHaveParent = streams.some(
     (s) => picked.has(s.stream.id) && s.stream.parentId !== null,
   );
+  const pickedUnpinned = pickedSummaries.filter((s) => s.stream.pinnedAt === null);
+  const pickedPinned = pickedSummaries.filter((s) => s.stream.pinnedAt !== null);
 
   const toggle = (id: StreamId) => {
     setCollapsed((current) => {
@@ -624,12 +634,18 @@ export function Sidebar(props: SidebarProps) {
       key={key}
       group={group}
       count={
-        byAttention && group.key !== "attention-team" && group.key !== "attention-snoozed"
-          ? (sourceAttentionGroups.find((g) => g.key === group.key)?.roots.length ?? 0)
+        byAttention &&
+        group.key !== "attention-pinned" &&
+        group.key !== "attention-team" &&
+        group.key !== "attention-snoozed"
+          ? (sourceAttentionGroups
+              .find((g) => g.key === group.key)
+              ?.roots.filter((node) => !pinnedIds.has(node.summary.stream.id)).length ?? 0)
           : group.roots.length
       }
       rows={rows}
       showNextAction={byAttention}
+      showPin={group.key !== "attention-pinned"}
       collapsed={collapsed}
       groupCollapsed={collapsedGroups.has(key)}
       onToggleGroup={() => {
@@ -930,6 +946,29 @@ export function Sidebar(props: SidebarProps) {
           y={menu.y}
           alignEnd={menu.alignEnd}
           count={picked.size}
+          pinMode={pickedUnpinned.length > 0 ? "pin" : "unpin"}
+          onPin={
+            pickedSummaries.length === 0 || dispatch.isPending
+              ? null
+              : () => {
+                  const pinning = pickedUnpinned.length > 0;
+                  const targets = pinning ? pickedUnpinned : pickedPinned;
+                  setMenu(null);
+                  setPicked(new Set());
+                  const actions: Action[] = targets.map((summary) => ({
+                    type: "set_stream_pinned",
+                    streamId: summary.stream.id,
+                    pinned: pinning,
+                  }));
+                  if (actions.length === 1 && actions[0] !== undefined) {
+                    dispatch.mutate(actions[0]);
+                  } else if (actions.length > 1) {
+                    void batch
+                      .run(countLabel(pinning ? "Pin" : "Unpin", targets.length), actions)
+                      .catch(() => undefined);
+                  }
+                }
+          }
           canMoveToTop={pickedHaveParent}
           onUnsnooze={
             pickedSnoozed.length === 0 || dispatch.isPending
@@ -1157,6 +1196,7 @@ interface GroupSectionProps {
   count: number;
   rows: TrainRow[];
   showNextAction: boolean;
+  showPin: boolean;
   collapsed: ReadonlySet<StreamId>;
   groupCollapsed: boolean;
   onToggleGroup: () => void;
@@ -1201,6 +1241,8 @@ function StreamMenu({
   y,
   alignEnd,
   count,
+  pinMode,
+  onPin,
   canMoveToTop,
   canArchive,
   onUnsnooze,
@@ -1217,6 +1259,8 @@ function StreamMenu({
   /** x is the menu's right edge rather than its left. */
   alignEnd: boolean;
   count: number;
+  pinMode: "pin" | "unpin";
+  onPin: (() => void) | null;
   canMoveToTop: boolean;
   canArchive: boolean;
   /** Wakes the picked streams that are snoozed; null when none are. */
@@ -1263,6 +1307,20 @@ function StreamMenu({
   const streams = count === 1 ? "stream" : `${String(count)} streams`;
   return (
     <div ref={ref} className="stream-menu" role="menu">
+      {onPin !== null && (
+        <>
+          <button type="button" role="menuitem" className="stream-menu-item" onClick={onPin}>
+            {pinMode === "pin"
+              ? count === 1
+                ? "Pin"
+                : `Pin ${streams}`
+              : count === 1
+                ? "Unpin"
+                : `Unpin ${streams}`}
+          </button>
+          <hr role="separator" className="my-1 w-full border-0 border-t border-[var(--border)]" />
+        </>
+      )}
       {onUnsnooze !== null && (
         <>
           <button type="button" role="menuitem" className="stream-menu-item" onClick={onUnsnooze}>
@@ -1422,6 +1480,7 @@ interface TreeItemProps {
   /** A list without nesting (Attention): the status marker takes the chevrons' column. */
   flat?: boolean;
   showNextAction: boolean;
+  showPin: boolean;
   collapsed: ReadonlySet<StreamId>;
   onToggle: (id: StreamId) => void;
   selectedStreamId: StreamId | null;
@@ -1531,6 +1590,7 @@ function TreeItem({
         <StreamTreeLabel
           summary={node.summary}
           showNextAction={rest.showNextAction}
+          showPin={rest.showPin}
           trainUp={row.trainUp}
           trainDown={row.trainDown}
           deviceLabel={deviceLabel}

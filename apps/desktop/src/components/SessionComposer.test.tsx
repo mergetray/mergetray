@@ -357,6 +357,7 @@ it("uploads picked, dropped, and pasted Finder files to the remote host for remo
       note: null,
       workType: null,
       kind: "delivery",
+      pinnedAt: null,
       deviceId: "dev-studio",
       createdAt: 0,
       updatedAt: 0,

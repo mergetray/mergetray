@@ -243,6 +243,10 @@ pub enum EventPayload {
         from: crate::domain::StreamKind,
         to: crate::domain::StreamKind,
     },
+    /// The stream was pinned to, or unpinned from, the top of the sidebar.
+    StreamPinnedChanged {
+        pinned: bool,
+    },
     SourceLinked {
         external_id: String,
         url: String,
@@ -515,6 +519,7 @@ impl EventPayload {
             Self::NoteCleared { .. } => "note_cleared",
             Self::WorkTypeChanged { .. } => "work_type_changed",
             Self::StreamKindChanged { .. } => "stream_kind_changed",
+            Self::StreamPinnedChanged { .. } => "stream_pinned_changed",
             Self::SourceLinked { .. } => "source_linked",
             Self::SourceUnlinked { .. } => "source_unlinked",
             Self::EnvironmentCreated { .. } => "environment_created",
