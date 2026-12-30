@@ -551,11 +551,7 @@ impl HeadlessProvider for Antigravity {
                         session.approval_level == Some(ApprovalLevel::AntigravityFullAccess),
                     ),
                     cwd: Some(cwd),
-                    env: crate::tools::env::child_env(
-                        &core.deps.tools.path_env,
-                        session.stream_id,
-                        &environment.branch,
-                    ),
+                    env: core.agent_path.child_env(session, environment),
                 },
                 session.id,
                 generation,
