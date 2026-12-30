@@ -25,7 +25,6 @@ export function fillShared(step: WorkflowNode, node: SharedNode): WorkflowNode {
   const { name, prompt, purpose, approvalLevel: sharedApproval, ...settings } = node.settings;
   const own = (setting: NodeSetting) => link.overrides.includes(setting);
   const provider = own("agent") ? (body.provider ?? null) : settings.provider;
-  const sameAgent = (provider ?? "codex") === (settings.provider ?? "codex");
   const sameExplicitAgent = provider !== null && provider === settings.provider;
   const base = { ...body, ...settings };
   if (prompt === null) delete base.prompt;
@@ -45,8 +44,8 @@ export function fillShared(step: WorkflowNode, node: SharedNode): WorkflowNode {
       ...base,
       purpose,
       provider,
-      model: own("model") ? body.model : sameAgent ? settings.model : null,
-      effort: own("effort") ? body.effort : sameAgent ? settings.effort : null,
+      model: own("model") ? body.model : sameExplicitAgent ? settings.model : null,
+      effort: own("effort") ? body.effort : sameExplicitAgent ? settings.effort : null,
     },
   };
 }
