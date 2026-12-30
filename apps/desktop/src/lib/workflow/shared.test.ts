@@ -12,7 +12,7 @@ const shared: SharedNode = {
   settings: {
     name: "Agent review",
     purpose: "local_review",
-    provider: null,
+    provider: "codex",
     model: "large",
     effort: "high",
     instructions: "Review it.",
@@ -49,6 +49,15 @@ function step(overrides: ("agent" | "model" | "effort" | "approval")[]): Workflo
 it("doesn't give another agent the shared agent's model or effort", () => {
   const { body } = fillShared(step(["agent"]), shared);
   expect(body).toMatchObject({ provider: "claude_code", model: null, effort: null });
+
+  // Overriding a Codex shared node to Default agent (null) also drops model and effort.
+  const defaultAgentStep = step(["agent"]);
+  if (defaultAgentStep.body.kind !== "agent_task") throw new Error("expected agent_task");
+  const { body: defaultBody } = fillShared(
+    { ...defaultAgentStep, body: { ...defaultAgentStep.body, provider: null } },
+    shared,
+  );
+  expect(defaultBody).toMatchObject({ provider: null, model: null, effort: null });
 });
 
 it("drops the approval level when another agent is chosen here", () => {

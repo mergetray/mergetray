@@ -519,3 +519,188 @@ fn copying_an_archived_workflow_cannot_revive_an_archived_node() {
         .unwrap_err();
     assert!(error.to_string().contains("is archived"), "{error}");
 }
+
+fn for_each_linked(
+    def: &mut WorkflowDefinition,
+    shared_id: mergetray_core::ids::SharedNodeId,
+    mut update: impl FnMut(&mut mergetray_core::workflows::WorkflowNode),
+) {
+    for step in &mut def.nodes {
+        if step
+            .shared
+            .as_ref()
+            .is_some_and(|link| link.node_id == shared_id)
+        {
+            update(step);
+        }
+    }
+    if let Some(attached) = &mut def.attached {
+        for rule in &mut attached.state_actions {
+            if rule
+                .node
+                .shared
+                .as_ref()
+                .is_some_and(|link| link.node_id == shared_id)
+            {
+                update(&mut rule.node);
+            }
+        }
+    }
+}
+
+fn assert_cleared_default_agent(
+    h: &Harness,
+    workflow_id: WorkflowId,
+    shared_id: mergetray_core::ids::SharedNodeId,
+) {
+    let mut def = definition(h, workflow_id);
+    match &linked_step(&mut def, shared_id).body {
+        NodeBody::AgentTask {
+            provider,
+            model,
+            effort,
+            approval_level,
+            ..
+        } => {
+            assert_eq!(*provider, None);
+            assert_eq!(*model, None);
+            assert_eq!(*effort, None);
+            assert_eq!(*approval_level, None);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn overriding_a_codex_shared_node_to_default_agent_clears_model_effort_and_approval() {
+    use mergetray_core::sessions::ApprovalLevel;
+
+    let h = harness();
+    let review = node(&h, "Agent review", "");
+    let mut settings = review.node.settings.clone();
+    settings.provider = Some(SessionProvider::Codex);
+    settings.model = Some("large".to_owned());
+    settings.effort = Some("high".to_owned());
+    settings.approval_level = Some(ApprovalLevel::CodexAuto);
+    let _saved = save(&h, &review, settings).unwrap();
+
+    let mut used_ids: Vec<WorkflowId> = Vec::new();
+    for used in &review.used_by {
+        if used.state == WorkflowState::Enabled && !used_ids.contains(&used.workflow_id) {
+            used_ids.push(used.workflow_id);
+        }
+    }
+    let [first, second] = [used_ids[0], used_ids[1]];
+
+    // Case 1: changing only `provider` to `None` (leaving stale Codex model/effort/approval)
+    // records only `NodeSetting::Agent` and clears the Codex-specific fields.
+    let mut first_def = definition(&h, first);
+    for_each_linked(&mut first_def, review.node.id, |step| {
+        if let NodeBody::AgentTask { provider, .. } = &mut step.body {
+            *provider = None;
+        }
+    });
+    let _edited = edit(&h, first_def).unwrap();
+
+    // Case 2: changing `provider` to `None` AND clearing `model`/`effort`/`approval_level`
+    // records only `NodeSetting::Agent` (no spurious `Model`/`Effort` overrides).
+    let mut second_def = definition(&h, second);
+    for_each_linked(&mut second_def, review.node.id, |step| {
+        if let NodeBody::AgentTask {
+            provider,
+            model,
+            effort,
+            approval_level,
+            ..
+        } = &mut step.body
+        {
+            *provider = None;
+            *model = None;
+            *effort = None;
+            *approval_level = None;
+        }
+    });
+    let _edited = edit(&h, second_def).unwrap();
+
+    let current = node(&h, "Agent review", "");
+    for workflow_id in [first, second] {
+        let uses: Vec<_> = current
+            .used_by
+            .iter()
+            .filter(|used| used.workflow_id == workflow_id)
+            .collect();
+        assert!(!uses.is_empty());
+        for used in uses {
+            assert_eq!(used.overrides, [NodeSetting::Agent]);
+        }
+        assert_cleared_default_agent(&h, workflow_id, review.node.id);
+    }
+
+    // Saving a later Codex model/effort update on the shared node must not leak
+    // Codex settings onto steps overridden to Default agent (`provider: None`).
+    let mut updated_settings = current.node.settings.clone();
+    updated_settings.model = Some("bigger".to_owned());
+    updated_settings.effort = Some("medium".to_owned());
+    updated_settings.approval_level = Some(ApprovalLevel::CodexAsk);
+    let _saved = save(&h, &current, updated_settings).unwrap();
+
+    for workflow_id in [first, second] {
+        assert_cleared_default_agent(&h, workflow_id, review.node.id);
+    }
+}
+
+#[test]
+fn shared_node_observation_policy_checks_the_configured_default_agent() {
+    use mergetray_core::sessions::ExecutionPolicy;
+    use mergetray_core::settings::AgentPreference;
+
+    let h = harness();
+    let _saved = h
+        .dispatch(Action::SetAgentPreference {
+            preference: AgentPreference::DefaultAgent {
+                provider: SessionProvider::ClaudeCode,
+            },
+        })
+        .unwrap();
+    let policy = ExecutionPolicy::Observation {
+        tools: h.core.observation_tools().unwrap(),
+    };
+    let mut settings = SharedNodeSettings {
+        name: "Observe health".to_owned(),
+        purpose: None,
+        provider: None,
+        model: None,
+        effort: None,
+        approval_level: None,
+        instructions: "Check health.".to_owned(),
+        prompt: None,
+        task_definition_id: None,
+        execution_policy: policy,
+        result_schema: None,
+        outputs: Vec::new(),
+    };
+
+    // Default agent is Claude Code, so `provider: None` cannot use Codex-only Observation.
+    let err = h
+        .dispatch(Action::SaveSharedNode {
+            node_id: None,
+            expected_revision: None,
+            settings: settings.clone(),
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Observation permissions support Codex only."),
+        "{err}"
+    );
+
+    // Pinning Codex explicitly succeeds regardless of the default agent.
+    settings.provider = Some(SessionProvider::Codex);
+    let _saved = h
+        .dispatch(Action::SaveSharedNode {
+            node_id: None,
+            expected_revision: None,
+            settings,
+        })
+        .unwrap();
+}
