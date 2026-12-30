@@ -13,7 +13,7 @@ import { isTypingTarget } from "../keyboardTargets";
 import { ATTACHED_FILES_PROMPT, promptText } from "../pendingMessages";
 import type { Chime } from "./chimes";
 import { decide } from "./interruption";
-import { VoicePlayer } from "./player";
+import { DEFAULT_VOICE_VOLUME, VoicePlayer } from "./player";
 import {
   DEFAULT_VOICE_PAUSE,
   TurnDetector,
@@ -181,6 +181,7 @@ export class VoiceConversation {
   private analyser: AnalyserNode | null = null;
   private spectrum = new Uint8Array(0);
   private player: VoicePlayer | null = null;
+  private volumePercent = DEFAULT_VOICE_VOLUME;
   private pause: OracleVoicePause = DEFAULT_VOICE_PAUSE;
   private detector = new TurnDetector();
   private preroll: Float32Array[] = [];
@@ -350,6 +351,11 @@ export class VoiceConversation {
     this.set({ muted });
   }
 
+  setVolume(percent: number): void {
+    this.volumePercent = percent;
+    this.player?.setVolume(percent);
+  }
+
   /** Sets how long silence waits before ending a spoken turn. Applies immediately. */
   setPause(pause: OracleVoicePause): void {
     this.pause = pause;
@@ -408,7 +414,7 @@ export class VoiceConversation {
     this.deps.primeChimes();
     // The player first, before anything waits, while this is still the click: WebKit only
     // lets audio start from one.
-    const player = new VoicePlayer();
+    const player = new VoicePlayer(this.volumePercent);
     this.player = player;
     const resumed = player.resume();
     // Awaited below; this only keeps an early return from leaving it unhandled.

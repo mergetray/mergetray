@@ -13,11 +13,7 @@ interface ScheduledSource {
 }
 
 class FakeNode {
-  gain = {
-    value: 1,
-    cancelScheduledValues: () => undefined,
-    setTargetAtTime: () => undefined,
-  };
+  curve: Float32Array | null = null;
   frequencyBinCount = 128;
   fftSize = 256;
   minDecibels = -90;
@@ -51,6 +47,7 @@ interface FakeSource {
 
 let currentTime = 0;
 let closed = false;
+let volume: FakeNode;
 let scheduled: ScheduledSource[] = [];
 
 class FakeAudioContext {
@@ -61,7 +58,7 @@ class FakeAudioContext {
     return currentTime;
   }
 
-  createGain = () => new FakeNode();
+  createWaveShaper = () => volume;
   createAnalyser = () => new FakeNode();
   createBuffer = (_channels: number, length: number, sampleRate: number): FakeBuffer => {
     const samples = new Float32Array(length);
@@ -145,6 +142,7 @@ function endFinished() {
 beforeEach(() => {
   currentTime = 0;
   closed = false;
+  volume = new FakeNode();
   scheduled = [];
   vi.stubGlobal("AudioContext", FakeAudioContext);
 });
@@ -154,6 +152,22 @@ afterEach(() => {
 });
 
 describe("VoicePlayer", () => {
+  it("passes speech through at 50%, mutes at zero and limits boosted peaks", () => {
+    const player = new VoicePlayer();
+    expect(volume.curve).toBeNull();
+    player.setVolume(0);
+    expect(volume.curve?.every((sample) => sample === 0)).toBe(true);
+    player.setVolume(100);
+    const curve = volume.curve;
+    if (!curve) throw new Error("Missing volume curve");
+    const quiet = 0.125;
+    expect(curve[((1 + quiet) / 2) * (curve.length - 1)]).toBeCloseTo(2 * quiet, 3);
+    expect(Math.max(...curve)).toBeLessThanOrEqual(1);
+    expect(Math.min(...curve)).toBeGreaterThanOrEqual(-1);
+    player.setVolume(50);
+    expect(volume.curve).toBeNull();
+  });
+
   it("pre-buffers cold starts past one HTTP/2 frame before scheduling audio", () => {
     const player = new VoicePlayer();
     expect(PREBUFFER_SECONDS).toBeGreaterThan(16_384 / 2 / SPEECH_SAMPLE_RATE);

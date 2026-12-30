@@ -63,6 +63,7 @@ class FakeAudioContext {
   destination = {};
   audioWorklet = { addModule: () => Promise.resolve() };
   createGain = () => new FakeNode();
+  createWaveShaper = () => new FakeNode();
   createAnalyser = () => new FakeNode();
   createMediaStreamSource = () => new FakeNode();
   createBuffer = (_channels: number, length: number): FakeBuffer => ({

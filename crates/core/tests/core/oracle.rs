@@ -50,6 +50,7 @@ fn oracle_settings_persist_and_validate() {
             model: Some("gpt-realtime".to_owned()),
             voice: Some("alloy".to_owned()),
             speed_percent: 125,
+            volume_percent: 80,
             pause: OracleVoicePause::Patient,
         }),
     };
@@ -97,24 +98,29 @@ fn oracle_settings_persist_and_validate() {
             .is_err()
         );
 
-        let mut legacy: OracleVoiceConfig =
-            serde_json::from_value(json!({"voice": "nova"})).unwrap();
+        let legacy: OracleVoiceConfig = serde_json::from_value(json!({"voice": "nova"})).unwrap();
         assert_eq!(legacy.speed_percent, 100);
+        assert_eq!(legacy.volume_percent, 50);
         assert_eq!(legacy.pause, OracleVoicePause::Balanced);
-        legacy.speed_percent = 151;
-        settings.oracle = Some(OracleConfig {
-            voice: Some(legacy),
-            ..oracle.clone()
-        });
-        assert!(
-            core.dispatch(
-                Actor::Human,
-                Action::SetSettings {
-                    settings: settings.clone()
-                }
-            )
-            .is_err()
-        );
+        for (speed_percent, volume_percent) in [(151, 50), (100, 101)] {
+            settings.oracle = Some(OracleConfig {
+                voice: Some(OracleVoiceConfig {
+                    speed_percent,
+                    volume_percent,
+                    ..legacy.clone()
+                }),
+                ..oracle.clone()
+            });
+            assert!(
+                core.dispatch(
+                    Actor::Human,
+                    Action::SetSettings {
+                        settings: settings.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
 
         // Valid config saves cleanly.
         settings.oracle = Some(oracle.clone());

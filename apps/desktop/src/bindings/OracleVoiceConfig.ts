@@ -6,4 +6,4 @@ import type { OracleVoicePause } from "./OracleVoicePause";
  * Voice settings for the Oracle, persisted alongside its agent config so
  * two-way voice plugs in cleanly without another settings schema rewrite.
  */
-export type OracleVoiceConfig = { mode: OracleVoiceMode, provider: string | null, model: string | null, voice: string | null, speedPercent: number, pause: OracleVoicePause, };
+export type OracleVoiceConfig = { mode: OracleVoiceMode, provider: string | null, model: string | null, voice: string | null, speedPercent: number, volumePercent: number, pause: OracleVoicePause, };
