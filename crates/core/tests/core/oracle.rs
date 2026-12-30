@@ -1171,3 +1171,39 @@ fn dingus_persona_override_reaches_new_conversations_and_only_a_person_can_set_i
         .collect();
     assert_eq!(reset.len(), 5, "{reset:?}");
 }
+
+#[test]
+fn oracle_context_image_requests_are_listed_under_their_target_stream() {
+    let h = harness();
+    let target = h.create("Component library", None, None);
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "hang").unwrap();
+    let _working = h.wait_for_state(oracle.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&oracle));
+    let socket = h.worktrees.path().join("oracle-image.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let desktop = tempfile::tempdir().unwrap();
+    let shot = desktop.path().join("shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let requested = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"streamId": target, "path": shot.to_str().unwrap()}),
+    ));
+    assert_eq!(requested["status"], "approval_required", "{requested}");
+
+    for filter in [json!({}), json!({"streamId": target})] {
+        let pending = body(&tool(&socket, &token, "list_pending_approvals", &filter));
+        let listed = pending["sessionApprovals"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{pending}");
+        assert_eq!(listed[0]["approvalId"], requested["approvalId"]);
+        assert_eq!(listed[0]["streamId"], target.to_string());
+        assert_eq!(listed[0]["streamTitle"], "Component library");
+        assert_eq!(listed[0]["kind"], "context_image");
+    }
+}

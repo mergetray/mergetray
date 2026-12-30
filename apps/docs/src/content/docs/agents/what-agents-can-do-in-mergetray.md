@@ -66,7 +66,7 @@ Coordinating agents can launch approved routines and stream workflows, check run
 
 > Read this stream’s context and open comments. Add the confirmed reproduction steps under “Approach”. Reply to the question about expired logins with the evidence and leave it open if we’re still unsure.
 
-Agents can check [context history](/docs/streams/context-docs-and-comments/), edit sections and resolve or reopen threads. Edits save immediately in **Context**. Use **History** to restore earlier wording. An agent can attach a screenshot from its worktree directly. For an image outside it, MergeTray shows you the path and waits for approval.
+Agents can check [context history](/docs/streams/context-docs-and-comments/), edit sections and resolve or reopen threads. Edits save immediately in **Context**. Use **History** to restore earlier wording. An agent can attach a screenshot from its worktree directly. For an image outside it, MergeTray shows you the path and waits for approval. If the file isn’t there, the agent is told right away and you aren’t asked. If the copy fails after you choose **Approve**, you see the error, the request closes, and the agent is told.
 
 ## Review the fix locally
 
