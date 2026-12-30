@@ -7,6 +7,8 @@ export interface ComposerVoice {
   onVoice: (fromHeight: number | null) => void;
   /** The mic is starting or on. */
   active: boolean;
+  /** Who the mic talks to: the assistant's name. */
+  assistant: string;
 }
 
 export const ComposerVoiceContext = createContext<ComposerVoice | null>(null);

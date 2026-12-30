@@ -1,12 +1,13 @@
 import { useState } from "react";
 
 import { apiErrorOf } from "../api";
-import { useDingusPrompt, useDispatch, useSettings } from "../api/queries";
+import { useAssistantName, useDingusPrompt, useDispatch, useSettings } from "../api/queries";
 import type { DingusPersona } from "../bindings/DingusPersona";
 import type { PromptSource } from "../bindings/PromptSource";
 import type { Settings } from "../bindings/Settings";
 import { Badge, type BadgeTone } from "./Badge";
 import { Button } from "./Button";
+import { DingusSkinSettings } from "./DingusSkinSettings";
 import { Disclosure } from "./Disclosure";
 import { ErrorNotice } from "./ErrorNotice";
 import { Notice } from "./Notice";
@@ -30,6 +31,7 @@ export function DingusSettings() {
   const settingsQuery = useSettings();
   const saveSettings = useDispatch();
   const prompt = useDingusPrompt();
+  const name = useAssistantName();
   const settings = settingsQuery.data;
   const busy = saveSettings.isPending;
 
@@ -46,24 +48,31 @@ export function DingusSettings() {
         <SettingsGroup
           id="dingus-agent-heading"
           title="Agent"
-          description="Oversees your streams, sessions, and workflows. ⌘D shows or hides him."
+          description={`Oversees your streams, sessions, and workflows. ⌘D shows or hides ${name}.`}
         >
           <OracleSettings settings={settings} disabled={busy} onChange={change} />
         </SettingsGroup>
       )}
+      <SettingsGroup
+        id="dingus-look-heading"
+        title="Look"
+        description="Describe a look and an agent makes it. Each version is tried out before you see it."
+      >
+        <DingusSkinSettings />
+      </SettingsGroup>
       {prompt.data && (
         <>
           <SettingsGroup
             id="dingus-persona-heading"
             title="Persona"
-            description="Who he is and how he uses judgment. Applies to Dingus's next conversation."
+            description={`Who ${name} is and how ${name} uses judgment. Applies to the next conversation.`}
           >
             <PersonaEditor persona={prompt.data.persona} />
           </SettingsGroup>
           <SettingsGroup
             id="dingus-style-heading"
-            title="How he talks to you"
-            description="He learns your tone from how you talk, never your opinions."
+            title={`How ${name} talks to you`}
+            description="Learned from your tone, never your opinions."
           >
             {prompt.data.style === null ? (
               <p className="text-[var(--text-muted)]">Nothing learned yet.</p>
@@ -71,12 +80,12 @@ export function DingusSettings() {
               <pre className={textBlock}>{prompt.data.style}</pre>
             )}
             <p className="text-xs text-[var(--text-muted)]">
-              Kept in the “How they talk” section of his Memory tab, where you can edit it.
+              Kept in the “How they talk” section of the Memory tab, where you can edit it.
             </p>
           </SettingsGroup>
           <SettingsGroup
             id="dingus-prompt-heading"
-            title="What Dingus is told"
+            title={`What ${name} is told`}
             description="The full prompt a new conversation gets, part by part."
           >
             <Disclosure title="Show the prompt" openStorageKey="dingus-prompt-open">

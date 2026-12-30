@@ -91,6 +91,7 @@ function Listening({
   });
   const [files, setFiles] = useState<string[]>(initial);
   const value: OracleVoice = {
+    assistant: "Dingus",
     snapshot: {
       phase: "listening",
       problem: null,
@@ -506,6 +507,7 @@ function NoKey({ onAddKey }: { onAddKey: () => void }) {
     return created;
   });
   const value: OracleVoice = {
+    assistant: "Dingus",
     snapshot: {
       phase: "off",
       problem: { kind: "no_key" },

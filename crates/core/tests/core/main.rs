@@ -22,6 +22,7 @@ mod context_comments;
 mod design_system;
 mod design_tokens;
 mod device;
+mod dingus_skins;
 mod discard;
 mod environments;
 mod external_actions;
