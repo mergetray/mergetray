@@ -31,6 +31,8 @@ import type { ApprovalId } from "../bindings/ApprovalId";
 import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
 import type { DeviceId } from "../bindings/DeviceId";
+import type { DingusSkinId } from "../bindings/DingusSkinId";
+import { assistantNameOf } from "../lib/dingus/assistantName";
 import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { PullRequestId } from "../bindings/PullRequestId";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
@@ -514,6 +516,7 @@ export const queryKeys = {
   pullRequests: ["pull-requests"] as const,
   oracleStream: ["oracle-stream"] as const,
   dingusPrompt: ["dingus-prompt"] as const,
+  dingusSkins: ["dingus-skins"] as const,
   stream: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["stream", id] as const, deviceId),
   contextHistory: (id: StreamId, deviceId?: DeviceId) =>
     withDeviceKey(["context-history", id] as const, deviceId),
@@ -890,6 +893,43 @@ export function useDingusPrompt() {
     refetchOnWindowFocus: "always",
   });
 }
+
+export function useDingusSkins() {
+  return useQuery({ queryKey: queryKeys.dingusSkins, queryFn: () => backend.dingusSkins() });
+}
+
+/** The skin Dingus wears, or null for the wizard. */
+export function useActiveDingusSkin() {
+  const { data } = useDingusSkins();
+  return data?.skins.find((skin) => skin.id === data.active) ?? null;
+}
+
+/**
+ * What the assistant is called: the skin in use's name, or Dingus in the wizard.
+ * Every place the interface names the assistant takes it from here, so choosing
+ * or renaming a skin renames it everywhere.
+ */
+export function useAssistantName() {
+  return assistantNameOf(useActiveDingusSkin());
+}
+
+/** Has the default agent write or revise a skin. Nothing is saved. */
+export function useGenerateDingusSkin() {
+  return useMutation({
+    mutationFn: ({
+      description,
+      previous,
+      feedback,
+    }: {
+      description: string;
+      previous: string | null;
+      feedback: string | null;
+    }) => backend.generateDingusSkin(description, previous, feedback),
+  });
+}
+
+export const saveDingusSkinFile = (skinId: DingusSkinId) => backend.saveDingusSkinFile(skinId);
+export const pickDingusSkinFile = () => backend.pickDingusSkinFile();
 
 export function useOracleStream() {
   return useQuery({

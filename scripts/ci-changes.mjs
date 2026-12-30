@@ -50,6 +50,10 @@ const RULES = [
   [/^apps\/desktop\/src-tauri\/icons\//, ["rust-desktop", "desktop", "website"]],
   // Script tests in the website lane assert tauri.conf.json bundles license notices.
   [/^apps\/desktop\/src-tauri\/tauri\.conf\.json$/, ["rust-desktop", "website"]],
+  // The skin source checks in Rust and TypeScript are held to the same cases.
+  [/^crates\/core\/src\/dingus_skins\/source_cases\.json$/, ["rust-core", "desktop"]],
+  // The skin worker's policy: the app adds it in Rust, Vite serves it in development.
+  [/^apps\/desktop\/skin-worker-csp\.txt$/, ["rust-desktop", "desktop", "website"]],
   // Pure core changes run only the fast Linux mergetray-core lane.
   [/^crates\//, ["rust-core"]],
   // Desktop-specific Rust changes run the macOS mergetray-desktop lane.

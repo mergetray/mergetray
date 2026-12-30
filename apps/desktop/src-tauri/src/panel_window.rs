@@ -398,6 +398,10 @@ pub(crate) fn open(
     // After the features, so this size replaces theirs.
     let mut builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
         .window_features(features)
+        // Undocked panels can show Dingus too.
+        .on_web_resource_request(|request, response| {
+            crate::skin_worker::add_policy(&request, response);
+        })
         .inner_size(width, height)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT);
     if let Some((x, y)) = position {

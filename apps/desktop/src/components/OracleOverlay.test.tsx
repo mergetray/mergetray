@@ -64,6 +64,8 @@ vi.mock("../api/queries", () => ({
   },
   useLoadSession: () => loadSession,
   useCheckVoiceKey: () => () => Promise.resolve(false),
+  useActiveDingusSkin: () => null,
+  useAssistantName: () => "Dingus",
 }));
 
 const dingus = vi.hoisted(() => ({
@@ -72,7 +74,7 @@ const dingus = vi.hoisted(() => ({
   setMood: vi.fn(),
   dispose: vi.fn(),
 }));
-vi.mock("../lib/dingus/scene", () => ({ mountDingus: vi.fn(() => Promise.resolve(dingus)) }));
+vi.mock("../lib/dingus/host", () => ({ mountDingus: vi.fn(() => Promise.resolve(dingus)) }));
 vi.mock("../lib/useSetupTools", () => ({ useSetupTools: () => mockTools }));
 
 vi.mock("./SessionView", () => ({

@@ -104,6 +104,8 @@ pub(crate) struct OracleInputs<'a> {
     /// His memory doc (the Oracle stream's context doc).
     pub memory: &'a str,
     pub persona: Option<&'a PersonaOverride>,
+    /// What the person named him: the skin in use's name, or `None` for Dingus.
+    pub name: Option<&'a str>,
     pub repositories: &'a [String],
     pub open_streams: &'a [String],
     /// The Oracle scratch folder, once it exists.
@@ -165,6 +167,19 @@ pub(crate) fn compose(inputs: &OracleInputs<'_>) -> DingusPrompt {
             persona.text.clone(),
         ),
         part("Hard limits", PromptSource::Fixed, LIMITS.trim().to_owned()),
+    ];
+    // The persona stays as written; the name a skin gives him goes beside it.
+    if let Some(name) = inputs.name {
+        parts.insert(
+            1,
+            part(
+                "Name",
+                PromptSource::Live,
+                format!("The person has named you {name}; answer to it."),
+            ),
+        );
+    }
+    parts.extend([
         part(
             "How they talk",
             if style.is_some() {
@@ -182,7 +197,7 @@ pub(crate) fn compose(inputs: &OracleInputs<'_>) -> DingusPrompt {
         // Always included: a conversation typed to for a while can turn
         // spoken at any time, and the rules only apply to spoken turns.
         part("Voice", PromptSource::Fixed, VOICE.trim().to_owned()),
-    ];
+    ]);
     if !memory.is_empty() {
         parts.push(part(
             "Memory",
@@ -344,10 +359,17 @@ impl Core {
                 )
             })
             .collect();
-        let saved = load_persona_override(&*self.lock()?)?;
+        let (saved, name) = {
+            let conn = self.lock()?;
+            (
+                load_persona_override(&conn)?,
+                crate::dingus_skins::active_name(&conn)?,
+            )
+        };
         Ok(compose(&OracleInputs {
             memory,
             persona: saved.as_ref(),
+            name: name.as_deref(),
             repositories: &repositories,
             open_streams: &open_streams,
             workspace,
@@ -363,6 +385,7 @@ mod tests {
         OracleInputs {
             memory,
             persona,
+            name: None,
             repositories: &[],
             open_streams: &[],
             workspace: Some("/tmp/oracle"),
@@ -384,6 +407,7 @@ mod tests {
         let prompt = compose(&OracleInputs {
             memory: "Prefers squash merges.",
             persona: None,
+            name: None,
             repositories: &repositories,
             open_streams: &open_streams,
             workspace: Some("/tmp/oracle"),

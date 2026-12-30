@@ -137,6 +137,12 @@ impl Action {
             | Action::ClearOpenAiKey
             | Action::SetDingusPersona { .. }
             | Action::ResetDingusPersona
+            | Action::SaveDingusSkin { .. }
+            | Action::RenameDingusSkin { .. }
+            | Action::DescribeDingusSkin { .. }
+            | Action::DeleteDingusSkin { .. }
+            | Action::UseDingusSkin { .. }
+            | Action::ImportDingusSkin { .. }
             | Action::SetRemoteAccessConfig { .. }
             | Action::CreatePairingCode
             | Action::CancelPairingCode

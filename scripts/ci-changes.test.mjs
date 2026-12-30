@@ -263,3 +263,18 @@ test("the command keeps whitespace in file names, so an odd name isn't mistaken 
     "rust-core=true\nrust-desktop=true\ndesktop=true\nwebsite=true\nlicenses=true\n",
   );
 });
+
+test("files both Rust and the desktop app read run both lanes", () => {
+  // The skin source checks share their cases; the skin worker's policy is read by Rust and Vite.
+  assert.deepEqual(classifyChanges(["crates/core/src/dingus_skins/source_cases.json"]), {
+    ...none,
+    "rust-core": true,
+    desktop: true,
+  });
+  assert.deepEqual(classifyChanges(["apps/desktop/skin-worker-csp.txt"]), {
+    ...none,
+    "rust-desktop": true,
+    desktop: true,
+    website: true,
+  });
+});

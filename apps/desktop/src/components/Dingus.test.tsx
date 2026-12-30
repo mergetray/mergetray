@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mountDingus } from "../lib/dingus/host";
 import { Dingus } from "./Dingus";
 
 const handle = vi.hoisted(() => ({
@@ -11,7 +12,7 @@ const handle = vi.hoisted(() => ({
   dispose: vi.fn(),
 }));
 
-vi.mock("../lib/dingus/scene", () => ({ mountDingus: vi.fn(() => Promise.resolve(handle)) }));
+vi.mock("../lib/dingus/host", () => ({ mountDingus: vi.fn(() => Promise.resolve(handle)) }));
 
 describe("Dingus", () => {
   let host: HTMLDivElement;
@@ -101,5 +102,66 @@ describe("Dingus", () => {
     await render(1);
     expect(handle.whirl).toHaveBeenCalledTimes(1);
     expect(handle.bounce).toHaveBeenCalledTimes(1);
+  });
+
+  describe("in a custom skin", () => {
+    const skin = {
+      source: "export default function skin() {}",
+      picture: "data:image/png;base64,AAAA",
+    };
+    const mount = vi.mocked(mountDingus);
+
+    afterEach(() => {
+      mount.mockReset();
+      mount.mockImplementation(() => Promise.resolve(handle));
+    });
+
+    async function show(props: Partial<Parameters<typeof Dingus>[0]> = {}) {
+      await act(async () => {
+        root.render(<Dingus size={40} mood="idle" skin={skin} {...props} />);
+        for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    const picture = () => host.querySelector<HTMLImageElement>("img.dingus-picture");
+
+    it("shows the skin's picture until the skin is drawing", async () => {
+      mount.mockImplementation(() => new Promise(() => undefined));
+      await show();
+      expect(mount).toHaveBeenCalledWith(expect.anything(), 40, expect.any(Function), skin.source);
+      expect(picture()?.getAttribute("src")).toBe(skin.picture);
+    });
+
+    it("falls back to the wizard when the skin won't load, and says why", async () => {
+      const onSkinFailed = vi.fn();
+      mount.mockRejectedValueOnce(new Error("Calling: glow is not defined"));
+      await show({ onSkinFailed });
+      expect(mount).toHaveBeenCalledTimes(2);
+      expect(mount.mock.calls[1]?.[3]).toBeNull();
+      expect(onSkinFailed).toHaveBeenCalledWith("Calling: glow is not defined");
+    });
+
+    it("falls back to the wizard when a drawing skin fails later", async () => {
+      const onSkinFailed = vi.fn();
+      await show({ onSkinFailed });
+      const onLost = mount.mock.calls[0]?.[2];
+      await act(async () => {
+        onLost?.("slow: Its frames took too long.");
+        for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(handle.dispose).toHaveBeenCalled();
+      expect(mount).toHaveBeenCalledTimes(2);
+      expect(mount.mock.calls[1]?.[3]).toBeNull();
+      expect(onSkinFailed).toHaveBeenCalledWith("slow: Its frames took too long.");
+    });
+
+    it("keeps the skin's picture instead when falling back is off", async () => {
+      const onSkinFailed = vi.fn();
+      mount.mockRejectedValueOnce(new Error("Loading: no"));
+      await show({ onSkinFailed, fallback: false });
+      expect(mount).toHaveBeenCalledTimes(1);
+      expect(onSkinFailed).toHaveBeenCalledWith("Loading: no");
+      expect(picture()).not.toBeNull();
+    });
   });
 });

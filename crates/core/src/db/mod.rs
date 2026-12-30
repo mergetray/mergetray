@@ -64,6 +64,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_remove_voice_acknowledgements.sql"),
     include_str!("migrations/0034_promote_voice_for_dingus.sql"),
     include_str!("migrations/0035_session_output_read_sources.sql"),
+    include_str!("migrations/0036_dingus_skins.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
