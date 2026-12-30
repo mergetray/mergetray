@@ -1,9 +1,8 @@
-/** Draws Dingus in 3D. Loaded on demand, since three.js is big. */
+/** Dingus in 3D: his figure, lights, camera, glow, and motion blur. */
 import {
   Color,
   DirectionalLight,
   HemisphereLight,
-  PCFShadowMap,
   PerspectiveCamera,
   Scene,
   SRGBColorSpace,
@@ -12,21 +11,15 @@ import {
 
 import { buildAura } from "./aura";
 import { createBlur } from "./blur";
-import { createBounce } from "./bounce";
-import { createFade } from "./fade";
 import { blendPose, callFlare, callPose, idlePose, thinkPose } from "./idle";
 import { buildDingus } from "./model";
-import { createSpin } from "./spin";
+import { SKIN_BLEED } from "./skin";
 
 /** How much bigger the canvas is than Dingus facing front: room to turn, bounce, and glow. */
-export const DINGUS_BLEED = 1.65;
+export const DINGUS_BLEED = SKIN_BLEED;
 /** Half his height in scene units. */
 const HALF_HEIGHT = 1.25;
 const FIELD_OF_VIEW = 18;
-/** Fidgeting is slow, so it's drawn at a low rate to stay cheap. */
-const IDLE_FRAME_MS = 1000 / 24;
-/** He may call for you for hours, so that's kept cheap too. */
-const CALL_FRAME_MS = 1000 / 30;
 /** How high his click bounce takes him, and how far it squashes him, in scene units. */
 const BOUNCE_HEIGHT = 0.34;
 const BOUNCE_SQUASH = 0.1;
@@ -35,18 +28,6 @@ const SHUTTER_SECONDS = 0.024;
 /** The most moments blurred together. Fewer when he's drawn far larger than the app ever does. */
 const MAX_MOMENTS = 20;
 const MAX_MOMENTS_LARGE = 9;
-
-/** Waiting, thinking, or calling for you: he has a question or a new reply. */
-export type DingusMood = "idle" | "thinking" | "calling";
-
-export interface DingusHandle {
-  /** `turns` full turns a random way round, unless he's already turning. */
-  whirl: (turns: number) => void;
-  /** A hop or two on the spot, on top of any turn under way. */
-  bounce: () => void;
-  setMood: (mood: DingusMood) => void;
-  dispose: () => void;
-}
 
 /** Dingus with lights and camera. The lights stay put while he turns. */
 export function createDingusScene(shadowSize = 1024) {
@@ -73,6 +54,12 @@ export function createDingusScene(shadowSize = 1024) {
   const aura = buildAura(HALF_HEIGHT * DINGUS_BLEED, camera.position.z);
   const blur = createBlur();
   let pixels = 0;
+  /** Calls you in `color` (CSS), the theme's "needs you". */
+  const tint = (color: string) => {
+    if (color === "") return;
+    const { r, g, b } = new Color(color).getRGB(new Color(), SRGBColorSpace);
+    aura.tint(r, g, b);
+  };
 
   return {
     scene,
@@ -110,12 +97,10 @@ export function createDingusScene(shadowSize = 1024) {
       });
       aura.glow(seconds, thinking, calling, callFlare(seconds));
     },
+    tint,
     /** Takes the color he calls you in from the theme `element` is in. */
     matchTheme(element: Element) {
-      const color = getComputedStyle(element).getPropertyValue("--needs-you").trim();
-      if (color === "") return;
-      const { r, g, b } = new Color(color).getRGB(new Color(), SRGBColorSpace);
-      aura.tint(r, g, b);
+      tint(getComputedStyle(element).getPropertyValue("--needs-you").trim());
     },
     /** Tells him how many pixels across his canvas is. */
     fit(across: number) {
@@ -170,152 +155,6 @@ export function createDingusScene(shadowSize = 1024) {
       aura.dispose();
       blur.dispose();
       key.dispose();
-    },
-  };
-}
-
-/**
- * Draws Dingus into `host`, `size` pixels across when facing front. He fidgets
- * while the window is focused; when it isn't, he's only redrawn while thinking,
- * calling, or turning. Throws when WebGL isn't available; `onLost` runs if it goes away later.
- */
-export async function mountDingus(
-  host: HTMLElement,
-  size: number,
-  onLost: () => void,
-): Promise<DingusHandle> {
-  const renderer = new WebGLRenderer({ antialias: true, alpha: true });
-  const still = window.matchMedia("(prefers-reduced-motion: reduce)");
-  const stage = createDingusScene();
-  const spin = createSpin();
-  const bounce = createBounce();
-  const canvas = renderer.domElement;
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = PCFShadowMap;
-  renderer.setPixelRatio(Math.max(2, window.devicePixelRatio));
-  renderer.setSize(size * DINGUS_BLEED, size * DINGUS_BLEED);
-  stage.fit(size * DINGUS_BLEED);
-  canvas.className = "dingus-canvas";
-  canvas.addEventListener("webglcontextlost", onLost);
-  try {
-    await stage.prepare(renderer);
-  } catch (error) {
-    canvas.removeEventListener("webglcontextlost", onLost);
-    stage.dispose();
-    renderer.dispose();
-    renderer.forceContextLoss();
-    throw error;
-  }
-  host.append(canvas);
-
-  let frame: number | null = null;
-  let last = 0;
-  let angle = 0;
-  let speed = 0;
-  let rate = 0;
-  let mood: DingusMood = "idle";
-  /** How far into each mood he is, from 0 to 1. */
-  const thinking = createFade();
-  const calling = createFade();
-  /** Time spent moving. Stops while he's not drawn, so he picks up where he left off. */
-  let idle = 0;
-  let drawn = 0;
-
-  const fidgeting = () => !still.matches && document.hasFocus();
-  const draw = () => {
-    stage.pose(angle, speed);
-    stage.animate(idle, {
-      thinking: thinking.value(),
-      calling: calling.value(),
-      leap: spin.leap(),
-      bounce: bounce.now(),
-    });
-    stage.render(renderer, rate);
-  };
-  const tick = (now: number) => {
-    const busy =
-      spin.moving() || bounce.moving() || speed > 0.05 || thinking.value() > 0 || calling.fading();
-    const wait = calling.value() > 0 ? CALL_FRAME_MS : IDLE_FRAME_MS;
-    if (!busy && now - drawn < wait - 4) {
-      frame = requestAnimationFrame(tick);
-      return;
-    }
-    drawn = now;
-    // Cap the step, so he doesn't jump after the window was hidden.
-    const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
-    last = now;
-    const next = spin.step(dt);
-    // A finished whirl goes back to 0, which is the same place and not a move.
-    rate = next === 0 ? 0 : (next - angle) / dt;
-    // Ease the speed, so the star swings rather than snaps.
-    speed += (Math.abs(rate) - speed) * Math.min(1, dt * 8);
-    angle = next;
-    bounce.step(dt);
-    thinking.step(mood === "thinking", dt);
-    calling.step(mood === "calling", dt);
-    if (!spin.moving() && speed <= 0.05) speed = 0;
-    const moving =
-      spin.moving() || bounce.moving() || speed > 0 || thinking.value() > 0 || calling.value() > 0;
-    idle += dt;
-    draw();
-    frame = moving || fidgeting() ? requestAnimationFrame(tick) : null;
-  };
-  const wake = () => {
-    if (frame !== null) return;
-    last = performance.now();
-    frame = requestAnimationFrame(tick);
-  };
-  const refresh = () => {
-    stage.matchTheme(host);
-    spin.think(mood === "thinking" && !still.matches);
-    if (still.matches) {
-      // Hold still, but keep the glow: it's how you can tell his mood.
-      if (frame !== null) cancelAnimationFrame(frame);
-      frame = null;
-      [idle, angle, speed, rate] = [0, 0, 0, 0];
-      bounce.stop();
-      thinking.set(mood === "thinking");
-      calling.set(mood === "calling");
-      draw();
-    } else if (mood !== "idle" || spin.moving() || bounce.moving() || fidgeting()) wake();
-  };
-  // The theme changes rarely, so its color is read on a mood or theme change, not every frame.
-  const themes = new MutationObserver(() => {
-    stage.matchTheme(host);
-    if (still.matches) draw();
-  });
-  themes.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-  still.addEventListener("change", refresh);
-  window.addEventListener("focus", refresh);
-  draw();
-  refresh();
-
-  return {
-    whirl(turns) {
-      if (still.matches) return;
-      spin.whirl(turns);
-      wake();
-    },
-    bounce() {
-      if (still.matches) return;
-      bounce.start();
-      wake();
-    },
-    setMood(next) {
-      if (next === mood) return;
-      mood = next;
-      refresh();
-    },
-    dispose() {
-      if (frame !== null) cancelAnimationFrame(frame);
-      themes.disconnect();
-      still.removeEventListener("change", refresh);
-      window.removeEventListener("focus", refresh);
-      canvas.removeEventListener("webglcontextlost", onLost);
-      canvas.remove();
-      stage.dispose();
-      renderer.dispose();
-      renderer.forceContextLoss();
     },
   };
 }

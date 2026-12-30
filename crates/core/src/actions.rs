@@ -233,6 +233,37 @@ pub enum Action {
     },
     /// Puts Dingus back on the bundled persona.
     ResetDingusPersona,
+    /// Saves a skin for Dingus, or replaces a saved one's look (`skin_id`) when refining it.
+    SaveDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+        name: String,
+        #[serde(default)]
+        description: String,
+        source: String,
+        picture: String,
+    },
+    RenameDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        name: String,
+    },
+    /// Edits what a skin was asked to be, without rewriting the skin.
+    DescribeDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        description: String,
+    },
+    DeleteDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// Puts a saved skin on Dingus, or the wizard when `skin_id` is empty.
+    UseDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+    },
+    /// Saves the skin in a shared skin file's `contents` as a new skin.
+    ImportDingusSkin {
+        contents: String,
+    },
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -1502,6 +1533,27 @@ impl Action {
                 "key": "[redacted]",
             })
             .to_string(),
+            // A skin's module and picture stay out of the action log; their sizes are enough.
+            Self::SaveDingusSkin {
+                skin_id,
+                name,
+                description,
+                source,
+                picture,
+            } => serde_json::json!({
+                "type": "save_dingus_skin",
+                "skinId": skin_id,
+                "name": name,
+                "description": description,
+                "sourceBytes": source.len(),
+                "pictureBytes": picture.len(),
+            })
+            .to_string(),
+            Self::ImportDingusSkin { contents } => serde_json::json!({
+                "type": "import_dingus_skin",
+                "contentsBytes": contents.len(),
+            })
+            .to_string(),
             // Typed text can be a password, so the log keeps only its length.
             Self::SimulatorInput {
                 stream_id,
@@ -1549,6 +1601,10 @@ impl Action {
             | Self::RenameDevice { .. }
             | Self::SetDingusPersona { .. }
             | Self::ResetDingusPersona
+            | Self::RenameDingusSkin { .. }
+            | Self::DescribeDingusSkin { .. }
+            | Self::DeleteDingusSkin { .. }
+            | Self::UseDingusSkin { .. }
             | Self::SetRemoteAccessConfig { .. }
             | Self::CreatePairingCode
             | Self::CancelPairingCode
@@ -1763,6 +1819,16 @@ pub enum ActionOutcome {
     },
     DingusPersonaSaved {
         persona: crate::sessions::DingusPersona,
+    },
+    DingusSkinSaved {
+        skin: crate::dingus_skins::DingusSkin,
+    },
+    DingusSkinDeleted {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// The skin Dingus wears now; none means the wizard.
+    DingusSkinChosen {
+        skin_id: Option<crate::ids::DingusSkinId>,
     },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
@@ -2100,6 +2166,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -2162,6 +2231,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }

@@ -32,7 +32,7 @@ import { sectionAt } from "./contextComments";
 import { highlightCode } from "./codeHighlight";
 import { currentColorScheme } from "./colorScheme";
 import { htmlBlockPreview } from "./htmlBlock";
-import { EMOJI } from "./emoji";
+import { emojiFor } from "./emoji";
 import { listenForGlobalKeydown } from "./globalKeydown";
 
 interface TypeInfo {
@@ -2887,7 +2887,7 @@ export function createBlockEditor(
       // inline markdown: `code`, **bold**, *italic*, ~~strike~~ when the closing mark is typed
       // :emoji: shortcodes become the emoji
       const shortcode = data === ":" ? /:([a-z0-9_+-]+):$/.exec(before) : null;
-      const emoji = shortcode ? EMOJI[shortcode[1] ?? ""] : undefined;
+      const emoji = shortcode ? emojiFor(shortcode[1] ?? "") : undefined;
       if (shortcode && emoji !== undefined) {
         selectRangeOffsets(ce, before.length - shortcode[0].length, before.length);
         insertHtmlAtCaret(escapeHtml(emoji));

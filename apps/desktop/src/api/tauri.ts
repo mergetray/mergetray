@@ -71,6 +71,11 @@ export const tauriBackend: Backend = {
   listStreams: (deviceId) => call("list_streams", deviceArgs(undefined, deviceId)),
   oracleStream: () => call("oracle_stream"),
   dingusPrompt: () => call("dingus_prompt"),
+  dingusSkins: () => call("dingus_skins"),
+  generateDingusSkin: (description, previous, feedback) =>
+    call("generate_dingus_skin", { description, previous, feedback }),
+  saveDingusSkinFile: (skinId) => call("save_dingus_skin_file", { skinId }),
+  pickDingusSkinFile: () => call("pick_dingus_skin_file"),
   streamCode: (streamId, scope, deviceId) =>
     call("stream_code", deviceArgs({ streamId, scope }, deviceId)),
   streamDetail: (streamId, deviceId) => call("stream_detail", deviceArgs({ streamId }, deviceId)),

@@ -19,6 +19,7 @@ pub mod design_sniff;
 mod design_system;
 pub mod design_tokens;
 pub mod device;
+pub mod dingus_skins;
 mod drafts;
 pub mod environments;
 pub mod error;

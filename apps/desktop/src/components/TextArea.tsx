@@ -1,6 +1,7 @@
 import { Textarea } from "@headlessui/react";
 import { useLayoutEffect, useRef, type RefObject, type TextareaHTMLAttributes } from "react";
 
+import { expandTypedShortcode } from "../lib/emoji";
 import { submitOnEnter } from "../lib/submitShortcut";
 import { useFieldState } from "./Field";
 
@@ -58,6 +59,7 @@ export function TextArea({
   className,
   inputRef,
   onKeyDown,
+  onInput,
   ...inputProps
 }: TextAreaProps) {
   const field = useFieldState();
@@ -77,6 +79,10 @@ export function TextArea({
       {...inputProps}
       ref={ref}
       value={value}
+      onInput={(event) => {
+        if (!mono) expandTypedShortcode(event.currentTarget, event.nativeEvent);
+        onInput?.(event);
+      }}
       onChange={(event) => {
         onChange(event.target.value);
       }}

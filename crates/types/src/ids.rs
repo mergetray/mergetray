@@ -135,3 +135,7 @@ id_type!(
     /// Identifies a sketch: a free design board of a repository's.
     SketchId
 );
+id_type!(
+    /// Identifies a Dingus skin: a look for Dingus a person made or imported.
+    DingusSkinId
+);

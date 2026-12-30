@@ -13,6 +13,7 @@ const voiceKey = vi.hoisted((): { current: "saved" | "missing" } => ({ current: 
 const voiceLoaded = vi.hoisted(() => ({ current: true }));
 
 vi.mock("../api/queries", () => ({
+  useAssistantName: () => "Dingus",
   useVoiceStatus: () => ({
     data: voiceLoaded.current
       ? {

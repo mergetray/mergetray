@@ -14,7 +14,13 @@ import {
 } from "react";
 
 import { apiErrorOf } from "../api";
-import { useDispatch, useLoadSession, useOracleStream, useSettings } from "../api/queries";
+import {
+  useAssistantName,
+  useDispatch,
+  useLoadSession,
+  useOracleStream,
+  useSettings,
+} from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
@@ -325,6 +331,7 @@ export function OracleOverlay({
   } | null>(null);
 
   const oracleQuery = useOracleStream();
+  const name = useAssistantName();
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
@@ -608,7 +615,7 @@ export function OracleOverlay({
   const fabStatus = oracleFabStatus(detail);
   const working = fabStatus === "working";
   const needsYou = fabStatus === "waiting" || fabStatus === "unread";
-  const fabLabelBase = shown ? "Close Dingus the Oracle" : "Open Dingus the Oracle";
+  const fabLabelBase = shown ? `Close ${name} the Oracle` : `Open ${name} the Oracle`;
   const fabAriaLabel =
     fabStatus === "working"
       ? `${fabLabelBase} (working)`
@@ -620,12 +627,12 @@ export function OracleOverlay({
   const dragHint = anchored ? "" : " · drag to move";
   const fabTitle =
     fabStatus === "working"
-      ? `Dingus is working (⌘⇧D${dragHint})`
+      ? `${name} is working (⌘⇧D${dragHint})`
       : fabStatus === "waiting"
-        ? `Dingus is waiting for you (⌘⇧D${dragHint})`
+        ? `${name} is waiting for you (⌘⇧D${dragHint})`
         : fabStatus === "unread"
-          ? `Dingus has a reply for you (⌘⇧D${dragHint})`
-          : `Dingus the Oracle (⌘⇧D${dragHint})`;
+          ? `${name} has a reply for you (⌘⇧D${dragHint})`
+          : `${name} the Oracle (⌘⇧D${dragHint})`;
 
   // Dragging Dingus moves his chat with him.
   const startDrag = (event: PointerEvent<HTMLElement>) => {
@@ -747,7 +754,7 @@ export function OracleOverlay({
             edge={side === "left" ? "right" : "left"}
             limits={dockLimits}
             defaultWidth={Math.min(DEFAULT_DOCK_WIDTH, dockLimits.max)}
-            label="Resize Dingus's panel"
+            label={`Resize ${name}'s panel`}
             onWidth={(width, done) => {
               setDockWidth(width);
               if (done) saveDockWidth(width);
@@ -929,6 +936,7 @@ function OracleFlyout({
   >;
   onClose: () => void;
 }) {
+  const name = useAssistantName();
   const setup = useSetupTools();
   const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
   const awaitingAgent = awaitingOracleAgent(settings, setup);
@@ -1094,7 +1102,7 @@ function OracleFlyout({
       ref={flyoutRef}
       tabIndex={-1}
       className="oracle-flyout"
-      aria-label="Dingus the Oracle"
+      aria-label={`${name} the Oracle`}
       data-preview-fade=""
       data-placement={box.placement}
       data-align={box.horizontalAlign}
@@ -1118,7 +1126,7 @@ function OracleFlyout({
       <div
         className="oracle-controls"
         role="group"
-        aria-label="Dingus controls"
+        aria-label={`${name} controls`}
         data-preview-fade=""
         data-arriving={arriving ? "" : undefined}
         style={{
@@ -1153,7 +1161,7 @@ function OracleFlyout({
         </IconButton>
         <div className="oracle-dock-menu">
           <Menu
-            label="Dock Dingus"
+            label={`Dock ${name}`}
             title="Dock"
             icon={dockSide === "left" ? <PanelLeftIcon /> : <PanelRightIcon />}
             align="end"
@@ -1224,8 +1232,8 @@ function OracleFlyout({
           )}
           {loading || (detail === null && error === null) ? (
             <div className="oracle-loading">
-              <Spinner label="Starting Dingus" />
-              <span>Starting Dingus…</span>
+              <Spinner label={`Starting ${name}`} />
+              <span>Starting {name}…</span>
             </div>
           ) : detail === null ? null : tab === "memory" ? (
             <OracleMemoryPanel detail={detail} />
@@ -1248,7 +1256,7 @@ function OracleFlyout({
                       }
                     : undefined
                 }
-                agentLabel="Dingus"
+                agentLabel={name}
                 chat
                 liveWords={liveWords}
                 sendingWords={sendingWords}
@@ -1256,8 +1264,8 @@ function OracleFlyout({
             </div>
           ) : awaitingAgent ? (
             <div className="oracle-loading">
-              <Spinner label="Starting Dingus" />
-              <span>Starting Dingus…</span>
+              <Spinner label={`Starting ${name}`} />
+              <span>Starting {name}…</span>
             </div>
           ) : (
             <OracleNewConversation
@@ -1347,6 +1355,7 @@ function OracleNewConversation({
   /** Shows the message as sent. Call what it returns with the session, or null if none started. */
   onSend: (message: string) => (sessionId: SessionId | null) => void;
 }) {
+  const name = useAssistantName();
   // Closing Dingus or opening Memory unmounts this view, so a failure shows in the app's notice.
   const start = useDispatch(undefined, { errorNotice: "global" });
   const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
@@ -1434,7 +1443,7 @@ function OracleNewConversation({
                         <Prose text={sent} />
                       </div>
                     </div>
-                    <ChatReply text={null} live first agent="Dingus" />
+                    <ChatReply text={null} live first agent={name} />
                   </section>
                 </li>
               </ol>
@@ -1465,8 +1474,8 @@ function OracleNewConversation({
             choice={choice}
             onChoiceChange={() => undefined}
             onSubmit={submit}
-            placeholder="Ask Dingus…"
-            label="Ask Dingus"
+            placeholder={`Ask ${name}…`}
+            label={`Ask ${name}`}
             action="Send"
             disabled={sent !== undefined}
             submitting={sent !== undefined}

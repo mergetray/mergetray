@@ -18,6 +18,7 @@ mod preview_canvas;
 mod preview_view;
 mod quit;
 mod remote;
+mod skin_worker;
 mod telemetry;
 mod undo;
 mod updater;
@@ -238,6 +239,9 @@ fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
     let handle = app.handle().clone();
     let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_new_window(move |url, features| panel_window::open(&handle, url, features))
+        .on_web_resource_request(|request, response| {
+            skin_worker::add_policy(&request, response);
+        })
         // The room for the window buttons scales against the zoom; set it
         // before the page runs, or it shows at actual size until asked.
         .initialization_script(zoom::style_script(zoom::current(app.handle())))
@@ -437,6 +441,10 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::list_streams,
             commands::oracle_stream,
             commands::dingus_prompt,
+            commands::dingus_skins,
+            commands::generate_dingus_skin,
+            commands::save_dingus_skin_file,
+            commands::pick_dingus_skin_file,
             commands::stream_detail,
             commands::stream_code,
             commands::context_history,
