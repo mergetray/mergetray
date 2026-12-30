@@ -112,14 +112,13 @@ pub(crate) fn open_for_core(
     let conn = match path {
         Some(path) => {
             backup::before_migration(path)?;
-            prepare_sqlite_file(path)?;
+            prepare_sqlite_files(path)?;
             let mut conn = Connection::open(path)?;
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.pragma_update(None, "busy_timeout", 5000)?;
             let _mode: String =
                 conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
             migrate(&mut conn)?;
-            tighten_sqlite_files(path)?;
             conn
         }
         None => open_in_memory()?,
@@ -129,19 +128,19 @@ pub(crate) fn open_for_core(
     Ok(conn)
 }
 
-fn prepare_sqlite_file(path: &Path) -> Result<(), CoreError> {
+/// Makes the database and any files a crash left beside it private. `SQLite`
+/// gives the ones it creates later the database's own permissions.
+///
+/// Call before opening the database, never after: closing any handle to one of
+/// these files drops every lock this process holds on it, including `SQLite`'s.
+fn prepare_sqlite_files(path: &Path) -> Result<(), CoreError> {
     match crate::fs_security::create_private_file_nofollow(path) {
-        Ok(_file) => Ok(()),
+        Ok(_file) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             crate::fs_security::tighten_existing_file(path)?;
-            Ok(())
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
     }
-}
-
-fn tighten_sqlite_files(path: &Path) -> Result<(), CoreError> {
-    crate::fs_security::tighten_existing_file(path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
@@ -1644,6 +1643,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scratch, 0);
+    }
+
+    /// Names the database [`other_process_takes_the_database`] tries to take.
+    const TAKE_DATABASE: &str = "MERGETRAY_TEST_TAKE_DATABASE";
+
+    /// Not a check of its own: the other process in
+    /// [`an_open_database_stays_locked_against_other_processes`], since a
+    /// process never sees its own locks.
+    #[test]
+    fn other_process_takes_the_database() {
+        let Some(path) = std::env::var_os(TAKE_DATABASE) else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 0).unwrap();
+        // Leaving write-ahead logging needs the database to itself.
+        let taken: rusqlite::Result<String> =
+            conn.pragma_update_and_check(None, "journal_mode", "delete", |row| row.get(0));
+        assert_eq!(
+            taken.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
+
+    /// Without its locks, the next program to open the database truncates the
+    /// `-shm` file this process has mapped, which kills it with SIGBUS.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The other process is this test binary, not a tool"
+    )]
+    fn an_open_database_stays_locked_against_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let _conn = open(Some(&path)).unwrap();
+
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::tests::other_process_takes_the_database"])
+            .env(TAKE_DATABASE, &path)
+            .output()
+            .unwrap();
+
+        let output = String::from_utf8_lossy(&other.stdout);
+        assert!(output.contains("1 passed"), "{output}");
     }
 
     /// A database file as an older build left it, at schema `version`.
