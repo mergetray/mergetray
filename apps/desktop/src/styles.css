@@ -1661,12 +1661,14 @@
   padding-left: 0;
 }
 
+.tree-pin,
 .tree-note {
   display: grid;
   flex: none;
   color: var(--text-faint);
 }
 
+.tree-pin svg,
 .tree-note svg {
   width: 12px;
   height: 12px;

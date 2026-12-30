@@ -2037,7 +2037,7 @@ fn base_summaries(
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
         "SELECT {},
-            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
+            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed' AND e.kind != 'stream_pinned_changed'), updated_at) AS last_activity_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
                 AND s.state IN {SESSION_WORKING_STATES}) AS working_sessions,
             COALESCE(pending.count, 0) AS pending_approvals,

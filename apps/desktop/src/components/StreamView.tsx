@@ -82,7 +82,7 @@ import {
   type DockedTerminal,
   type SessionSelection,
 } from "./SessionsPanel";
-import { ChevronIcon, NoteIcon, PlayIcon, BeakerIcon } from "./Icons";
+import { ChevronIcon, NoteIcon, PinIcon, PlayIcon, BeakerIcon } from "./Icons";
 import type { DockviewApi } from "dockview-react";
 import {
   StreamToolDock,
@@ -1197,6 +1197,22 @@ function StreamViewContent({
             />
           </div>
           <div className="stream-utility-actions">
+            <IconButton
+              size="standard"
+              pressed={stream.pinnedAt !== null}
+              label={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              title={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              disabled={dispatch.isPending}
+              onClick={() => {
+                dispatch.mutate({
+                  type: "set_stream_pinned",
+                  streamId: stream.id,
+                  pinned: stream.pinnedAt === null,
+                });
+              }}
+            >
+              <PinIcon />
+            </IconButton>
             {stream.note === null && !editingNote && (
               <IconButton
                 size="standard"

@@ -83,7 +83,7 @@ export function takeNew(streamId: string): boolean {
 
 /** What a stream holds, as far as deciding whether anyone has put anything in it. */
 interface StreamContents {
-  summary: { stream: Pick<Stream, "title" | "intent" | "note"> };
+  summary: { stream: Pick<Stream, "title" | "intent" | "note" | "pinnedAt"> };
   links: readonly unknown[];
   sessions: readonly unknown[];
   terminals: readonly unknown[];
@@ -99,6 +99,7 @@ export function isUntouched(detail: StreamContents): boolean {
     (stream.title.trim() === "" || stream.title === "Untitled stream") &&
     stream.intent.trim() === "" &&
     stream.note === null &&
+    stream.pinnedAt === null &&
     detail.links.length === 0 &&
     detail.sessions.length === 0 &&
     detail.terminals.length === 0 &&

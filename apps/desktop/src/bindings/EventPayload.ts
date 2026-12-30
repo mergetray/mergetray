@@ -83,7 +83,7 @@ excerpt: string, } | { "type": "context_comment_edited", commentId: ContextComme
 /**
  * What a snooze covers. Missing from events recorded earlier.
  */
-scope: SnoozeScope | null, } | { "type": "note_written", text: string, } | { "type": "note_cleared", text: string, } | { "type": "work_type_changed", from: string | null, to: string | null, } | { "type": "stream_kind_changed", from: StreamKind, to: StreamKind, } | { "type": "source_linked", externalId: string, url: string, } | { "type": "source_unlinked", externalId: string, url: string, } | { "type": "environment_created", environmentId: EnvironmentId, 
+scope: SnoozeScope | null, } | { "type": "note_written", text: string, } | { "type": "note_cleared", text: string, } | { "type": "work_type_changed", from: string | null, to: string | null, } | { "type": "stream_kind_changed", from: StreamKind, to: StreamKind, } | { "type": "stream_pinned_changed", pinned: boolean, } | { "type": "source_linked", externalId: string, url: string, } | { "type": "source_unlinked", externalId: string, url: string, } | { "type": "environment_created", environmentId: EnvironmentId, 
 /**
  * Events recorded before local checkouts existed are all worktrees.
  */
