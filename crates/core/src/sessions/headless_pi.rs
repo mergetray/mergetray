@@ -93,11 +93,7 @@ impl Core {
         let args = pi::arguments(&launch_options, &extension, &brief, trusted);
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
         let runtime = Arc::clone(&self.sessions);
-        let mut env = crate::tools::env::child_env(
-            &self.deps.tools.path_env,
-            session.stream_id,
-            &environment.branch,
-        );
+        let mut env = self.agent_path.child_env(session, environment);
         pi::configure_env(
             &mut env,
             &launch_options,

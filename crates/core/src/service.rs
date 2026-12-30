@@ -28,6 +28,7 @@ use crate::ids::{
 };
 use crate::pulls::store as pull_store;
 use crate::queries::{BuildInfo, BuildKind};
+use crate::sessions::agent_path::AgentPath;
 use crate::sessions::runtime::SessionRuntime;
 use crate::sessions::store as session_store;
 use crate::signals::AgentSignals;
@@ -184,6 +185,7 @@ pub struct Core {
     pub(crate) update_check: Mutex<Option<(Timestamp, crate::settings::UpdateChannel)>>,
     pub(crate) deps: CoreDeps,
     pub(crate) terminals: Arc<TerminalManager>,
+    pub(crate) agent_path: AgentPath,
     pub(crate) codex: CodexServer,
     pub(crate) sessions: Arc<SessionRuntime>,
     /// Streams whose environment is being prepared, and repositories being removed.
@@ -407,6 +409,7 @@ impl Core {
         settle_previous_run(&mut conn, now)?;
 
         prepare_private_folders(&deps, owner.is_some());
+        let agent_path = AgentPath::new(&deps.worktrees_root, &deps.tools.path_env)?;
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
         let event_signal = Arc::new(EventSignal::default());
         install_event_hooks(&mut conn, &event_signal)?;
@@ -441,7 +444,7 @@ impl Core {
         let handler_runtime = Arc::clone(&sessions);
         let codex = CodexServer::new(
             deps.tools.codex.clone(),
-            deps.tools.path_env.clone(),
+            agent_path.value.clone(),
             Arc::new(move |rpc, incoming| handler_runtime.handle(rpc, incoming)),
         );
 
@@ -453,6 +456,7 @@ impl Core {
             conn,
             deps,
             terminals,
+            agent_path,
             codex,
             sessions,
             preparing: Mutex::new(crate::workspace::PreparingState::default()),
