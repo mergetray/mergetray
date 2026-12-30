@@ -194,17 +194,16 @@ impl Folder {
         let mut changed = false;
         let keys: Vec<String> = self.sources.keys().cloned().collect();
         for key in keys {
-            while let Some(at) = self
-                .sources
-                .get(&key)
-                .and_then(|source| jsx::root(source))
-                .and_then(|root| first_unstamped(&root).map(attrs_end))
-            {
+            while let Some((mut source, element)) = self.sources.get(&key).and_then(|source| {
+                let element = jsx::root(source)
+                    .as_ref()
+                    .and_then(first_unstamped)
+                    .cloned()?;
+                Some((source.clone(), element))
+            }) {
                 let id = self.new_id();
-                let Some(source) = self.sources.get_mut(&key) else {
-                    break;
-                };
-                source.insert_str(at, &format!(" data-mt-node=\"{id}\""));
+                put_id(&mut source, &element, &id);
+                self.set_source(&key, source);
                 changed = true;
             }
         }
@@ -221,11 +220,25 @@ impl Folder {
     }
 }
 
+/// An element without a written id: none, a bare `data-mt-node`, or one in braces.
 fn first_unstamped(element: &Element) -> Option<&Element> {
-    if !element.name.is_empty() && element.attr("data-mt-node").is_none() {
+    if !element.name.is_empty() && element.text_attr("data-mt-node").is_none() {
         return Some(element);
     }
     element.elements().find_map(first_unstamped)
+}
+
+/// Writes `id` as an element's `data-mt-node`, in place of the one it has.
+fn put_id(text: &mut String, element: &Element, id: &str) {
+    match element.attr("data-mt-node") {
+        Some(Attr {
+            value: Some(Value::Text { inner, .. }),
+            ..
+        }) => text.replace_range(inner.clone(), id),
+        // Bare or in braces: the whole attribute is replaced, so it isn't found again.
+        Some(attr) => text.replace_range(attr.range.clone(), &format!("data-mt-node=\"{id}\"")),
+        None => text.insert_str(attrs_end(element), &format!(" data-mt-node=\"{id}\"")),
+    }
 }
 
 /// Just past an element's last attribute (or its tag name).
@@ -985,15 +998,7 @@ fn apply(folder: &mut Folder, op: &DraftOp, created: &mut Vec<String>) -> Result
             let (text, id, needs) = fresh_copy(folder, source)?;
             put_text(folder, &id, &text, "", parent.as_deref(), *index, (*x, *y))?;
             // Each component inside gets the import its sketch already uses.
-            let (key, _) = folder.locate(&id)?;
-            let mut next = folder.source(&key)?.clone();
-            let has = imported_names(&next);
-            for (name, line) in needs {
-                if !has.contains_key(&name) {
-                    next = add_import(&next, &line);
-                }
-            }
-            folder.set_source(&key, next);
+            bring_imports(folder, &id, needs)?;
             created.push(id);
         }
         DraftOp::Delete { node } => {
@@ -1074,13 +1079,103 @@ fn move_node(
         .get(element.start..element.end)
         .unwrap_or_default()
         .to_owned();
+    let needs = needs_of(&source, &element);
     if let Some(root_key) = &root_of {
         folder.remove_draft(root_key);
     } else {
         let next = cut_child(&source, &element)?;
         folder.set_source(&key, next);
     }
-    put_text(folder, node, &text, &from, parent, index, (x, y))
+    put_text(folder, node, &text, &from, parent, index, (x, y))?;
+    // Into another draft: the components inside come with their imports.
+    bring_imports(folder, node, needs)
+}
+
+/// The imports, from `source`, of the components `element` uses.
+fn needs_of(source: &str, element: &Element) -> Needs {
+    let imports = imported_names(source);
+    let mut used = Vec::new();
+    components_in(element, &mut used);
+    used.into_iter()
+        .filter_map(|name| imports.get(&name).map(|line| (name, line.clone())))
+        .collect()
+}
+
+/// Adds to the draft holding `node` each of `needs` it doesn't import yet.
+fn bring_imports(folder: &mut Folder, node: &str, needs: Needs) -> Result<(), CoreError> {
+    if needs.is_empty() {
+        return Ok(());
+    }
+    let (key, _) = folder.locate(node)?;
+    let mut next = folder.source(&key)?.clone();
+    let has = imported_names(&next);
+    for (name, line) in needs {
+        if !has.contains_key(&name) {
+            next = add_import(&next, &line);
+        }
+    }
+    folder.set_source(&key, next);
+    Ok(())
+}
+
+/// The imports of the components inside a frame becoming the component
+/// `file`, rewritten for that file's folder.
+fn imports_for(source: &str, element: &Element, key: &str, file: &str) -> Vec<String> {
+    let draft_dir = format!("{}/{key}", crate::sketches::DRAFTS_DIR);
+    let file_dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    needs_of(source, element)
+        .into_iter()
+        .map(|(_, line)| rebased_import(&line, &draft_dir, file_dir))
+        .collect()
+}
+
+/// An import line written in `from_dir` rewritten for a file in `to_dir`,
+/// both relative to the project; a module that isn't relative stays.
+fn rebased_import(line: &str, from_dir: &str, to_dir: &str) -> String {
+    let Some(quote_at) = line.rfind(['"', '\'']) else {
+        return line.to_owned();
+    };
+    let Some(open_at) = line
+        .get(..quote_at)
+        .and_then(|before| before.rfind(['"', '\'']))
+    else {
+        return line.to_owned();
+    };
+    let module = line.get(open_at + 1..quote_at).unwrap_or_default();
+    if !module.starts_with("./") && !module.starts_with("../") {
+        return line.to_owned();
+    }
+    let mut target: Vec<&str> = from_dir
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    for part in module.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                let _up = target.pop();
+            }
+            part => target.push(part),
+        }
+    }
+    let here: Vec<&str> = to_dir.split('/').filter(|part| !part.is_empty()).collect();
+    let shared = here
+        .iter()
+        .zip(&target)
+        .take_while(|(one, other)| one == other)
+        .count();
+    let ups = here.len().saturating_sub(shared);
+    let rest = target.get(shared..).unwrap_or_default().join("/");
+    let relative = if ups == 0 {
+        format!("./{rest}")
+    } else {
+        format!("{}{rest}", "../".repeat(ups))
+    };
+    format!(
+        "{}{relative}{}",
+        line.get(..=open_at).unwrap_or_default(),
+        line.get(quote_at..).unwrap_or_default()
+    )
 }
 
 /// Puts an element's text (written at `from` indentation), whose id is
@@ -1251,18 +1346,14 @@ fn fresh_copy(folder: &mut Folder, source: &str) -> Result<(String, String, Need
         let Some(stale) = first_stale(&element, &fresh) else {
             break;
         };
-        let id = folder.new_id();
-        match stale
+        if let Some(Value::Expression(_)) = stale
             .attr("data-mt-node")
             .and_then(|attr| attr.value.as_ref())
         {
-            Some(Value::Text { inner, .. }) => text.replace_range(inner.clone(), &id),
-            Some(Value::Expression(_)) => return Err(refused("an id is code".to_owned())),
-            None => {
-                let at = attrs_end(stale);
-                text.insert_str(at, &format!(" data-mt-node=\"{id}\""));
-            }
+            return Err(refused("an id is code".to_owned()));
         }
+        let id = folder.new_id();
+        put_id(&mut text, stale, &id);
         let _root = root.get_or_insert_with(|| id.clone());
         let _new = fresh.insert(id);
     }
@@ -1346,7 +1437,7 @@ fn first_stale<'a>(
 }
 
 fn count_unstamped(element: &Element) -> u32 {
-    let own = u32::from(!element.name.is_empty() && element.attr("data-mt-node").is_none());
+    let own = u32::from(!element.name.is_empty() && element.text_attr("data-mt-node").is_none());
     element
         .elements()
         .map(count_unstamped)
@@ -1462,9 +1553,7 @@ impl Core {
             apply(&mut folder, op, &mut created)?;
         }
         let after = folder.files(&dir)?;
-        restore(&dir, &after)?;
-        self.save_sketch_home(&sketch, &dir)?;
-        let renderable = self.write_sketch_scaffold(&root)?;
+        let renderable = self.put_sketch(&sketch, &root, &dir, &after, &before)?;
         if step && before != after {
             self.remember_step(sketch_id, before, after)?;
         }
@@ -1488,17 +1577,13 @@ impl Core {
         let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
         let _turn = self.sketch_turn()?;
         let now = snapshot(&dir)?;
-        {
+        let wanted = {
             let mut all = self
                 .sketch_steps
                 .lock()
                 .map_err(|_poisoned| CoreError::LockPoisoned)?;
             let steps = all.entry(sketch_id).or_default();
-            let (from, to) = if redo {
-                (&mut steps.redo, &mut steps.undo)
-            } else {
-                (&mut steps.undo, &mut steps.redo)
-            };
+            let from = if redo { &steps.redo } else { &steps.undo };
             let Some((before, after)) = from.last() else {
                 return Err(CoreError::invalid(if redo {
                     "Nothing to redo in this sketch."
@@ -1516,13 +1601,25 @@ impl Core {
                     "The sketch changed since, so going back would lose those changes.",
                 ));
             }
-            restore(&dir, wanted)?;
+            wanted.clone()
+        };
+        let renderable = self.put_sketch(&sketch, &root, &dir, &wanted, &now)?;
+        // Written: only now does the step move.
+        {
+            let mut all = self
+                .sketch_steps
+                .lock()
+                .map_err(|_poisoned| CoreError::LockPoisoned)?;
+            let steps = all.entry(sketch_id).or_default();
+            let (from, to) = if redo {
+                (&mut steps.redo, &mut steps.undo)
+            } else {
+                (&mut steps.undo, &mut steps.redo)
+            };
             if let Some(step) = from.pop() {
                 to.push(step);
             }
         }
-        self.save_sketch_home(&sketch, &dir)?;
-        let renderable = self.write_sketch_scaffold(&root)?;
         let folder = Folder::load(&dir)?;
         let board = board_of(sketch, renderable, &folder);
         self.commit(id, |_tx| {
@@ -1532,6 +1629,46 @@ impl Core {
                 created: Vec::new(),
             })
         })
+    }
+
+    /// Writes a sketch's files to its worktree, its home and the route that
+    /// shows them. If any of it fails, both go back to `before`.
+    fn put_sketch(
+        &self,
+        sketch: &Sketch,
+        root: &Path,
+        dir: &Path,
+        files: &Files,
+        before: &Files,
+    ) -> Result<bool, CoreError> {
+        let written = restore(dir, files)
+            .and_then(|()| self.save_sketch_home(sketch, dir))
+            .and_then(|()| self.write_sketch_scaffold(root));
+        written.map_err(|error| match self.put_back(sketch, root, dir, before) {
+            Ok(()) => error,
+            Err(again) => CoreError::invalid(format!(
+                "{error}. Putting the sketch back failed too, so its files may be half written: {again}"
+            )),
+        })
+    }
+
+    fn put_back(
+        &self,
+        sketch: &Sketch,
+        root: &Path,
+        dir: &Path,
+        before: &Files,
+    ) -> Result<(), CoreError> {
+        restore(dir, before)?;
+        let home = self.sketch_home(sketch.repository_id, sketch.id);
+        if home.is_dir() {
+            restore(&home, before)?;
+        }
+        // The route only lists the drafts; the error already says why it failed.
+        if let Err(error) = self.write_sketch_scaffold(root) {
+            tracing::warn!(sketch = %sketch.id, %error, "couldn't rewrite the sketch's route after putting it back");
+        }
+        Ok(())
     }
 
     fn remember_step(
@@ -1602,7 +1739,7 @@ impl Core {
                 repository_id: Some(sketch.repository_id),
             });
         }
-        let (before, prop_names) = {
+        let (before, after, prop_names) = {
             let _turn = self.sketch_turn()?;
             let before = snapshot(&dir)?;
             let mut folder = Folder::load(&dir)?;
@@ -1619,8 +1756,9 @@ impl Core {
                 .unwrap_or_default()
                 .to_owned();
             let from = jsx::indent_at(&source, element.start);
+            let uses = imports_for(&source, &element, &sketch.key, &file);
             let (built, prop_names) =
-                component_source(&root, &file, &component, &text, &from, props)?;
+                component_source(&root, &file, &component, &text, &from, props, &uses)?;
             // In the draft: an instance, keeping the frame's place.
             let (_, placement) = without_placement(&plain_classes(&element)?);
             let classes = if placement.is_empty() {
@@ -1642,18 +1780,20 @@ impl Core {
             }
             folder.set_source(&key, next);
             let written = root.join(&file);
+            crate::sketches::no_links(&root, &written)?;
             if let Some(parent) = written.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&written, &built)?;
             let after = folder.files(&dir)?;
-            restore(&dir, &after)?;
-            self.save_sketch_home(&sketch, &dir)?;
-            let _renderable = self.write_sketch_scaffold(&root)?;
+            if let Err(error) = self.put_sketch(&sketch, &root, &dir, &after, &before) {
+                let _removed = std::fs::remove_file(&written);
+                return Err(error);
+            }
             // Undo can't take back the component file or its agent, so
             // Convert isn't a step, and nothing before it can be undone.
             self.forget_sketch_steps(sketch_id)?;
-            (before, prop_names)
+            (before, after, prop_names)
         };
         let started = self
             .stream_and_repository(stream_id, "Converting needs a repository.")
@@ -1672,15 +1812,33 @@ impl Core {
                     crate::design_progress::DesignWorkKind::Describe,
                 )
             });
-        if started.is_err() {
-            // Nothing half done: the component goes and the frame comes back.
-            let _turn = self.sketch_turn()?;
-            let _removed = std::fs::remove_file(root.join(&file));
-            restore(&dir, &before)?;
-            self.save_sketch_home(&sketch, &dir)?;
-            let _renderable = self.write_sketch_scaffold(&root)?;
+        if let Err(error) = &started {
+            self.unconvert(&sketch, &root, &dir, &file, (&before, &after), error)?;
         }
         started
+    }
+
+    /// Takes back a conversion whose agent didn't start: the component goes
+    /// and the frame comes back, unless the sketch changed meanwhile.
+    fn unconvert(
+        &self,
+        sketch: &Sketch,
+        root: &Path,
+        dir: &Path,
+        file: &str,
+        (before, after): (&Files, &Files),
+        error: &CoreError,
+    ) -> Result<(), CoreError> {
+        let _turn = self.sketch_turn()?;
+        // Going back would lose those edits, and the draft uses the component.
+        if &snapshot(dir)? != after {
+            return Err(CoreError::invalid(format!(
+                "The component was written to {file}, but its design agent couldn't start: {error}. The sketch changed meanwhile, so the component and its instance stay."
+            )));
+        }
+        let _renderable = self.put_sketch(sketch, root, dir, before, after)?;
+        let _removed = std::fs::remove_file(root.join(file));
+        Ok(())
     }
 }
 
@@ -1856,6 +2014,7 @@ fn component_source(
     text: &str,
     from: &str,
     props: &[DraftProp],
+    uses: &[String],
 ) -> Result<(String, Vec<String>), CoreError> {
     let mut text = text.to_owned();
     let mut defaults = Vec::new();
@@ -1932,6 +2091,9 @@ fn component_source(
     let mut imports = "import type { ComponentProps } from \"react\";\n".to_owned();
     if let Some(cn) = cn {
         let _written = writeln!(imports, "import {{ cn }} from \"{cn}\";");
+    }
+    for line in uses {
+        imports.push_str(line);
     }
     let names: Vec<String> = defaults.iter().map(|(name, _)| name.clone()).collect();
     let props_type = if names.is_empty() {

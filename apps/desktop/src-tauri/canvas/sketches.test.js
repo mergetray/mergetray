@@ -731,3 +731,115 @@ describe("leaving the sketch from Layers", () => {
     token.remove();
   });
 });
+
+describe("switching sketches", () => {
+  const settle = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
+  const OTHER = { ...SKETCH, id: "s2", key: "later", name: "Later", position: 1 };
+  const boardA = { ...boardOf([card(), loose]), background: "#ff0000" };
+  const boardB = { sketch: OTHER, route: "/mergetray/drafts/later", renderable: true, drafts: [], background: null };
+  const real = globalThis.fetch;
+  let held = null; // an edit's answer, kept back until the test lets it go
+  let boardFails = false;
+  let editFails = false;
+  const answer = (value, status = 200) => new Response(typeof value === "string" ? value : JSON.stringify(value), { status });
+  const rowOf = (id) => document.querySelector(`.sketch-row[data-id="${id}"]`);
+  const openRow = async (id) => {
+    rowOf(id).querySelector(".open").click();
+    await settle();
+  };
+  const ground = () => document.getElementById("board").style.getPropertyValue("--board-ground");
+
+  beforeAll(async () => {
+    globalThis.fetch = async (url, options = {}) => {
+      const body = options.body ? JSON.parse(options.body) : null;
+      if (!body) return real(url, options);
+      asked.push(body);
+      switch (body.ask) {
+        case "list":
+          return answer([SKETCH, OTHER]);
+        case "board":
+          if (body.sketchId === "s2" && boardFails) return answer("The sketch's files are missing.", 422);
+          return answer(body.sketchId === "s2" ? boardB : boardA);
+        case "edit":
+          if (editFails) return answer("The draft changed on disk.", 409);
+          if (held) return new Promise((resolve) => held.push(() => resolve(answer({ type: "draft_edited", streamId: STREAM, board: boardA, created: [] }))));
+          return answer({ type: "draft_edited", streamId: STREAM, board: body.sketchId === "s2" ? boardB : boardA, created: [] });
+        default:
+          return real(url, options);
+      }
+    };
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await settle();
+  });
+
+  const openA = async () => {
+    await openRow("s1");
+    helperSays({ type: "board", sketch: "ideas", origin: { x: -400, y: -400 }, size: { w: 1200, h: 900 }, nodes: { n1: { x: 0, y: 0, w: 240, h: 160 }, n2: { x: 16, y: 12, w: 30, h: 20 }, n3: { x: 400, y: 0, w: 20, h: 20 } } });
+    await settle();
+  };
+
+  it("keeps an edit's late answer from the sketch it left off the one now open", async () => {
+    await openA();
+    expect(ground()).toBe("#ff0000");
+    held = [];
+    helperSays({ type: "step", changes: [{ node: "n3", name: "opacity", after: "0.5" }] });
+    await settle(350);
+    expect(held.length).toBe(1);
+    await openRow("s2");
+    expect(ground()).toBe("");
+    held.forEach((release) => release());
+    held = null;
+    await settle();
+    // Still the other sketch's board, and its row is the open one.
+    expect(ground()).toBe("");
+    expect(rowOf("s2").getAttribute("aria-current")).toBe("true");
+  });
+
+  it("saves text being edited to its own sketch before opening another", async () => {
+    await openA();
+    helperSays({ type: "board-selected", node: "n2" });
+    await settle();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const editor = document.querySelector("#board-marks .editor");
+    expect(editor).not.toBe(null);
+    editor.textContent = "Plus";
+    asked.length = 0;
+    await openRow("s2");
+    expect(asked.filter((body) => body.ask === "edit")).toEqual([expect.objectContaining({ sketchId: "s1", ops: [{ type: "set_text", node: "n2", text: "Plus" }] })]);
+    expect(document.querySelector("#board-marks .editor")).toBe(null);
+  });
+
+  it("stays on the open sketch when another's board can't be read", async () => {
+    await openA();
+    boardFails = true;
+    await openRow("s2");
+    boardFails = false;
+    expect(rowOf("s1").getAttribute("aria-current")).toBe("true");
+    expect(rowOf("s2").getAttribute("aria-current")).toBe("false");
+    expect(ground()).toBe("#ff0000");
+    expect(document.getElementById("sketches-section").textContent).toContain("The sketch's files are missing.");
+    // What's done next goes to the sketch on the board.
+    asked.length = 0;
+    helperSays({ type: "step", changes: [{ node: "n3", name: "opacity", after: "0.4" }] });
+    await settle(350);
+    expect(asked.filter((body) => body.ask === "edit").map((body) => body.sketchId)).toEqual(["s1"]);
+  });
+
+  it("says so in Sketches when text being typed can't be saved as the sketch closes", async () => {
+    await openA();
+    helperSays({ type: "board-selected", node: "n2" });
+    await settle();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    document.querySelector("#board-marks .editor").textContent = "Plus";
+    editFails = true;
+    const screen = document.createElement("button");
+    screen.dataset.route = "/";
+    document.getElementById("layers").append(screen);
+    screen.click();
+    screen.remove();
+    await settle();
+    editFails = false;
+    expect(document.body.classList.contains("sketching")).toBe(false);
+    expect(document.getElementById("sketches-section").textContent).toContain("“Ideas”: your last change wasn't saved. The draft changed on disk.");
+  });
+});

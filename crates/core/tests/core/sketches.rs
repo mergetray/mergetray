@@ -263,6 +263,68 @@ fn opening_in_another_stream_saves_back_and_moves_the_copy() {
 }
 
 #[test]
+fn opening_elsewhere_waits_while_an_agent_works_where_it_is() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (first, first_root) = next_app(&h, &fixture, "First");
+    let (second, _second_root) = next_app(&h, &fixture, "Second");
+    let id = new_sketch(&h, first, "Ideas");
+    let (_session, _) = h.start_session(first, "hang").unwrap();
+    let message = h
+        .dispatch(Action::OpenSketch {
+            stream_id: second,
+            sketch_id: id,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("agent"), "{message}");
+    assert!(
+        first_root
+            .join(".mergetray/drafts/ideas/board.json")
+            .exists()
+    );
+    assert_eq!(
+        h.core.sketches(second).unwrap()[0].open_in_stream_id,
+        Some(first)
+    );
+}
+
+#[test]
+fn sketch_files_are_never_written_through_a_symlink() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let outside = tempfile::tempdir().unwrap();
+    let theirs = outside.path().join("theirs.txt");
+    std::fs::write(&theirs, "keep me").unwrap();
+    // A file in the sketch's folder that points out of the worktree.
+    std::fs::create_dir_all(root.join(".mergetray/drafts/ideas")).unwrap();
+    std::os::unix::fs::symlink(&theirs, root.join(".mergetray/drafts/ideas/board.json")).unwrap();
+    let message = h
+        .dispatch(Action::CreateSketch {
+            stream_id: stream,
+            name: "Ideas".to_owned(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("symlink"), "{message}");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep me");
+    // Or a folder on the way there.
+    std::fs::remove_dir_all(root.join(".mergetray")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join(".mergetray")).unwrap();
+    let message = h
+        .dispatch(Action::CreateSketch {
+            stream_id: stream,
+            name: "Ideas".to_owned(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("symlink"), "{message}");
+    assert!(!outside.path().join("drafts").exists());
+    assert!(h.core.sketches(stream).unwrap().is_empty());
+}
+
+#[test]
 fn save_back_picks_up_an_agents_edit() {
     let h = harness();
     let fixture = h.register_clone("site");
@@ -337,6 +399,72 @@ fn retiring_saves_sketches_first_and_a_failed_save_stops_it() {
         std::fs::read_to_string(other_root.join(".mergetray/drafts/ideas").join(&name)).unwrap(),
         edited
     );
+}
+
+#[test]
+fn releasing_a_local_checkout_saves_its_sketches_first() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let ActionOutcome::StreamCreated { stream } = h
+        .dispatch(Action::CreateStream {
+            title: "Pricing".to_owned(),
+            intent: String::new(),
+            repository_id: Some(fixture.repository),
+            parent_id: None,
+            source: None,
+            local_checkout: true,
+            kind: Some(mergetray_core::domain::StreamKind::Delivery),
+        })
+        .unwrap()
+    else {
+        panic!("expected a stream");
+    };
+    let (stream, root) = (stream.id, fixture.clone.clone());
+    std::fs::write(
+        root.join("package.json"),
+        "{ \"dependencies\": { \"next\": \"15.0.0\" }, \"devDependencies\": { \"tailwindcss\": \"^4.1.0\" } }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src/app")).unwrap();
+    std::fs::write(root.join("src/app/layout.tsx"), "export default 1;\n").unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "app"]);
+    let id = new_sketch(&h, stream, "Ideas");
+    let (_, created) = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let name = format!("{}.draft.tsx", created[0]);
+    let draft = root.join(".mergetray/drafts/ideas").join(&name);
+    let edited = std::fs::read_to_string(&draft)
+        .unwrap()
+        .replace("h-[160px]", "h-[90px]");
+    std::fs::write(&draft, &edited).unwrap();
+
+    // Its home can't be written: the checkout stays this stream's, saying why.
+    let saved = home(&h, &fixture, id);
+    std::fs::remove_dir_all(&saved).unwrap();
+    std::fs::write(&saved, "in the way").unwrap();
+    let refused = h.dispatch(Action::RetireEnvironment {
+        stream_id: stream,
+        force: false,
+    });
+    std::fs::remove_file(&saved).unwrap();
+    let message = refused.unwrap_err().to_string();
+    assert!(message.contains("“Ideas”"), "{message}");
+    assert!(
+        h.detail(stream)
+            .environment
+            .is_some_and(|environment| environment.environment.state
+                == mergetray_core::domain::EnvironmentState::Active)
+    );
+
+    // Released: the folder stays, and its sketch's latest files are home.
+    let _released = h
+        .dispatch(Action::RetireEnvironment {
+            stream_id: stream,
+            force: false,
+        })
+        .unwrap();
+    assert!(draft.exists());
+    assert_eq!(std::fs::read_to_string(saved.join(&name)).unwrap(), edited);
 }
 
 #[test]

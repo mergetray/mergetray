@@ -370,7 +370,7 @@ pub(crate) fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, CoreErro
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(entry.path());
-            } else if kind.is_file() {
+            } else if kind.is_file() && !is_staged(&entry.file_name().to_string_lossy()) {
                 let path = entry.path();
                 let relative = path
                     .strip_prefix(dir)
@@ -384,18 +384,87 @@ pub(crate) fn snapshot(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, CoreErro
     Ok(files)
 }
 
-/// Makes `dir` hold exactly `files`, writing only what differs.
+/// Refuses a symlink anywhere from `base` down to `path`: a repository can
+/// hold one pointing out of the worktree, and a write would follow it.
+pub(crate) fn no_links(base: &Path, path: &Path) -> Result<(), CoreError> {
+    let below = path.strip_prefix(base).unwrap_or(path);
+    let mut at = base.to_path_buf();
+    for part in std::iter::once(None).chain(below.components().map(Some)) {
+        if let Some(part) = part {
+            at.push(part);
+        }
+        match std::fs::symlink_metadata(&at) {
+            Ok(found) if found.file_type().is_symlink() => {
+                return Err(CoreError::invalid(format!(
+                    "{} is a symlink. Sketch files aren't written through one.",
+                    at.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// A file [`stage`] wrote and a failure left behind.
+fn is_staged(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".mergetray")
+}
+
+/// Writes `contents` beside `target`, to be moved over it. The new file is
+/// made fresh, so a symlink in its place is never followed.
+fn stage(target: &Path, contents: &[u8]) -> Result<PathBuf, CoreError> {
+    use std::io::Write as _;
+    let name = target
+        .file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy());
+    let staged = target.with_file_name(format!(
+        ".{name}.{}.mergetray",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut file| file.write_all(contents).and_then(|()| file.sync_all()));
+    if let Err(error) = written {
+        let _removed = std::fs::remove_file(&staged);
+        return Err(error.into());
+    }
+    Ok(staged)
+}
+
+/// Makes `dir` hold exactly `files`, writing only what differs. Every new
+/// file is written aside first, so a failed write changes nothing.
 pub(crate) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), CoreError> {
+    no_links(dir, dir)?;
     std::fs::create_dir_all(dir)?;
     let now = snapshot(dir)?;
-    for (path, contents) in files {
-        if now.get(path) != Some(contents) {
+    let mut staged = Vec::new();
+    let mut ready = || -> Result<(), CoreError> {
+        for (path, contents) in files {
+            if now.get(path) == Some(contents) {
+                continue;
+            }
             let target = dir.join(path);
+            no_links(dir, &target)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(target, contents)?;
+            staged.push((stage(&target, contents)?, target));
         }
+        Ok(())
+    };
+    if let Err(error) = ready() {
+        for (aside, _) in &staged {
+            let _removed = std::fs::remove_file(aside);
+        }
+        return Err(error);
+    }
+    for (aside, target) in &staged {
+        std::fs::rename(aside, target)?;
     }
     for path in now.keys() {
         if !files.contains_key(path) {
@@ -447,14 +516,17 @@ fn up_to_root(dir: &str) -> String {
     "../".repeat(dir.split('/').count())
 }
 
-fn write_if_changed(path: &Path, contents: &str) -> Result<(), CoreError> {
+/// Writes a file under the worktree's `root`, through no symlink.
+fn write_if_changed(root: &Path, path: &Path, contents: &str) -> Result<(), CoreError> {
+    no_links(root, path)?;
     if std::fs::read_to_string(path).ok().as_deref() == Some(contents) {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, contents)?;
+    let staged = stage(path, contents.as_bytes())?;
+    std::fs::rename(&staged, path)?;
     Ok(())
 }
 
@@ -542,11 +614,13 @@ struct BoardId {
 /// Lists each open sketch's board and drafts explicitly: Turbopack can't glob.
 fn write_index(root: &Path) -> Result<(), CoreError> {
     let dir = root.join(DRAFTS_DIR);
+    no_links(root, &dir)?;
     std::fs::create_dir_all(&dir)?;
     let mut keys = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join(BOARD_FILE).is_file() {
+        let hidden = entry.file_name().to_string_lossy().starts_with('.');
+        if !hidden && entry.file_type()?.is_dir() && entry.path().join(BOARD_FILE).is_file() {
             keys.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
@@ -589,7 +663,7 @@ fn write_index(root: &Path) -> Result<(), CoreError> {
     let index = format!(
         "// Written by MergeTray for the Design canvas's sketches. Not committed (see .git/info/exclude).\nimport type {{ ComponentType }} from \"react\";\n{imports}\nexport type Board = {{ drafts: {{ id: string; x: number; y: number }}[] }};\n\nexport const sketches: Record<string, {{ board: Board; drafts: Record<string, ComponentType> }}> = {{\n{entries}}};\n"
     );
-    write_if_changed(&dir.join("index.ts"), &index)
+    write_if_changed(root, &dir.join("index.ts"), &index)
 }
 
 impl Core {
@@ -604,7 +678,7 @@ impl Core {
         self.deps.chats_root.with_file_name("sketches")
     }
 
-    fn sketch_home(&self, repository_id: RepositoryId, id: SketchId) -> PathBuf {
+    pub(crate) fn sketch_home(&self, repository_id: RepositoryId, id: SketchId) -> PathBuf {
         self.sketches_root()
             .join(repository_id.to_string())
             .join(id.to_string())
@@ -629,6 +703,7 @@ impl Core {
             ));
         }
         let folder = root.join(DRAFTS_DIR).join(&found.key);
+        no_links(&root, &folder)?;
         let sketch = present(&conn, found)?;
         Ok((sketch, root, folder))
     }
@@ -647,8 +722,16 @@ impl Core {
         if let Some(app) = app {
             let dir = route_dir(app);
             let drafts = format!("{}{DRAFTS_DIR}", up_to_root(&dir));
-            write_if_changed(&root.join(&dir).join("page.tsx"), &route_page(&drafts))?;
-            write_if_changed(&root.join(&dir).join("drafts.css"), &route_css(&drafts))?;
+            write_if_changed(
+                root,
+                &root.join(&dir).join("page.tsx"),
+                &route_page(&drafts),
+            )?;
+            write_if_changed(
+                root,
+                &root.join(&dir).join("drafts.css"),
+                &route_css(&drafts),
+            )?;
             excluded.push(format!("/{app}/mergetray/drafts/"));
         }
         self.exclude(root, &excluded)?;
@@ -720,8 +803,10 @@ impl Core {
         let home = self.sketch_home(repository_id, sketch_id);
         let board = crate::drafts::empty_board();
         let files = BTreeMap::from([(BOARD_FILE.to_owned(), board.into_bytes())]);
+        let here = root.join(DRAFTS_DIR).join(&key);
+        no_links(&root, &here)?;
         restore(&home, &files)?;
-        restore(&root.join(DRAFTS_DIR).join(&key), &files)?;
+        restore(&here, &files)?;
         let _renderable = self.write_sketch_scaffold(&root)?;
         let now = self.now();
         self.commit(id, |tx| {
@@ -909,26 +994,55 @@ impl Core {
                 }
                 Some(_) | None => None,
             };
+            // An agent working there could write to it after it's saved and
+            // before it's gone, so it waits for the agent.
+            if let Some((open, _)) = &before {
+                let working = crate::sessions::store::sessions_for_stream(&conn, *open, 50)?
+                    .iter()
+                    .any(|session| session.ended_at.is_none() && session.state.is_active());
+                if working {
+                    return Err(CoreError::Conflict {
+                        message: format!(
+                            "“{}” is open in a stream where an agent is working. Open it here once that agent's turn ends.",
+                            found.name
+                        ),
+                        stream_id: Some(stream_id),
+                        repository_id: Some(found.repository_id),
+                    });
+                }
+            }
             (found, root, before)
         };
         let home = self.sketch_home(found.repository_id, sketch_id);
         if let Some((_, before_root)) = &before {
             let folder = before_root.join(DRAFTS_DIR).join(&found.key);
+            no_links(before_root, &folder)?;
             if folder.is_dir() {
-                let files = snapshot(&folder)?;
-                restore(&home, &files).map_err(|error| CoreError::Conflict {
-                    message: format!(
-                        "Couldn't save “{}” back from the stream it's open in: {error}",
-                        found.name
-                    ),
-                    stream_id: Some(stream_id),
-                    repository_id: Some(found.repository_id),
-                })?;
-                std::fs::remove_dir_all(&folder)?;
+                // Moved aside first, so what's saved is all it will ever hold.
+                let aside = folder.with_file_name(format!(
+                    ".{}.{}.leaving",
+                    found.key,
+                    uuid::Uuid::new_v4().simple()
+                ));
+                std::fs::rename(&folder, &aside)?;
+                let saved = snapshot(&aside).and_then(|files| restore(&home, &files));
+                if let Err(error) = saved {
+                    let _back = std::fs::rename(&aside, &folder);
+                    return Err(CoreError::Conflict {
+                        message: format!(
+                            "Couldn't save “{}” back from the stream it's open in: {error}",
+                            found.name
+                        ),
+                        stream_id: Some(stream_id),
+                        repository_id: Some(found.repository_id),
+                    });
+                }
+                std::fs::remove_dir_all(&aside)?;
             }
             write_index(before_root)?;
         }
         let here = root.join(DRAFTS_DIR).join(&found.key);
+        no_links(&root, &here)?;
         let already = found.open_in_stream_id == Some(stream_id) && here.is_dir();
         if !already {
             let files = snapshot(&home)?;

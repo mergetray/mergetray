@@ -130,6 +130,7 @@
   let sketches = [];
   let listFailed = "";
   let openId = null; // the sketch on the board
+  let opening = 0; // counts each board shown, so an answer for an earlier one is dropped
   let board = null; // its SketchBoard, as the core last said
   let items = []; // board.flatten(...)
   let boxes = {}; // from the helper, on the board
@@ -458,8 +459,9 @@
     // Someone (an agent, an editor) added layers without ids: give them some, so they can be picked.
     if (board?.unstamped > 0 && !stamping) {
       stamping = true;
+      const at = opening;
       ask({ ask: "stamp", sketchId: openId })
-        .then((outcome) => outcome?.board && setBoard(outcome.board))
+        .then((outcome) => at === opening && outcome?.board && setBoard(outcome.board))
         .catch(showError)
         .finally(() => (stamping = false));
     }
@@ -500,8 +502,12 @@
     // and the preview has to stay until that render, not come off at the answer.
     toPage({ type: "board-settle" });
     const before = JSON.stringify(board?.drafts ?? null);
+    const at = opening;
+    const writing = openId;
     try {
-      const outcome = await ask({ ask: "edit", sketchId: openId, ops });
+      const outcome = await ask({ ask: "edit", sketchId: writing, ops });
+      // Another sketch is on the board now: this answer is about one that isn't.
+      if (at !== opening) return null;
       const created = outcome?.created ?? [];
       // Each stand-in learns its layer's id: it goes once the real one renders.
       standIns.forEach((key, index) => {
@@ -524,6 +530,18 @@
         pending = pending.filter((one) => !standIns.includes(one.key));
         selected = selected.filter((id) => !standIns.includes(id));
       }
+      if (at !== opening) {
+        // Closed (not replaced by another sketch) while this was writing, such as text
+        // being typed when a screen row was clicked: the board's banner is gone, so the
+        // Sketches list says it didn't save.
+        if (!openId) {
+          const name = sketches.find((one) => one.id === writing)?.name;
+          const message = caught instanceof Error ? caught.message : String(caught);
+          listFailed = `${name ? `“${name}”: ` : ""}your last change wasn't saved. ${message}`;
+          drawList();
+        }
+        return null;
+      }
       showError(caught);
       paintSoon();
       return null;
@@ -532,11 +550,12 @@
   async function stepSketch(way) {
     if (!openId) return;
     toPage({ type: "board-settle" });
+    const at = opening;
     try {
       const outcome = await ask({ ask: "undo", sketchId: openId, redo: way === "redo" });
-      setBoard(outcome.board);
+      if (at === opening) setBoard(outcome.board);
     } catch (caught) {
-      showError(caught);
+      if (at === opening) showError(caught);
     }
   }
 
@@ -665,12 +684,18 @@
         if (elsewhere && !confirm(elsewhere)) return;
         sketches = (await ask({ ask: "open", sketchId: id })).sketches;
       }
+      // Text being typed goes to its own sketch before another one opens.
+      await finishEditing();
+      // The sketch on the board stays the one everything goes to until the other's board is read.
+      const next = await ask({ ask: "board", sketchId: id });
+      opening += 1;
       openId = id;
       selected = [];
       boxes = {};
       pending = [];
       pageUrl = null;
-      setBoard(await ask({ ask: "board", sketchId: id }));
+      listFailed = "";
+      setBoard(next);
       show(true);
       await loadPage();
     } catch (caught) {
@@ -682,6 +707,7 @@
   function show(on) {
     if (!on) {
       finishEditing();
+      opening += 1;
       openId = null;
       board = null;
       items = [];
@@ -1254,7 +1280,9 @@
           props: props.filter((prop) => prop.check.checked).map((prop) => ({ node: prop.node, name: prop.propName.value.trim() })),
         });
         close();
-        setBoard(await ask({ ask: "board", sketchId: openId }));
+        const at = opening;
+        const next = await ask({ ask: "board", sketchId: openId });
+        if (at === opening) setBoard(next);
         toPage({ type: "board-settle" });
         // The Design system section follows the agent writing its design file.
         window.mergetrayFollowDesign?.();
@@ -1320,10 +1348,12 @@
     editor.remove();
     editor = null;
     getSelection()?.removeAllRanges();
-    if (!text.trim()) write([{ type: "delete", node: done.id }]);
-    else if (text !== done.before) write([{ type: "set_text", node: done.id, text }]);
+    let written = null;
+    if (!text.trim()) written = write([{ type: "delete", node: done.id }]);
+    else if (text !== done.before) written = write([{ type: "set_text", node: done.id, text }]);
     else toPage({ type: "board-clear" });
     paintSoon();
+    return written;
   }
 
   /* The mouse */

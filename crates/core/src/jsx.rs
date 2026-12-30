@@ -406,35 +406,31 @@ impl Element {
     }
 }
 
-/// A JavaScript string literal's value.
+/// A JavaScript string literal's value, when `literal` is one literal and nothing
+/// else (`'a' + b` isn't), and a template one has no `${…}`.
 fn string_literal(literal: &str) -> Option<String> {
     if literal.starts_with('"') {
         return serde_json::from_str(literal).ok();
     }
-    let inner = literal
-        .strip_prefix('\'')
-        .and_then(|rest| rest.strip_suffix('\''))
-        .or_else(|| {
-            literal
-                .strip_prefix('`')
-                .and_then(|rest| rest.strip_suffix('`'))
-                .filter(|inner| !inner.contains("${"))
-        })?;
+    let mut letters = literal.chars();
+    let quote = letters
+        .next()
+        .filter(|quote| *quote == '\'' || *quote == '`')?;
     let mut value = String::new();
-    let mut letters = inner.chars();
     while let Some(letter) = letters.next() {
-        if letter == '\\' {
-            match letters.next() {
-                Some('n') => value.push('\n'),
-                Some('t') => value.push('\t'),
-                Some(other) => value.push(other),
-                None => {}
-            }
-        } else {
-            value.push(letter);
+        match letter {
+            '\\' => match letters.next()? {
+                'n' => value.push('\n'),
+                't' => value.push('\t'),
+                other => value.push(other),
+            },
+            // Its closing quote has to be the last thing.
+            _ if letter == quote => return letters.as_str().is_empty().then_some(value),
+            '$' if quote == '`' && letters.as_str().starts_with('{') => return None,
+            _ => value.push(letter),
         }
     }
-    Some(value)
+    None
 }
 
 /// What a JSX text shows: lines trimmed, blank ones dropped, joined by spaces.
@@ -683,6 +679,27 @@ mod tests {
             "Hello there"
         );
         assert_eq!(string_literal("'it\\'s'").as_deref(), Some("it's"));
+    }
+
+    #[test]
+    fn a_string_is_one_literal_and_nothing_after_it() {
+        assert_eq!(string_literal("`a\\`b`").as_deref(), Some("a`b"));
+        for code in [
+            "'hello' + (globalThis.probe = 1) + 'world'",
+            "`hello` + (globalThis.probe = 1) + `world`",
+            "\"hello\" + (globalThis.probe = 1) + \"world\"",
+            "'a' + 'b'",
+            "'it\\'",
+        ] {
+            assert_eq!(string_literal(code), None, "{code}");
+        }
+        assert!(
+            plain(
+                "<p>{'hello' + (globalThis.probe = 1) + 'world'}</p>",
+                &|_| false
+            )
+            .is_err()
+        );
     }
 
     #[test]

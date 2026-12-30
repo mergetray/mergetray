@@ -7,7 +7,7 @@ use mergetray_core::sketches::{DraftKind, DraftNode, DraftOp, DraftProp};
 
 struct Drawn {
     h: Harness,
-    _fixture: CloneFixture,
+    fixture: CloneFixture,
     stream: StreamId,
     root: PathBuf,
     sketch: SketchId,
@@ -20,7 +20,7 @@ fn drawn() -> Drawn {
     let sketch = new_sketch(&h, stream, "Ideas");
     Drawn {
         h,
-        _fixture: fixture,
+        fixture,
         stream,
         root,
         sketch,
@@ -1249,4 +1249,166 @@ fn an_option_drop_into_a_flex_frame_leaves_a_plain_layer_in_its_flow() {
         !file.contains("absolute") && !file.contains("left-[") && !file.contains("grow"),
         "{file}"
     );
+}
+
+#[test]
+fn an_id_attribute_without_a_value_gets_one_in_its_place() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    // Pasted with a bare `data-mt-node`: it's given an id where the bare one was.
+    let created = d
+        .edit(vec![paste(
+            None,
+            None,
+            40,
+            0,
+            r#"<div className="w-[1px]" data-mt-node data-mt-name="Box" data-mt-kind="rect" />"#,
+        )])
+        .unwrap();
+    let pasted = d.read(&created[0]);
+    assert_eq!(pasted.matches("data-mt-node").count(), 1, "{pasted}");
+    assert!(
+        pasted.contains(&format!(
+            r#"data-mt-node="{}" data-mt-name="Box""#,
+            created[0]
+        )),
+        "{pasted}"
+    );
+    // An agent's element with one is listed without an id, and stamped the same way.
+    let theirs = d.read("n1").replace(
+        "data-mt-kind=\"frame\" />",
+        "data-mt-kind=\"frame\">\n      <span data-mt-node className=\"text-[12px]\">New</span>\n    </div>",
+    );
+    std::fs::write(d.file("n1"), &theirs).unwrap();
+    assert_eq!(
+        d.h.core.sketch_board(d.stream, d.sketch).unwrap().unstamped,
+        1
+    );
+    let ActionOutcome::DraftEdited { board, .. } =
+        d.h.dispatch(Action::StampDraftIds {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+        })
+        .unwrap()
+    else {
+        panic!("expected the board");
+    };
+    assert_eq!(board.unstamped, 0);
+    let stamped = &board.drafts[0].root.children[0].id;
+    assert!(
+        d.read("n1").contains(&format!(
+            r#"<span data-mt-node="{stamped}" className="text-[12px]">New</span>"#
+        )),
+        "{}",
+        d.read("n1")
+    );
+}
+
+/// A frame `n1` holding a converted card `n9`, as Convert leaves an instance.
+fn holding_an_instance(d: &Drawn) -> &'static str {
+    let import = "import { PricingCard } from \"../../../src/components/ui/pricing-card\";\n";
+    let held = d.read("n1").replace(
+        "data-mt-kind=\"frame\" />",
+        "data-mt-kind=\"frame\">\n      <PricingCard className=\"absolute left-[8px] top-[8px]\" data-mt-node=\"n9\" data-mt-name=\"Pricing card\" data-mt-kind=\"instance\" />\n    </div>",
+    );
+    std::fs::write(d.file("n1"), format!("{import}\n{held}")).unwrap();
+    import
+}
+
+fn moved(node: &str, parent: Option<&str>, x: i32, y: i32) -> DraftOp {
+    DraftOp::Move {
+        node: node.to_owned(),
+        parent: parent.map(str::to_owned),
+        index: None,
+        x,
+        y,
+    }
+}
+
+#[test]
+fn an_instance_moved_to_another_draft_takes_its_import() {
+    let d = drawn();
+    let _made = d
+        .edit(vec![frame("Card", 0, 0), frame("Holder", 400, 0)])
+        .unwrap();
+    let import = holding_an_instance(&d);
+    // Into another frame: that frame's draft imports it, once.
+    let _moved = d.edit(vec![moved("n9", Some("n2"), 10, 10)]).unwrap();
+    let holder = d.read("n2");
+    assert_eq!(holder.matches(import).count(), 1, "{holder}");
+    assert!(holder.contains("<PricingCard"), "{holder}");
+    // Out onto the board: a draft of its own, importing it.
+    let _moved = d.edit(vec![moved("n9", None, 0, 300)]).unwrap();
+    let alone = d.read("n9");
+    assert!(alone.starts_with(import), "{alone}");
+    // And a frame holding it, moved into another, brings it along.
+    let _moved = d
+        .edit(vec![
+            moved("n9", Some("n1"), 8, 8),
+            moved("n1", Some("n2"), 0, 0),
+        ])
+        .unwrap();
+    assert!(!d.file("n1").exists());
+    let holder = d.read("n2");
+    assert_eq!(holder.matches(import).count(), 1, "{holder}");
+}
+
+#[test]
+fn converting_a_frame_holding_an_instance_imports_it_from_the_component() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _import = holding_an_instance(&d);
+    library(&d);
+    let _converted =
+        d.h.dispatch(Action::ConvertDraft {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+            node: "n1".to_owned(),
+            name: "Plan box".to_owned(),
+            folder: "ui".to_owned(),
+            props: Vec::new(),
+        })
+        .unwrap();
+    let component = std::fs::read_to_string(d.root.join("src/components/ui/plan-box.tsx")).unwrap();
+    assert!(
+        component.contains("import { PricingCard } from \"./pricing-card\";\n"),
+        "{component}"
+    );
+    assert!(component.contains("<PricingCard className="), "{component}");
+}
+
+#[test]
+fn a_write_or_undo_that_cant_be_saved_home_changes_nothing() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let drawn_card = d.read("n1");
+    // Its home can't be written.
+    let home =
+        d.h.worktrees
+            .path()
+            .join("sketches")
+            .join(d.fixture.repository.to_string())
+            .join(d.sketch.to_string());
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::write(&home, "in the way").unwrap();
+    let edited = d.edit(vec![DraftOp::SetClasses {
+        node: "n1".to_owned(),
+        add: vec!["h-[90px]".to_owned()],
+        remove: Vec::new(),
+    }]);
+    assert!(edited.is_err());
+    assert_eq!(d.read("n1"), drawn_card);
+    let undo = |redo| {
+        d.h.dispatch(Action::UndoDraft {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+            redo,
+        })
+    };
+    assert!(undo(false).is_err());
+    assert_eq!(d.read("n1"), drawn_card);
+    // Once it can be, the step that failed is still there to take back.
+    std::fs::remove_file(&home).unwrap();
+    let _undone = undo(false).unwrap();
+    assert!(!d.file("n1").exists());
 }
