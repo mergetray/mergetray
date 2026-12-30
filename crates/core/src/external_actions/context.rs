@@ -12,8 +12,9 @@ use crate::Core;
 use crate::actions::{Action, ActionOutcome, Actor, ActorKind};
 use crate::context::ContextEdit;
 use crate::context_comments::ContextThread;
+use crate::context_images::ContextImageAnswer;
 use crate::error::CoreError;
-use crate::ids::{ContextCommentId, SessionId, StreamId};
+use crate::ids::{ApprovalId, ContextCommentId, SessionId, StreamId};
 
 use super::SessionToolScope;
 
@@ -144,12 +145,37 @@ fn add_context_image_tool(
     if !std::path::Path::new(path).is_absolute() {
         return Err(CoreError::invalid("Pass the image's absolute path."));
     }
-    if let Some(copied) = core.claim_approved_context_image(session_id, stream_id, path)? {
-        return Ok(json!({
-            "markdown": format!("![]({copied})"),
-            "path": copied,
-            "message": "Paste the Markdown into the doc with edit_context to show the image.",
-        }));
+    let waiting = |approval_id: ApprovalId| {
+        json!({
+            "status": "approval_required",
+            "approvalId": approval_id,
+            "path": path,
+            "message": "Waiting for a person to approve copying this image from outside the worktree. Once approved, call add_context_image with the same path again to get the copied Markdown link.",
+        })
+    };
+    match core.claim_context_image_answer(session_id, stream_id, path)? {
+        Some(ContextImageAnswer::Copied(copied)) => {
+            return Ok(json!({
+                "markdown": format!("![]({copied})"),
+                "path": copied,
+                "message": "Paste the Markdown into the doc with edit_context to show the image.",
+            }));
+        }
+        Some(ContextImageAnswer::Pending(approval_id)) => return Ok(waiting(approval_id)),
+        Some(ContextImageAnswer::Failed(error)) => {
+            return Err(CoreError::invalid(format!(
+                "A person approved the image, but copying it failed: {error}"
+            )));
+        }
+        Some(ContextImageAnswer::Declined(approval_id)) => {
+            return Ok(json!({
+                "status": "declined",
+                "approvalId": approval_id,
+                "path": path,
+                "message": "A person declined copying this image. Calling add_context_image again asks them again.",
+            }));
+        }
+        None => {}
     }
     match core.dispatch(
         Actor::Agent { session_id },
@@ -166,12 +192,7 @@ fn add_context_image_tool(
         Ok(_) => Err(CoreError::invalid("Unexpected context image result.")),
         Err(CoreError::ContextImageApprovalRequired) => {
             let approval_id = core.request_context_image_approval(session_id, stream_id, path)?;
-            Ok(json!({
-                "status": "approval_required",
-                "approvalId": approval_id,
-                "path": path,
-                "message": "Waiting for a person to approve copying this image from outside the worktree. Once approved, call add_context_image with the same path again to get the copied Markdown link.",
-            }))
+            Ok(waiting(approval_id))
         }
         Err(error) => Err(error),
     }

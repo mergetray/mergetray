@@ -604,12 +604,20 @@ pub(crate) fn pending_approvals(
         .map(|column| format!("a.{column}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // Each approval is listed under its session's stream, except that the
+    // Oracle's context-image requests are listed under the stream they copy
+    // into. The Oracle's other approvals stay hidden.
     let mut statement = conn.prepare(&format!(
-        "SELECT {columns}, s.stream_id, st.title
+        "SELECT {columns}, target.id, target.title
          FROM approvals a
          JOIN sessions s ON s.id = a.session_id
          JOIN streams st ON st.id = s.stream_id
-         WHERE a.status = 'pending' AND st.origin != 'oracle'
+         JOIN streams target ON target.id = CASE
+             WHEN st.origin = 'oracle' AND a.kind = 'context_image'
+                 THEN json_extract(a.rpc_request_id, '$.streamId')
+             ELSE s.stream_id
+         END
+         WHERE a.status = 'pending' AND target.origin != 'oracle'
          ORDER BY a.created_at ASC, a.id ASC"
     ))?;
     Ok(statement
