@@ -638,12 +638,28 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
   const unpushed = useEnvironmentInspection(detail.summary.stream.id, true).data?.unpushedCommits;
   return (
     <>
-      <span className="code-branch">{data.branch ?? "detached HEAD"}</span> →{" "}
-      <span className="code-branch">{baseName(data)}</span>
-      {" · "}
-      {data.commits.length === 0
-        ? "no commits yet"
-        : `${plural(data.commits.length, "commit")} ahead`}
+      {data.merged === null ? (
+        <>
+          <span className="code-branch">{data.branch ?? "detached HEAD"}</span> →{" "}
+          <span className="code-branch">{baseName(data)}</span>
+          {" · "}
+          {data.commits.length === 0
+            ? "no commits yet"
+            : `${plural(data.commits.length, "commit")} ahead`}
+        </>
+      ) : (
+        <>
+          Merged into <span className="code-branch">{data.merged.into}</span>
+          {data.merged.commit !== null && (
+            <>
+              {" "}
+              as <code>{data.merged.commit.slice(0, 7)}</code>
+            </>
+          )}
+          {" · "}
+          {plural(data.commits.length, "commit")}
+        </>
+      )}
       {data.uncommittedFiles > 0 && (
         <>
           {" · "}

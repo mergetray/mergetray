@@ -9481,13 +9481,24 @@ export const mockBackend: Backend = {
   streamCode: (streamId, scope) =>
     delay(() => {
       const environment = environments.get(findStream(streamId).id);
-      return environment === undefined || environment.kind === "standalone"
-        ? null
-        : mockCode(
-            environment,
-            scope,
-            mockSessions.find((m) => m.session.streamId === streamId)?.session ?? null,
-          );
+      if (environment === undefined || environment.kind === "standalone") return null;
+      const code = mockCode(
+        environment,
+        scope,
+        mockSessions.find((m) => m.session.streamId === streamId)?.session ?? null,
+      );
+      const merged = mockPulls.find(
+        (p) => p.streamId === streamId && p.snapshot.state === "merged",
+      )?.snapshot;
+      return merged === undefined
+        ? code
+        : {
+            ...code,
+            merged: {
+              into: merged.baseBranch,
+              commit: merged.timeline.findLast((item) => item.kind === "merged")?.sha ?? null,
+            },
+          };
     }),
   contextHistory: (streamId) => delay(() => contextMock.history(findStream(streamId).id)),
   streamDetail: (streamId) =>

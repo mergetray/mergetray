@@ -67,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0036_dingus_skins.sql"),
     include_str!("migrations/0037_stream_pinned.sql"),
     include_str!("migrations/0038_sketches.sql"),
+    include_str!("migrations/0039_stream_merges.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -633,7 +634,13 @@ pub(crate) fn purge_archived_streams(
          )",
         params![&stream_ids_json],
     )?;
-    for table in ["code_reviews", "stream_links", "pull_requests", "terminals"] {
+    for table in [
+        "code_reviews",
+        "stream_links",
+        "pull_requests",
+        "terminals",
+        "stream_merges",
+    ] {
         let _deleted = conn.execute(
             &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
             params![&stream_ids_json],
