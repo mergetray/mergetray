@@ -720,15 +720,7 @@ impl Core {
                 .and_then(|conn| db::load_stream(&conn, stream_id).ok().flatten())
                 .is_some_and(|stream| stream.attention != Attention::Done)
         });
-        let person_message = actor == Actor::Human
-            && matches!(
-                action,
-                Action::SendFollowUp { .. }
-                    | Action::SteerSession { .. }
-                    | Action::QueueSessionMessage { .. }
-                    | Action::RetrySession { .. }
-                    | Action::AnswerSessionQuestion { .. }
-            );
+        let person_message = actor == Actor::Human && action.is_session_message();
         let result = if !admitted {
             Err(CoreError::invalid(
                 "An update or another action is in progress. Try again when it finishes.",
@@ -752,15 +744,6 @@ impl Core {
         if let (Ok(_), Some(stream_id)) = (&result, done) {
             self.after_close(actor, actor_device_id, stream_id, was_open);
         }
-        if person_message
-            && let Ok(
-                ActionOutcome::SessionUpdated { session, .. }
-                | ActionOutcome::SessionMessageQueued { session, .. },
-            ) = &result
-            && let Err(error) = self.allow_wakeups(session.id)
-        {
-            tracing::warn!(%id, %error, "couldn't reset a session's wakeups");
-        }
         if matches!(actor, Actor::Agent { .. })
             && matches!(
                 &result,
@@ -775,6 +758,9 @@ impl Core {
             self.notify_local_change();
         }
         if let Ok(outcome) = &result {
+            if person_message && let Err(error) = self.allow_wakeups(outcome) {
+                tracing::warn!(%id, %error, "couldn't reset a session's wakeups");
+            }
             self.notify_remote_access_outcome(outcome);
             if follows_up
                 && let ActionOutcome::PullRequestRecorded { pull_request, .. }

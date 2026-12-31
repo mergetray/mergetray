@@ -349,6 +349,19 @@ fn message(events: &[Event], targets: &[TargetState], cursor: i64) -> Result<Str
     Ok(text)
 }
 
+impl Action {
+    pub(crate) const fn is_session_message(&self) -> bool {
+        matches!(
+            self,
+            Self::SendFollowUp { .. }
+                | Self::SteerSession { .. }
+                | Self::QueueSessionMessage { .. }
+                | Self::RetrySession { .. }
+                | Self::AnswerSessionQuestion { .. }
+        )
+    }
+}
+
 impl Core {
     pub(crate) fn watch_events(
         &self,
@@ -511,12 +524,17 @@ impl Core {
     }
 
     /// A person sent the session a message, so it can be woken again.
-    pub(crate) fn allow_wakeups(&self, session_id: SessionId) -> Result<(), CoreError> {
+    pub(crate) fn allow_wakeups(&self, outcome: &ActionOutcome) -> Result<(), CoreError> {
+        let (ActionOutcome::SessionUpdated { session, .. }
+        | ActionOutcome::SessionMessageQueued { session, .. }) = outcome
+        else {
+            return Ok(());
+        };
         let _rows = self.lock()?.execute(
             "UPDATE session_event_watches SET wakeups = 0,
              status = CASE status WHEN 'stopped' THEN 'cancelled' ELSE status END
              WHERE session_id = ?1",
-            [session_id],
+            [session.id],
         )?;
         Ok(())
     }
