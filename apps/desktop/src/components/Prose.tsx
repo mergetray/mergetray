@@ -6,6 +6,7 @@ import type { SessionId } from "../bindings/SessionId";
 import { apiErrorOf, backend } from "../api";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import { taskBoxes } from "../lib/markdownTasks";
+import { streamLinkId } from "../lib/streamMention";
 import { CodeBlock } from "./CodeBlock";
 
 export const ImageSession = createContext<SessionId | null>(null);
@@ -205,6 +206,13 @@ function renderInline(part: Inline, key: number, inTable = false): ReactNode {
     case "image":
       return <MarkdownImage key={key} image={part} compact={inTable} />;
     case "link":
+      // A stream someone picked to ask about (`lib/streamMention.ts`).
+      if (streamLinkId(part.href) !== null)
+        return (
+          <span key={key} className="prose-stream" title={part.text}>
+            {part.text}
+          </span>
+        );
       return part.external ? (
         <a
           key={key}

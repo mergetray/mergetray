@@ -13,6 +13,7 @@ import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { StreamId } from "../bindings/StreamId";
 import type { TerminalId } from "../bindings/TerminalId";
 import { droppedPathsText } from "../lib/droppedPaths";
+import { onTopAt } from "../lib/fileDropTarget";
 import { windowOf } from "../lib/realms";
 import { ErrorNotice } from "./ErrorNotice";
 
@@ -251,8 +252,14 @@ export function TerminalView({
     };
     const within = (x: number, y: number) => {
       const box = element.getBoundingClientRect();
+      // Not where Dingus's panel floats over the terminal: the drop is his.
       return (
-        inputEnabled.current && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+        inputEnabled.current &&
+        x >= box.left &&
+        x <= box.right &&
+        y >= box.top &&
+        y <= box.bottom &&
+        onTopAt(element, x, y)
       );
     };
     let stopFileDrag: (() => void) | null = null;
