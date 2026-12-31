@@ -91,6 +91,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { Snooze } from "../bindings/Snooze";
 import type { SnoozeStatus } from "../bindings/SnoozeStatus";
 import type { Stream } from "../bindings/Stream";
+import type { StreamRun } from "../bindings/StreamRun";
 import type { StreamLink } from "../bindings/StreamLink";
 import type { CommentState } from "../bindings/CommentState";
 import type { Involvement } from "../bindings/Involvement";
@@ -147,6 +148,7 @@ import {
   setMockStepMillis,
   setMockSwitchAtOnce,
 } from "./mockAttachedWorkflows";
+import { latestDoing, TASK_NAMES, workingLabel } from "./mockWorking";
 import homepageDiff from "./fixtures/homepage.diff?raw";
 import { mockContext } from "./mockContext";
 import { mockContextComments } from "./mockContextComments";
@@ -2431,7 +2433,11 @@ function mockReadiness(stream: Stream): Readiness {
     return make(
       attached.busy ? "working" : "needs_you",
       attached.busy && workingAgent !== undefined
-        ? `${agentName(workingAgent.session)} is working`
+        ? mockWorkingLabel(
+            workingAgent,
+            attached.step,
+            `${agentName(workingAgent.session)} is working`,
+          )
         : attached.text,
       { kind: "nothing" },
       attached.busy ? "workflow_working" : "workflow_stopped",
@@ -2716,9 +2722,13 @@ function mockReadiness(stream: Stream): Readiness {
     const reviewing = reviewOf(working.session);
     return make(
       "working",
-      reviewing === null
-        ? `${agentName(working.session)} is working`
-        : `${agentName(working.session)} is reviewing #${String(reviewing)}`,
+      mockWorkingLabel(
+        working,
+        null,
+        reviewing === null
+          ? `${agentName(working.session)} is working`
+          : `${agentName(working.session)} is reviewing #${String(reviewing)}`,
+      ),
       { kind: "session", sessionId: working.session.id, reviewOf: reviewing, reviewUrl: null },
       "session_working",
     );
@@ -9051,6 +9061,7 @@ function seedWaiting(
       model: null,
       effort: null,
     });
+  seedWorkingProgress(repositoryId);
 
   // Waiting on the author: teammates' pull requests you've reviewed.
   if (repositoryId !== null) {
@@ -9081,6 +9092,82 @@ function seedWaiting(
     ...approved(),
     mergeState: "blocked",
   });
+}
+
+/**
+ * Working streams at different steps, each with what its agent is doing now,
+ * so the sidebar's Working group says more than "Codex is working".
+ */
+function seedWorkingProgress(repositoryId: string | null) {
+  const working = (
+    title: string,
+    intent: string,
+    provider: SessionProvider,
+    move: (run: StreamRun) => void,
+    item: SessionItem,
+  ) => {
+    const created = execute({
+      type: "create_stream",
+      title,
+      intent,
+      repositoryId,
+      parentId: null,
+      source: null,
+      localCheckout: false,
+      kind: "delivery",
+    });
+    if (created.type !== "stream_created") return;
+    const streamId = created.stream.id;
+    const started = execute({
+      type: "start_session",
+      executionPolicy: { kind: "ordinary" },
+      provider,
+      streamId,
+      prompt: `hang ${intent}`,
+      files: [],
+      model: null,
+      effort: null,
+    });
+    move(attachedMock.attach(streamId, SEMI_AUTOMATIC_WORKFLOW));
+    const m = started.type === "session_started" ? findMockSession(started.session.id) : undefined;
+    const turnId = m?.session.currentTurnId;
+    if (m && turnId) addItem(m, turnId, item);
+  };
+  const moveTo = (nodeId: string) => (run: StreamRun) => {
+    attachedMock.continue(run.id, run.visit, { kind: "move", nodeId, agent: null, start: true });
+  };
+  working(
+    "Gift cards",
+    "Sell gift cards for lesson packages.",
+    "codex",
+    (run) => {
+      attachedMock.build(run.streamId);
+    },
+    { type: "tool_call", name: "Read", status: "completed", detail: "src/payments/charge.ts" },
+  );
+  working(
+    "Lesson reminders",
+    "Text students an hour before each lesson.",
+    "claude_code",
+    moveTo("review"),
+    { type: "tool_call", name: "Read", status: "completed", detail: "src/reminders/schedule.ts" },
+  );
+  working(
+    "Refund a cancelled lesson",
+    "Refund the lesson's price when a student cancels a day ahead.",
+    "claude_code",
+    moveTo("fix"),
+    {
+      type: "command",
+      command: "pnpm vitest run src/refunds",
+      description: "Running the refund tests",
+      cwd: "/work",
+      status: "in_progress",
+      exitCode: null,
+      output: "",
+      outputTruncated: false,
+    },
+  );
 }
 
 /** A timeline item, with only what the caller says filled in. */
@@ -10353,6 +10440,23 @@ if (WEBSITE_DEMO)
 import.meta.hot?.accept(() => {
   window.location.reload();
 });
+
+/** As in the core: the step or task, then what the agent is doing in its current turn. */
+function mockWorkingLabel(m: MockSession, step: string | null, fallback: string): string {
+  const doing = latestDoing(
+    m.items.filter((record) => record.turnId === m.session.currentTurnId).map(({ item }) => item),
+  );
+  const task = m.session.task;
+  const reviewing = reviewOf(m.session);
+  const purpose = task === null ? null : task.kind === "definition" ? task.purpose : task.kind;
+  const work =
+    reviewing !== null
+      ? `Review #${String(reviewing)}`
+      : purpose === null || purpose === "automation_task"
+        ? null
+        : TASK_NAMES[purpose];
+  return workingLabel(step, work, doing, fallback);
+}
 
 /** The pull request a session reviews, when started for a pull-request review task. */
 function reviewOf(session: Session): number | null {

@@ -1343,6 +1343,7 @@ fn next_steps(
         run_id,
         visit,
         review,
+        ..
     }) = &facts.attached_run
         && readiness.from_stream.is_none()
         && !matches!(
@@ -1660,6 +1661,9 @@ pub(crate) struct SessionFact {
     pub changed_files: bool,
     /// The pull request it reviewed, when started for a pull-request review task.
     pub reviews: Option<u32>,
+    /// What it's doing now, in a few words, from its latest transcript item
+    /// (only read while it works).
+    pub doing: Option<String>,
 }
 
 /// The pull request a session reviews, when started for a pull-request review task.
@@ -2892,7 +2896,7 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
 
     // Session, workflow and wrap-up suggestions wait while an agent works.
     let mut remaining = Vec::new();
-    session_rules(facts, set_aside, &mut remaining);
+    session_rules(facts, set_aside.as_ref(), &mut remaining);
     attached_run_rule(facts, &mut remaining);
     quiet_rules(facts, &mut remaining);
     for candidate in remaining {
@@ -3195,6 +3199,66 @@ pub(crate) fn input_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     }
 }
 
+/// A working agent's line: the work it's on (the workflow's step, else what it
+/// was asked to do), then what it's doing now, e.g. "Address comments ·
+/// running the core tests". `fallback` speaks for it until it has done anything.
+fn working_label(
+    facts: &Facts<'_>,
+    working: &SessionFact,
+    fixing: Option<&(u32, String)>,
+    fallback: String,
+) -> String {
+    let step = match &facts.attached_run {
+        Some(RunActivity::Busy(step) | RunActivity::ManualBuild { step, .. }) => Some(step.clone()),
+        _ => None,
+    };
+    let work = step.clone().or_else(|| {
+        if let Some(n) = working.reviews {
+            return Some(format!("Review #{n}"));
+        }
+        if let Some((_, step)) = fixing.filter(|(_, step)| doing(step).is_some()) {
+            return Some(step.clone());
+        }
+        working
+            .task
+            .as_ref()
+            .map(AgentTask::kind)
+            // A stored task's name says nothing of the work.
+            .filter(|kind| *kind != crate::prompts::AgentTaskKind::AutomationTask)
+            .map(|kind| kind.name().to_owned())
+    });
+    let now = working
+        .doing
+        .as_deref()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    match (work, now) {
+        (Some(work), Some(now)) => format!("{work} · {}", lowercase_first_word(now)),
+        (None, Some(now)) => now.to_owned(),
+        (_, None) => match step {
+            Some(step) => format!("{step} · {fallback}"),
+            None => fallback,
+        },
+    }
+}
+
+/// `Running the tests` as `running the tests`; a name like `README.md` or
+/// `MergeTray` keeps its capitals.
+fn lowercase_first_word(line: &str) -> String {
+    let first = line.split_whitespace().next().unwrap_or_default();
+    let mut letters = first.chars();
+    let plain_word = letters.next().is_some_and(char::is_uppercase)
+        && first.chars().count() > 1
+        && letters.all(char::is_lowercase);
+    if !plain_word {
+        return line.to_owned();
+    }
+    let mut chars = line.chars();
+    chars.next().map_or_else(String::new, |initial| {
+        initial.to_lowercase().chain(chars).collect()
+    })
+}
+
 /// Say a PR next step as the work an agent is doing.
 fn doing(step: &str) -> Option<String> {
     if let Some(rest) = step.strip_prefix("A check failed on ") {
@@ -3306,7 +3370,7 @@ fn review_superseded_by_pull_request(pr: &PullRequestSnapshot) -> bool {
 }
 
 /// What agent sessions are doing, and what their outcomes ask of you.
-fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec<Readiness>) {
+fn session_rules(facts: &Facts<'_>, fixing: Option<&(u32, String)>, out: &mut Vec<Readiness>) {
     use ReadinessCategory::{NeedsYou, Quiet, Working};
     let working = facts
         .sessions
@@ -3314,7 +3378,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
         .find(|s| matches!(s.state, SessionState::Working | SessionState::Starting));
     if let Some(working) = working {
         let agent = working.provider.name();
-        let (next_action, target) = if let Some(n) = working.reviews {
+        let (fallback, target) = if let Some(n) = working.reviews {
             (
                 format!("{agent} is reviewing #{n}"),
                 ReadinessTarget::Session {
@@ -3328,7 +3392,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
                 fixing.map_or_else(
                     || format!("{agent} is working"),
                     |(n, step)| {
-                        doing(&step).map_or_else(
+                        doing(step).map_or_else(
                             || format!("{agent} is working on #{n}"),
                             |doing| format!("{agent} is {doing}"),
                         )
@@ -3337,6 +3401,7 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
                 session_target(working.id),
             )
         };
+        let next_action = working_label(facts, working, fixing, fallback);
         out.push(result(Working, next_action, RuleId::SessionWorking, target));
     }
     // The most recently active session's outcome speaks for the stream.
@@ -3833,6 +3898,7 @@ mod tests {
             reviewed: false,
             changed_files: false,
             reviews: None,
+            doing: None,
         }
     }
 
@@ -3927,6 +3993,126 @@ mod tests {
         assert_eq!(
             crate::status::project(&alongside_working, None).group,
             Some(InboxGroup::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn a_working_agent_says_its_step_and_what_it_is_doing() {
+        use crate::workflows::attached::RunActivity;
+
+        let doing = |line: &str| SessionFact {
+            doing: Some(line.to_owned()),
+            ..claude(SessionState::Working)
+        };
+        let busy = |step: &str| Some(RunActivity::Busy(step.to_owned()));
+
+        // The workflow's step, then what the agent is doing now.
+        let f = Facts {
+            attached_run: busy("Address comments"),
+            sessions: vec![doing("Running the core tests")],
+            ..facts()
+        };
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::SessionWorking);
+        assert_eq!(
+            readiness.next_action,
+            "Address comments · running the core tests"
+        );
+        // A name that starts with capitals keeps them.
+        let f = Facts {
+            attached_run: busy("Agent review"),
+            sessions: vec![doing("README.md looks stale")],
+            ..facts()
+        };
+        assert_eq!(
+            evaluate(&f).next_action,
+            "Agent review · README.md looks stale"
+        );
+        // So does a Build an agent moved the run into, while it works.
+        let f = Facts {
+            attached_run: Some(RunActivity::ManualBuild {
+                run_id: crate::ids::StreamRunId::generate(),
+                visit: 2,
+                step: "Build".to_owned(),
+                review: None,
+            }),
+            sessions: vec![doing("Reading readiness.rs")],
+            ..facts()
+        };
+        assert_eq!(evaluate(&f).next_action, "Build · reading readiness.rs");
+        // A review names its step, too.
+        let f = Facts {
+            attached_run: busy("Agent review"),
+            sessions: vec![SessionFact {
+                reviews: Some(8),
+                ..doing("Reading readiness.rs")
+            }],
+            ..facts()
+        };
+        assert_eq!(
+            evaluate(&f).next_action,
+            "Agent review · reading readiness.rs"
+        );
+
+        // Without a workflow, the session's task names the work.
+        let f = Facts {
+            sessions: vec![SessionFact {
+                task: Some(AgentTask::RebaseBranch { number: 7 }),
+                ..doing("Reading readiness.rs")
+            }],
+            ..facts()
+        };
+        assert_eq!(
+            evaluate(&f).next_action,
+            "Rebase branch · reading readiness.rs"
+        );
+        let f = Facts {
+            sessions: vec![SessionFact {
+                reviews: Some(8),
+                ..doing("Reading readiness.rs")
+            }],
+            ..facts()
+        };
+        assert_eq!(evaluate(&f).next_action, "Review #8 · reading readiness.rs");
+        // A stored task's name says nothing, so only what it's doing shows.
+        let f = Facts {
+            sessions: vec![doing("Editing tree.ts")],
+            ..facts()
+        };
+        assert_eq!(evaluate(&f).next_action, "Editing tree.ts");
+
+        // Before it has done anything, the step and the agent.
+        let f = Facts {
+            attached_run: busy("Build"),
+            sessions: vec![claude(SessionState::Working)],
+            ..facts()
+        };
+        assert_eq!(evaluate(&f).next_action, "Build · Claude Code is working");
+        // With nothing else to go on, only the agent.
+        let f = Facts {
+            sessions: vec![claude(SessionState::Working)],
+            ..facts()
+        };
+        assert_eq!(evaluate(&f).next_action, "Claude Code is working");
+    }
+
+    #[test]
+    fn a_working_agent_fixing_a_pull_request_says_what_it_is_doing() {
+        let conflicted = PullRequestSnapshot {
+            mergeable: Mergeability::Conflicting,
+            ..pr(7)
+        };
+        let f = Facts {
+            pull_requests: vec![&conflicted],
+            sessions: vec![SessionFact {
+                doing: Some("Editing main.rs".to_owned()),
+                ..claude(SessionState::Working)
+            }],
+            ..facts()
+        };
+        assert_eq!(
+            evaluate(&f).next_action,
+            "Resolve merge conflicts on #7 · editing main.rs"
         );
     }
 
@@ -4635,6 +4821,7 @@ mod tests {
             attached_run: Some(RunActivity::ManualBuild {
                 run_id: crate::ids::StreamRunId::generate(),
                 visit: 2,
+                step: "Build".to_owned(),
                 review: Some(review),
             }),
             ..f.clone()
@@ -4672,6 +4859,7 @@ mod tests {
             attached_run: Some(RunActivity::ManualBuild {
                 run_id: crate::ids::StreamRunId::generate(),
                 visit: 2,
+                step: "Build".to_owned(),
                 review: None,
             }),
             ..plain.clone()

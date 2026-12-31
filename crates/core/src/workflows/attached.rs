@@ -561,15 +561,18 @@ pub(crate) fn activity(
         db::json_column::<StreamRun>(row, 0)
     })? {
         let run = run?;
+        let step = || -> Result<String, CoreError> {
+            Ok(run
+                .active_node()?
+                .map_or_else(|| run.definition.name.clone(), |node| node.label.clone()))
+        };
         let doing = match (run.state(), run.detail()) {
-            (StreamRunState::Ready | StreamRunState::Running, _) => RunActivity::Busy(
-                run.active_node()?
-                    .map_or_else(|| run.definition.name.clone(), |node| node.label.clone()),
-            ),
+            (StreamRunState::Ready | StreamRunState::Running, _) => RunActivity::Busy(step()?),
             (StreamRunState::NeedsYou, Some(reason)) => RunActivity::Stopped(reason.to_owned()),
             (StreamRunState::NeedsYou, None) if run.is_manual_build() => RunActivity::ManualBuild {
                 run_id: run.id,
                 visit: run.visit,
+                step: step()?,
                 review: next_review(&run),
             },
             _ => continue,
@@ -589,6 +592,8 @@ pub(crate) enum RunActivity {
     ManualBuild {
         run_id: StreamRunId,
         visit: u32,
+        /// The step's label, as an agent working in it shows.
+        step: String,
         /// The agent review that comes next, if one does.
         review: Option<NextReview>,
     },

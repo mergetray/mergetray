@@ -97,6 +97,8 @@ fn main() {
 /// - `monitor-ask <gate>`: finishes turn 1 with an active background Monitor, then wakes up with an
 ///   autonomous turn requesting approval for `touch autonomous.txt` once `<gate>` appears
 /// - `hang`: starts a command and never finishes
+/// - `tools-hang <path>`: reads `<path>`, looks up tools nine times (`ToolSearch`),
+///   then starts a command and never finishes, as a Build turn opens
 /// - `crash`: exits with an error on stderr in the middle of the turn
 ///
 /// A resume of a conversation it has no history for fails like Claude Code
@@ -637,6 +639,19 @@ mod stream {
             }
         }
 
+        fn tools_hang_turn(&self, path: &str) -> ! {
+            let read = self.tool("Read", &json!({ "file_path": path }), 1);
+            self.tool_result(&read, "fn main() {}", false, &json!({}));
+            for n in 2..11 {
+                let search = self.tool("ToolSearch", &json!({ "query": "select:Read" }), n);
+                self.tool_result(&search, "Read", false, &json!({}));
+            }
+            let _tool = self.tool("Bash", &json!({ "command": "sleep forever" }), 11);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
         /// Waits for the gate file, then runs its command if it's `run <command>`.
         fn wait_turn(&self, rest: &str) {
             let gate = rest.lines().next().unwrap_or_default();
@@ -870,6 +885,7 @@ mod stream {
                 "monitor-ask" => return self.monitor_ask_turn(rest, lines, args),
                 "wait" => self.wait_turn(rest),
                 "hang" => self.hang_turn(),
+                "tools-hang" => self.tools_hang_turn(rest),
                 "crash" => {
                     let _tool = self.tool("Bash", &json!({ "command": "make" }), 1);
                     fail_process("fake claude crashed", 3);

@@ -702,6 +702,45 @@ fn sessions_can_share_a_worktree_while_one_is_working() {
 }
 
 #[test]
+fn a_working_stream_says_what_its_agent_is_doing() {
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    let stream = h.create("Busy", Some(fixture.repository), None);
+    let next_action = || {
+        h.core
+            .list_streams()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.stream.id == stream)
+            .unwrap()
+            .readiness
+            .next_action
+    };
+    let (session, _) = h
+        .start_session(
+            stream,
+            r#"contract {"output":"Reading readiness.rs now. Then the tests.","commentary":true,"status":"hang"}"#,
+        )
+        .unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    wait_until("the agent's progress to show", || {
+        next_action() == "Reading readiness.rs now"
+    });
+    assert_eq!(
+        h.detail(stream).summary.readiness.next_action,
+        "Reading readiness.rs now"
+    );
+
+    let _interrupted = h
+        .dispatch(Action::InterruptSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _stopped = h.wait_for_state(session.id, SessionState::Interrupted);
+    assert_ne!(next_action(), "Reading readiness.rs now");
+}
+
+#[test]
 fn failures_are_reported_and_codex_restarts_after_a_crash() {
     let h = harness();
     let fixture = h.register_clone("widgets");

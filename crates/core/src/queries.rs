@@ -2570,14 +2570,36 @@ fn sessions_by_stream(
                 reviewed: row.get(6)?,
                 changed_files: row.get(7)?,
                 reviews,
+                doing: None,
             },
         ))
     })?;
     for row in rows {
-        let (stream_id, fact) = row?;
+        let (stream_id, mut fact) = row?;
+        fact.doing = doing_now(conn, &fact)?;
         sessions.entry(stream_id).or_default().push(fact);
     }
     Ok(sessions)
+}
+
+/// How many of a turn's newest items to look through for what its agent is doing.
+const DOING_ITEMS: u32 = 8;
+
+/// What a working session is doing now, in a few words, from its current
+/// turn's latest items. Saving an item notifies the interface, so this stays
+/// live without polling.
+fn doing_now(conn: &Connection, fact: &SessionFact) -> Result<Option<String>, CoreError> {
+    if !matches!(
+        fact.state,
+        crate::sessions::SessionState::Working | crate::sessions::SessionState::Starting
+    ) {
+        return Ok(None);
+    }
+    let Some(turn_id) = fact.current_turn_id.as_deref() else {
+        return Ok(None);
+    };
+    let items = session_store::describable_turn_items(conn, fact.id, turn_id, DOING_ITEMS)?;
+    Ok(items.iter().find_map(crate::design_progress::status_line))
 }
 
 impl ReadinessInputs {

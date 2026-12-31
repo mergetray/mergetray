@@ -49,6 +49,9 @@ pub(crate) struct SessionRuntime {
     codex_quota_reset: Mutex<Option<Timestamp>>,
     /// Agent messages being written, per session: item id → text so far.
     streaming: Mutex<HashMap<SessionId, Vec<StreamingText>>>,
+    /// What each session's agent was last said to be doing, and in which turn,
+    /// so views hear when the working stream's line changes, and only then.
+    doing: Mutex<HashMap<SessionId, (String, String)>>,
     /// Dingus sessions whose current turn was said aloud.
     spoken: Mutex<HashSet<SessionId>>,
     /// How each agent message of a spoken turn is split, by session and item.
@@ -300,6 +303,7 @@ impl SessionRuntime {
             tokens: AtomicU64::new(1),
             codex_quota_reset: Mutex::new(None),
             streaming: Mutex::new(HashMap::new()),
+            doing: Mutex::new(HashMap::new()),
             spoken: Mutex::new(HashSet::new()),
             voices: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
@@ -910,10 +914,30 @@ impl SessionRuntime {
         {
             entries.retain(|entry| entry.item_id != record.item_id);
         }
+        let doing = crate::design_progress::status_line(&record.item)
+            .filter(|line| self.doing_changed(session_id, &record.turn_id, line));
         self.send(session_id, SessionEvent::ItemCompleted { record });
         if opened_pr {
             self.wake_pull_request_sync();
         }
+        // A working stream says what its agent is doing (`readiness`), from
+        // its saved items: tell views when that changes, so they refresh
+        // without polling. Viewers of the session already have the item.
+        if doing.is_some()
+            && let Some(notify) = &self.on_change
+        {
+            (notify.0)();
+        }
+    }
+
+    /// Records `line` as what the session's agent is doing in `turn_id`;
+    /// true when that's news.
+    fn doing_changed(&self, session_id: SessionId, turn_id: &str, line: &str) -> bool {
+        let Ok(mut doing) = self.doing.lock() else {
+            return true;
+        };
+        let now = (turn_id.to_owned(), line.to_owned());
+        doing.insert(session_id, now.clone()) != Some(now)
     }
 
     pub(crate) fn item_started(&self, session_id: SessionId, params: &Value) {
