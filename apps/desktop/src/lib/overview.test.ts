@@ -6,8 +6,10 @@ import {
   popoverFilterKeys,
   resetPopoverFilters,
   searchStreamStatus,
+  waitingSections,
 } from "./overview";
 import { stream } from "./streamFixture.test-support";
+import type { WaitingOn } from "../bindings/WaitingOn";
 
 describe("searchStreamStatus", () => {
   it("reports semantic inbox groups instead of generic Active", () => {
@@ -101,5 +103,36 @@ describe("overview popover filter helpers", () => {
       signal: "needs_you",
     });
     expect(resetPopoverFilters(state, "pr")).toEqual(DEFAULT_OVERVIEW_FILTERS);
+  });
+});
+
+describe("waitingSections", () => {
+  const waiting = (id: string, on: WaitingOn | null) => {
+    const s = stream(id);
+    s.status.group = "waiting";
+    s.status.waitingOn = on;
+    return s;
+  };
+
+  it("splits Waiting streams by what they wait on, in a fixed order, keeping row order", () => {
+    const rows = [
+      waiting("checks-a", "checks"),
+      waiting("build", "sub_streams"),
+      waiting("review", "review"),
+      waiting("checks-b", "checks"),
+      waiting("unknown", null),
+    ];
+    expect(
+      waitingSections(rows).map((section) => [section.label, section.rows.map((s) => s.stream.id)]),
+    ).toEqual([
+      ["Waiting for review", ["review"]],
+      ["CI running", ["checks-a", "checks-b"]],
+      ["Being built", ["build"]],
+      ["Other", ["unknown"]],
+    ]);
+  });
+
+  it("has no sections when nothing is waiting", () => {
+    expect(waitingSections([])).toEqual([]);
   });
 });

@@ -67,7 +67,7 @@ import {
 } from "../lib/tree";
 import { EmptyState } from "./EmptyState";
 import { ErrorNotice } from "./ErrorNotice";
-import { overviewOrder, searchStreamStatus } from "../lib/overview";
+import { overviewOrder, searchStreamStatus, waitingSectionsBy } from "../lib/overview";
 import { Modal } from "./Modal";
 import { NewStreamButton } from "./NewStreamButton";
 import { Button } from "./Button";
@@ -258,13 +258,12 @@ export function Sidebar(props: SidebarProps) {
     const groups = byAttention
       ? buildSidebarAttentionGroups(streams, placed)
       : buildForest(streams, repositories, { includeInactive: false });
-    return groups.map((group) => ({
-      key: group.key,
-      group,
-      rows: byAttention
+    return groups.map((group) => {
+      const rows = byAttention
         ? group.roots.map((node) => ({ node, children: [], trainUp: false, trainDown: false }))
-        : withTrains(group.roots, branches),
-    }));
+        : withTrains(group.roots, branches);
+      return { key: group.key, group, rows, sections: waitingFolders(group, rows) };
+    });
   }, [splitByPhase, byAttention, placed, streams, repositories, branches]);
   // Planning and Delivery each list their own streams, the same two ways.
   const stages = useMemo(() => {
@@ -283,13 +282,17 @@ export function Sidebar(props: SidebarProps) {
         quiet: byAttention && !needsAttention(groups),
         streams: stageStreams,
         attentionGroups: groupsInStage(attentionGroups, stage),
-        groups: groups.map((group) => ({
-          key: `${stage}:${group.key}`,
-          group,
-          rows: byAttention
+        groups: groups.map((group) => {
+          const rows = byAttention
             ? group.roots.map((node) => ({ node, children: [], trainUp: false, trainDown: false }))
-            : withTrains(group.roots, branches),
-        })),
+            : withTrains(group.roots, branches);
+          return {
+            key: `${stage}:${group.key}`,
+            group,
+            rows,
+            sections: waitingFolders(group, rows),
+          };
+        }),
       };
     });
   }, [splitByPhase, byAttention, placed, streams, attentionGroups, repositories, branches]);
@@ -404,15 +407,22 @@ export function Sidebar(props: SidebarProps) {
     const groups = splitByPhase
       ? stages.flatMap(({ stage, groups }) => (closures.get(stage) === "open" ? groups : []))
       : flatGroups;
-    for (const { key, rows } of groups) {
-      if (collapsedGroups.has(key)) continue;
+    const listOf = (rows: readonly TrainRow[]) => {
       const order: StreamId[] = [];
       const walk = (row: TrainRow) => {
         order.push(row.node.summary.stream.id);
         if (!collapsed.has(row.node.summary.stream.id)) row.children.forEach(walk);
       };
       rows.forEach(walk);
-      lists.push(order);
+      return order;
+    };
+    for (const { key, rows, sections } of groups) {
+      if (collapsedGroups.has(key)) continue;
+      // Each Waiting folder is its own list, as it's drawn.
+      if (sections === null) lists.push(listOf(rows));
+      else
+        for (const section of sections)
+          if (!collapsedGroups.has(`${key}:${section.key}`)) lists.push(listOf(section.rows));
     }
     return lists;
   }, [splitByPhase, stages, flatGroups, collapsed, collapsedGroups, closures]);
@@ -630,12 +640,22 @@ export function Sidebar(props: SidebarProps) {
   const [customSnooze, setCustomSnooze] = useState<readonly StreamId[] | null>(null);
 
   const renderGroup = (
-    { key, group, rows }: { key: string; group: StreamGroup; rows: TrainRow[] },
+    {
+      key,
+      group,
+      rows,
+      sections,
+    }: { key: string; group: StreamGroup; rows: TrainRow[]; sections: WaitingFolder[] | null },
     sourceAttentionGroups: readonly StreamGroup[],
   ) => (
     <GroupSection
       key={key}
       group={group}
+      sections={sections}
+      sectionCollapsed={(section) => collapsedGroups.has(`${key}:${section}`)}
+      onToggleSection={(section) => {
+        toggleGroup(`${key}:${section}`);
+      }}
       count={
         byAttention &&
         group.key !== "attention-pinned" &&
@@ -1207,8 +1227,26 @@ function NavItem({
   );
 }
 
+/** One of the Waiting group's folders: Waiting for review, CI running, and so on. */
+interface WaitingFolder {
+  key: string;
+  label: string;
+  rows: TrainRow[];
+}
+
+/** The Attention view's Waiting group, split by what each stream waits on. */
+function waitingFolders(group: StreamGroup, rows: TrainRow[]): WaitingFolder[] | null {
+  return group.key === "attention-waiting"
+    ? waitingSectionsBy(rows, (row) => row.node.summary)
+    : null;
+}
+
 interface GroupSectionProps {
   group: StreamGroup;
+  /** Waiting's folders, drawn in place of one flat list; null elsewhere. */
+  sections: WaitingFolder[] | null;
+  sectionCollapsed: (section: string) => boolean;
+  onToggleSection: (section: string) => void;
   count: number;
   rows: TrainRow[];
   showNextAction: boolean;
@@ -1444,6 +1482,9 @@ function GroupSection({
   rows,
   groupCollapsed,
   onToggleGroup,
+  sections,
+  sectionCollapsed,
+  onToggleSection,
   ...rest
 }: GroupSectionProps) {
   const attentionGroup = group.key.startsWith("attention-");
@@ -1480,6 +1521,41 @@ function GroupSection({
           title={attentionGroup ? "No streams." : "No streams in this repository yet."}
           className={`group-empty py-0.5 pr-2 ${attentionGroup ? "pl-[34px]" : "pl-[54px]"}`}
         />
+      ) : sections !== null ? (
+        sections.map((section) => {
+          const folded = sectionCollapsed(section.key);
+          return (
+            <section className="stream-subgroup" key={section.key}>
+              <h4 className="stream-group-header stream-subgroup-header">
+                <button
+                  type="button"
+                  className="stream-group-toggle"
+                  aria-expanded={!folded}
+                  onClick={() => {
+                    onToggleSection(section.key);
+                  }}
+                >
+                  <ChevronIcon
+                    className={
+                      folded
+                        ? "stream-group-chevron"
+                        : "stream-group-chevron stream-group-chevron-open"
+                    }
+                  />
+                  <span className="truncate">{section.label}</span>
+                </button>
+                <Chip className="ml-auto">{section.rows.length}</Chip>
+              </h4>
+              {folded ? null : (
+                <ul className="tree" role="tree" aria-multiselectable="true">
+                  {section.rows.map((row) => (
+                    <TreeItem key={row.node.summary.stream.id} row={row} depth={1} flat {...rest} />
+                  ))}
+                </ul>
+              )}
+            </section>
+          );
+        })
       ) : (
         <ul className="tree" role="tree" aria-multiselectable="true">
           {rows.map((row) => (

@@ -2,8 +2,10 @@ import type { ReadSource } from "../bindings/ReadSource";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import type { StreamId } from "../bindings/StreamId";
 import type { DeliveryPhase } from "../bindings/DeliveryPhase";
+import type { WaitingOn } from "../bindings/WaitingOn";
 import type { BadgeTone } from "../components/Badge";
 import { attentionLabel } from "./format";
+import { readStored, writeStored } from "./storage";
 
 export type OverviewMode = "inbox" | "pr" | "team" | "snoozed" | "done";
 
@@ -85,6 +87,49 @@ export const INBOX_GROUPS = [
   { value: "waiting", label: "Waiting" },
   { value: "idle", label: "Idle" },
 ] as const;
+
+/** What Waiting streams wait on, in the order the inbox lists them. */
+const WAITING_ON: readonly { key: WaitingOn | null; label: string }[] = [
+  { key: "review", label: "Waiting for review" },
+  { key: "checks", label: "CI running" },
+  { key: "merge", label: "Merging" },
+  { key: "base_pull_request", label: "Waiting on the PR below" },
+  { key: "sub_streams", label: "Being built" },
+  { key: "author", label: "Waiting on the author" },
+  { key: "github", label: "Blocked on GitHub" },
+  { key: null, label: "Other" },
+];
+
+/** Waiting streams split by the core's `waitingOn`, keeping their order. */
+export function waitingSections(
+  rows: readonly StreamSummary[],
+): { key: string; label: string; rows: StreamSummary[] }[] {
+  return waitingSectionsBy(rows, (row) => row);
+}
+
+/** `waitingSections` for rows that carry a stream, like the sidebar's tree rows.
+ *  Empty folders are left out. */
+export function waitingSectionsBy<T>(
+  rows: readonly T[],
+  summaryOf: (row: T) => StreamSummary,
+): { key: string; label: string; rows: T[] }[] {
+  return WAITING_ON.flatMap(({ key, label }) => {
+    const matching = rows.filter((row) => summaryOf(row).status.waitingOn === key);
+    return matching.length === 0 ? [] : [{ key: key ?? "other", label, rows: matching }];
+  });
+}
+
+const COLLAPSED_WAITING_KEY = "mergetray.collapsedWaitingSections";
+
+/** The Overview's folded Waiting sections, by `waitingSections` key. */
+export function storedCollapsedWaiting(): ReadonlySet<string> {
+  const stored = readStored(COLLAPSED_WAITING_KEY);
+  return new Set(stored === null || stored === "" ? [] : stored.split(","));
+}
+
+export function storeCollapsedWaiting(keys: ReadonlySet<string>): void {
+  writeStored(COLLAPSED_WAITING_KEY, [...keys].join(","));
+}
 
 export const DELIVERY_LABEL: Record<DeliveryPhase, string> = {
   local_work: "Local work",

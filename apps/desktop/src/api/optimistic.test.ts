@@ -42,6 +42,7 @@ const summary: StreamSummary = {
     involvement: "yours",
     involvementOverride: null,
     group: "idle",
+    waitingOn: null,
     planning: false,
     snooze: { effective: null, own: null, inherited: [] },
     execution: [],
