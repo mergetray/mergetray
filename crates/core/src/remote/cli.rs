@@ -7,7 +7,7 @@
 //! boundary.
 
 use std::fmt::Write as _;
-use std::fs::{OpenOptions, TryLockError};
+use std::fs::TryLockError;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, OpenFlags};
 use rustix::event::{PollFd, PollFlags, poll};
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +30,10 @@ use crate::local_socket::{
 };
 use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_PORT, PairedDevice, RemoteAccessConfig, RemoteAccessState,
-    RemoteHostStatus, TailscaleDiscovery, tailscale_discovery_for_tools,
+    RemoteHostStatus, TailscaleDiscovery, list_active_paired_devices, load_remote_access_state,
+    tailscale_discovery_for_tools,
 };
-use crate::time::Timestamp;
+use crate::time::{Clock, SystemClock, Timestamp};
 use crate::tools::env::ToolPaths;
 use crate::{Core, CoreDeps};
 
@@ -408,7 +410,8 @@ fn run_command_inner(
             Err(error) => match error.kind() {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
                     if !is_engine_lock_held(database) {
-                        return run_offline(request, directory, database, resolve_tools);
+                        return run_offline(request, directory, database, resolve_tools)
+                            .map_err(|error| error.to_string());
                     }
                     let remaining = STARTUP_WAIT.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
@@ -433,10 +436,10 @@ fn is_engine_lock_held(database: &Path) -> bool {
         database.with_extension("lock"),
     ];
     candidates.iter().any(|path| {
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        let Ok(file) = crate::fs_security::open_nofollow_read(path) else {
             return false;
         };
-        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
     })
 }
 
@@ -451,119 +454,119 @@ fn call_admin_socket(socket: &Path, request: &AdminRequest) -> io::Result<AdminR
     serde_json::from_reader(stream).map_err(io::Error::other)
 }
 
+// Opening a Core claims engine ownership and runs startup recovery. Queries
+// need only a consistent snapshot, closed before probing Tailscale.
+fn read_offline<T>(
+    database: &Path,
+    read: impl FnOnce(&Connection) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let mut conn = Connection::open_with_flags(
+        crate::fs_security::normalize_system_prefix(database),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let snapshot = conn.transaction()?;
+    read(&snapshot)
+}
+
 fn run_offline(
     request: AdminRequest,
     directory: &Path,
     database: &Path,
     resolve_tools: impl FnOnce() -> ToolPaths,
-) -> Result<String, String> {
+) -> Result<String, CoreError> {
+    let dispatch = |tools, action| {
+        let deps = CoreDeps::system(tools, directory.join("worktrees"));
+        Core::open_in_data_dir(database, deps)?.dispatch(Actor::Human, action)
+    };
     match request {
-        AdminRequest::Pair => Err(format!(
+        AdminRequest::Pair => Err(CoreError::invalid(format!(
             "The headless engine is not running in {}. Start it first (for example, `mergetray-headless --data-dir {} serve`), then run `remote pair`.",
             directory.display(),
             directory.display()
-        )),
+        ))),
         AdminRequest::Status => {
-            if !database.exists() {
+            if !database.try_exists()? {
                 let tailscale = tailscale_discovery_for_tools(&resolve_tools());
                 return Ok(format!(
                     "Engine: stopped (not initialized)\nRemote access: disabled (port {DEFAULT_REMOTE_ACCESS_PORT})\nTailscale: {}",
                     format_tailscale_discovery(&tailscale)
                 ));
             }
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                let device = core.device_identity()?;
-                let state = core.remote_access_state()?;
-                let tailscale = core.tailscale_discovery();
-                Ok(format_status(false, &device, None, &state, &tailscale))
-            })
+            let (device, state) = read_offline(database, |conn| {
+                let device = crate::device::require_identity(conn)?;
+                let state =
+                    load_remote_access_state(conn, SystemClock.now(), RemoteHostStatus::Disabled)?;
+                Ok((device, state))
+            })?;
+            let tailscale = tailscale_discovery_for_tools(&resolve_tools());
+            Ok(format_status(false, &device, None, &state, &tailscale))
         }
         AdminRequest::Enable { port } => {
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                let outcome = core.dispatch(
-                    Actor::Human,
-                    Action::SetRemoteAccessConfig {
-                        enabled: true,
-                        port,
-                    },
-                )?;
-                let ActionOutcome::RemoteAccessConfigSaved { config } = outcome else {
-                    return Err(CoreError::invalid(
-                        "Unexpected result while enabling remote access.",
-                    ));
-                };
-                let tailscale = core.tailscale_discovery();
-                Ok(format!(
-                    "Remote access enabled (port {}).\nEngine is stopped. Start it with `mergetray-headless --data-dir {} serve` to accept remote connections.\nTailscale: {}",
-                    config.port,
-                    directory.display(),
-                    format_tailscale_discovery(&tailscale)
-                ))
-            })
+            let tools = resolve_tools();
+            let outcome = dispatch(
+                tools.clone(),
+                Action::SetRemoteAccessConfig {
+                    enabled: true,
+                    port,
+                },
+            )?;
+            let ActionOutcome::RemoteAccessConfigSaved { config } = outcome else {
+                return Err(CoreError::invalid(
+                    "Unexpected result while enabling remote access.",
+                ));
+            };
+            let tailscale = tailscale_discovery_for_tools(&tools);
+            Ok(format!(
+                "Remote access enabled (port {}).\nEngine is stopped. Start it with `mergetray-headless --data-dir {} serve` to accept remote connections.\nTailscale: {}",
+                config.port,
+                directory.display(),
+                format_tailscale_discovery(&tailscale)
+            ))
         }
         AdminRequest::Disable => {
-            if !database.exists() {
+            if !database.try_exists()? {
                 return Ok(
                     "Remote access is disabled (data directory is not initialized).".to_owned(),
                 );
             }
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                let _outcome = core.dispatch(
-                    Actor::Human,
-                    Action::SetRemoteAccessConfig {
-                        enabled: false,
-                        port: None,
-                    },
-                )?;
-                Ok("Remote access disabled.".to_owned())
-            })
+            let _outcome = dispatch(
+                resolve_tools(),
+                Action::SetRemoteAccessConfig {
+                    enabled: false,
+                    port: None,
+                },
+            )?;
+            Ok("Remote access disabled.".to_owned())
         }
         AdminRequest::CancelPair => {
-            if !database.exists() {
+            if !database.try_exists()? {
                 return Ok("No active pairing code.".to_owned());
             }
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                let _outcome = core.dispatch(Actor::Human, Action::CancelPairingCode)?;
-                Ok("Pairing code cancelled.".to_owned())
-            })
+            let _outcome = dispatch(resolve_tools(), Action::CancelPairingCode)?;
+            Ok("Pairing code cancelled.".to_owned())
         }
         AdminRequest::Devices => {
-            if !database.exists() {
+            if !database.try_exists()? {
                 return Ok("No paired devices.".to_owned());
             }
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                Ok(format_devices(&core.list_paired_devices()?))
-            })
+            let devices = read_offline(database, list_active_paired_devices)?;
+            Ok(format_devices(&devices))
         }
         AdminRequest::Revoke { device_id } => {
-            if !database.exists() {
-                return Err(format!("Paired device {device_id} not found."));
+            if !database.try_exists()? {
+                return Err(CoreError::invalid(format!(
+                    "Paired device {device_id} not found."
+                )));
             }
-            with_offline_core(directory, database, resolve_tools(), |core| {
-                let outcome =
-                    core.dispatch(Actor::Human, Action::RevokePairedDevice { device_id })?;
-                let ActionOutcome::PairedDeviceRevoked { device } = outcome else {
-                    return Err(CoreError::invalid(
-                        "Unexpected result while revoking paired device.",
-                    ));
-                };
-                Ok(format_device_revoked(&device))
-            })
+            let outcome = dispatch(resolve_tools(), Action::RevokePairedDevice { device_id })?;
+            let ActionOutcome::PairedDeviceRevoked { device } = outcome else {
+                return Err(CoreError::invalid(
+                    "Unexpected result while revoking paired device.",
+                ));
+            };
+            Ok(format_device_revoked(&device))
         }
     }
-}
-
-fn with_offline_core(
-    directory: &Path,
-    database: &Path,
-    tools: ToolPaths,
-    run: impl FnOnce(&Core) -> Result<String, CoreError>,
-) -> Result<String, String> {
-    let deps = CoreDeps::system(tools, directory.join("worktrees"));
-    let core = Core::open_in_data_dir(database, deps).map_err(|error| error.to_string())?;
-    let result = run(&core);
-    core.shutdown();
-    result.map_err(|error| error.to_string())
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedCommand, String> {

@@ -114,6 +114,29 @@ fn assert_uninitialized_directory_stays_clean(data_dir: &std::path::Path, db: &s
 }
 
 #[test]
+fn offline_queries_leave_interrupted_actions_for_engine_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("host.sqlite");
+    let run = |cmd| run_command_with_tools(&args(&[cmd]), dir.path(), &db, empty_tools()).unwrap();
+    let _enabled = run("enable");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let _rows = conn
+        .execute(
+            "UPDATE actions SET status = 'running', finished_at = NULL",
+            [],
+        )
+        .unwrap();
+
+    for cmd in ["status", "devices"] {
+        let _output = run(cmd);
+        let status: String = conn
+            .query_row("SELECT status FROM actions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, "running", "{cmd} ran startup recovery");
+    }
+}
+
+#[test]
 fn remote_cli_handles_uninitialized_and_stopped_directories_offline() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("fresh-host");

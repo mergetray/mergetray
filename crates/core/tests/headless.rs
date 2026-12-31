@@ -448,6 +448,26 @@ fn spawn_serve_daemon(data_dir: &Path, tools: &Path, shell: &Path) -> DaemonGuar
 }
 
 #[test]
+fn remote_enable_rejects_a_symlink_without_touching_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, shell) = setup_fake_stopped_tailscale_env(dir.path());
+    let target = dir.path().join("data");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.path().join("link");
+    symlink(&target, &link).unwrap();
+
+    let output = run_headless_cli(&link, &tools, &shell, &["remote", "enable"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a regular directory"));
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(target.read_dir().unwrap().next().is_none());
+}
+
+#[test]
 fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let (tools, shell) = setup_fake_stopped_tailscale_env(dir.path());

@@ -469,7 +469,9 @@ fn paired_device_from_row(row: &Row<'_>) -> rusqlite::Result<PairedDevice> {
     })
 }
 
-fn list_active_paired_devices(conn: &Connection) -> Result<Vec<PairedDevice>, CoreError> {
+pub(crate) fn list_active_paired_devices(
+    conn: &Connection,
+) -> Result<Vec<PairedDevice>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT device_id, name, paired_at, last_seen_at
          FROM remote_paired_devices
@@ -629,6 +631,20 @@ pub fn tailscale_discovery_for_tools(tools: &crate::tools::env::ToolPaths) -> Ta
     }
 }
 
+pub(crate) fn load_remote_access_state(
+    conn: &Connection,
+    now: Timestamp,
+    host_status: RemoteHostStatus,
+) -> Result<RemoteAccessState, CoreError> {
+    Ok(RemoteAccessState {
+        config: load_config(conn)?,
+        host_status,
+        active_pairing_code: load_active_pairing_code(conn, now)?,
+        paired_devices: list_active_paired_devices(conn)?,
+        remote_hosts: list_saved_remote_hosts(conn)?,
+    })
+}
+
 impl Core {
     /// Combined snapshot of host config, live listener status, active pairing
     /// code metadata, paired client devices, and client-side saved remote hosts.
@@ -636,13 +652,7 @@ impl Core {
         let now = self.now();
         let host_status = self.remote_host_status();
         let conn = self.lock()?;
-        Ok(RemoteAccessState {
-            config: load_config(&conn)?,
-            host_status,
-            active_pairing_code: load_active_pairing_code(&conn, now)?,
-            paired_devices: list_active_paired_devices(&conn)?,
-            remote_hosts: list_saved_remote_hosts(&conn)?,
-        })
+        load_remote_access_state(&conn, now, host_status)
     }
 
     /// Live status of this machine's host-side remote access WebSocket listener.

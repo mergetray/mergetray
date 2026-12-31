@@ -176,6 +176,9 @@ fn hook(directory: &Path, args: &[String]) -> Result<(), Error> {
 /// `remote …`, managing remote access for `directory` (live via `admin.sock`
 /// when running, or offline against the data directory when stopped).
 fn remote(directory: &Path, args: &[String]) -> Result<(), Error> {
+    if directory.components().as_path().is_symlink() {
+        return Err(format!("{} is not a regular directory.", directory.display()).into());
+    }
     let directory = directory
         .canonicalize()
         .unwrap_or_else(|_missing| directory.to_owned());
