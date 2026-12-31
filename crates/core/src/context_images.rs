@@ -41,7 +41,107 @@ const UPLOAD_FILE_TOO_LARGE: &str = "Uploaded files can be at most 10 MB.";
 #[serde(rename_all = "camelCase")]
 struct ContextImageProposal {
     stream_id: StreamId,
+    /// The path the agent passed, which a retry matches on.
     path: String,
+    /// The file actually found, which differs from `path` when the agent's
+    /// path differed only in Unicode spaces. Requests made before this field
+    /// existed don't have it.
+    #[serde(default)]
+    resolved_path: Option<String>,
+}
+
+impl ContextImageProposal {
+    /// The file to copy. Requests made before `resolvedPath` existed resolve
+    /// the agent's path now, so one with a plain space where the file name
+    /// has a look-alike space still copies the right file.
+    fn source(&self) -> Result<PathBuf, CoreError> {
+        match &self.resolved_path {
+            Some(resolved) => Ok(PathBuf::from(resolved)),
+            None => resolve_agent_image_path(&self.path),
+        }
+    }
+}
+
+/// What became of an agent's latest request to copy an outside image.
+pub(crate) enum ContextImageAnswer {
+    /// Still waiting for a person.
+    Pending(ApprovalId),
+    /// Approved and copied; the stored copy's path.
+    Copied(String),
+    /// Approved, but the copy failed with this error.
+    Failed(String),
+    /// A person declined it.
+    Declined(ApprovalId),
+}
+
+/// Spaces macOS and other tools put in file names that look like a plain
+/// space (screenshots use U+202F before "AM"/"PM").
+fn plain_spaces(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{202f}' | '\u{a0}' | '\u{2007}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// The file an agent means by `path`: the exact path when it exists, or else
+/// the one entry in its folder whose name matches after turning look-alike
+/// Unicode spaces into plain ones.
+fn resolve_agent_image_path(path: &str) -> Result<PathBuf, CoreError> {
+    let requested = Path::new(path);
+    match std::fs::symlink_metadata(requested) {
+        Ok(_) => return Ok(requested.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let missing = || CoreError::invalid(format!("No image at {path}."));
+    let (Some(parent), Some(name)) = (
+        requested.parent(),
+        requested.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Err(missing());
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Err(missing());
+    };
+    let wanted = plain_spaces(name);
+    let mut matches: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|candidate| plain_spaces(candidate) == wanted)
+        .collect();
+    matches.sort();
+    match matches.as_slice() {
+        [only] => Ok(parent.join(only)),
+        [] => Err(missing()),
+        several => Err(CoreError::invalid(format!(
+            "No image at {path}. Several files match: {}.",
+            several.join(", ")
+        ))),
+    }
+}
+
+/// Opens an outside image an agent asks for, so a missing or oversized file
+/// is refused before anyone is asked to approve it.
+fn check_outside_image(source: &Path, path: &str) -> Result<(), CoreError> {
+    let file = open_source_nofollow(source).map_err(|error| {
+        if let CoreError::Io(ref io) = error
+            && io.kind() == std::io::ErrorKind::NotFound
+        {
+            CoreError::invalid(format!("No image at {path}."))
+        } else {
+            error
+        }
+    })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(CoreError::invalid(format!("No image at {path}.")));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(CoreError::invalid("Images can be at most 20 MB."));
+    }
+    Ok(())
 }
 
 pub(crate) enum WorktreeImage {
@@ -494,13 +594,15 @@ impl Core {
                         .map(|env| PathBuf::from(env.path));
                     (session.execution_policy, env)
                 };
+                let resolved = resolve_agent_image_path(path)?;
                 let located = match worktree {
-                    Some(worktree) => open_worktree_image(&worktree, source, false)?,
+                    Some(worktree) => open_worktree_image(&worktree, &resolved, false)?,
                     None => WorktreeImage::Outside,
                 };
                 match located {
                     WorktreeImage::Inside(file) => file,
                     WorktreeImage::Outside if execution_policy.is_ordinary() => {
+                        check_outside_image(&resolved, path)?;
                         return Err(CoreError::ContextImageApprovalRequired);
                     }
                     WorktreeImage::Outside => {
@@ -543,6 +645,12 @@ impl Core {
             return Err(CoreError::invalid("Pass the image's absolute path."));
         }
         let _extension = validate_image_extension(source)?;
+        let resolved = resolve_agent_image_path(path)?;
+        check_outside_image(&resolved, path)?;
+        let resolved = resolved
+            .to_str()
+            .ok_or_else(|| CoreError::invalid("The image's path isn't valid UTF-8."))?
+            .to_owned();
         let (turn_id, reason) = {
             let (session_stream_id, turn_id, target_title) = {
                 let conn = self.lock()?;
@@ -566,11 +674,14 @@ impl Core {
             };
             (turn_id, reason)
         };
-        let request_id = json!({ "streamId": stream_id, "path": path });
+        // Always record the file found, so a missing `resolvedPath` means a
+        // request from before it existed.
+        let request_id = json!({ "streamId": stream_id, "path": path, "resolvedPath": resolved });
         let request = json!({
             "async": true,
             "reason": reason,
-            "path": path,
+            "path": resolved,
+            "requestedPath": path,
         });
         self.sessions
             .admit_approval(&NewApproval {
@@ -588,65 +699,72 @@ impl Core {
             })
     }
 
-    /// Returns and claims the already-copied context image path from an accepted
-    /// `ContextImage` approval for `(session_id, stream_id, path)` without re-reading
-    /// the original host path.
-    pub(crate) fn claim_approved_context_image(
+    /// What became of this session's latest request to copy `path` into
+    /// `stream_id`, matched on the path the agent passed. A copied image, a
+    /// failed copy, or a decline is returned once and then claimed, so the
+    /// next call starts over; a pending request is returned as is.
+    pub(crate) fn claim_context_image_answer(
         &self,
         session_id: SessionId,
         stream_id: StreamId,
         path: &str,
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<Option<ContextImageAnswer>, CoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let mut statement = tx.prepare(
-            "SELECT id, rpc_request_id, request_json
+            "SELECT id, status, rpc_request_id, request_json
              FROM approvals
-             WHERE session_id = ?1 AND kind = 'context_image' AND status = 'accepted'
-             ORDER BY resolved_at DESC, id DESC",
+             WHERE session_id = ?1 AND kind = 'context_image'
+             ORDER BY rowid DESC",
         )?;
         let rows = statement
             .query_map(params![session_id], |row| {
                 Ok((
                     row.get::<_, ApprovalId>(0)?,
-                    db::json_column::<Value>(row, 1)?,
+                    row.get::<_, ApprovalStatus>(1)?,
                     db::json_column::<Value>(row, 2)?,
+                    db::json_column::<Value>(row, 3)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        for (approval_id, rpc_request_id, mut request) in rows {
-            let Ok(proposal) = serde_json::from_value::<ContextImageProposal>(rpc_request_id)
-            else {
-                continue;
-            };
-            if proposal.stream_id != stream_id || proposal.path != path {
-                continue;
-            }
-            if request.get("claimed").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let Some(copied) = request
-                .get("copiedPath")
+        let latest = rows.into_iter().find(|(_, _, rpc_request_id, _)| {
+            serde_json::from_value::<ContextImageProposal>(rpc_request_id.clone())
+                .is_ok_and(|proposal| proposal.stream_id == stream_id && proposal.path == path)
+        });
+        let Some((approval_id, status, _, mut request)) = latest else {
+            return Ok(None);
+        };
+        if request.get("claimed").and_then(Value::as_bool) == Some(true) {
+            return Ok(None);
+        }
+        let text = |key: &str| {
+            request
+                .get(key)
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-            else {
-                continue;
-            };
-            if !Path::new(&copied).is_file() {
-                continue;
-            }
-            if let Value::Object(map) = &mut request {
-                let _previous = map.insert("claimed".to_owned(), json!(true));
-            }
-            let _updated = tx.execute(
-                "UPDATE approvals SET request_json = ?2 WHERE id = ?1",
-                params![approval_id, serde_json::to_string(&request)?],
-            )?;
-            tx.commit()?;
-            return Ok(Some(copied));
+        };
+        let answer = match status {
+            ApprovalStatus::Pending => return Ok(Some(ContextImageAnswer::Pending(approval_id))),
+            ApprovalStatus::Expired => return Ok(None),
+            ApprovalStatus::Declined => ContextImageAnswer::Declined(approval_id),
+            ApprovalStatus::Accepted => match (text("copiedPath"), text("error")) {
+                (Some(copied), _) if Path::new(&copied).is_file() => {
+                    ContextImageAnswer::Copied(copied)
+                }
+                (_, Some(error)) => ContextImageAnswer::Failed(error),
+                _ => return Ok(None),
+            },
+        };
+        if let Value::Object(map) = &mut request {
+            let _previous = map.insert("claimed".to_owned(), json!(true));
         }
-        Ok(None)
+        let _updated = tx.execute(
+            "UPDATE approvals SET request_json = ?2 WHERE id = ?1",
+            params![approval_id, serde_json::to_string(&request)?],
+        )?;
+        tx.commit()?;
+        Ok(Some(answer))
     }
 
     pub(crate) fn resolve_context_image_approval(
@@ -678,13 +796,23 @@ impl Core {
             if proposal.stream_id != session_stream {
                 self.agent_stream_in_scope(session_stream, proposal.stream_id)?;
             }
-            let source = Path::new(&proposal.path);
-            let extension = validate_image_extension(source)?;
-            let source_file = open_source_nofollow(source)?;
-            Some(self.copy_image_file(id, proposal.stream_id, source_file, &extension)?)
+            // A failed copy still answers the request, so it isn't left
+            // pending and the agent's retry hears about it.
+            let copy = || {
+                let source = proposal.source()?;
+                let extension = validate_image_extension(&source)?;
+                let source_file = open_source_nofollow(&source)?;
+                self.copy_image_file(id, proposal.stream_id, source_file, &extension)
+            };
+            match copy() {
+                Ok(copied) => (Some(copied), None),
+                Err(error) => (None, Some(error)),
+            }
         } else {
-            None
+            (None, None)
         };
+        let (copied, failure) = copied;
+        let failure_message = failure.as_ref().map(ToString::to_string);
         let copied_target = copied.as_ref().map(|(target, _)| target.clone());
         let copied_path = copied.map(|(_, stored_path)| stored_path);
         let outcome = self.commit(id, |tx| {
@@ -693,10 +821,15 @@ impl Core {
                     "This request was already answered or has expired.",
                 ));
             }
-            if let Some(ref stored_path) = copied_path {
+            if copied_path.is_some() || failure_message.is_some() {
                 let mut updated_request = stored.request.clone();
                 if let Value::Object(map) = &mut updated_request {
-                    let _previous = map.insert("copiedPath".to_owned(), json!(stored_path));
+                    if let Some(ref stored_path) = copied_path {
+                        let _previous = map.insert("copiedPath".to_owned(), json!(stored_path));
+                    }
+                    if let Some(ref message) = failure_message {
+                        let _previous = map.insert("error".to_owned(), json!(message));
+                    }
                     let _previous = map.insert("claimed".to_owned(), json!(false));
                 }
                 let _updated = tx.execute(
@@ -734,7 +867,10 @@ impl Core {
         }
         let outcome = outcome?;
         self.sessions.changed(approval.session_id);
-        Ok(outcome)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(outcome),
+        }
     }
 
     /// Read one of the stream's context images for display without following symlinks.

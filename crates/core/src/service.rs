@@ -28,6 +28,7 @@ use crate::ids::{
 };
 use crate::pulls::store as pull_store;
 use crate::queries::{BuildInfo, BuildKind};
+use crate::sessions::agent_path::AgentPath;
 use crate::sessions::runtime::SessionRuntime;
 use crate::sessions::store as session_store;
 use crate::signals::AgentSignals;
@@ -184,6 +185,7 @@ pub struct Core {
     pub(crate) update_check: Mutex<Option<(Timestamp, crate::settings::UpdateChannel)>>,
     pub(crate) deps: CoreDeps,
     pub(crate) terminals: Arc<TerminalManager>,
+    pub(crate) agent_path: AgentPath,
     pub(crate) codex: CodexServer,
     pub(crate) sessions: Arc<SessionRuntime>,
     /// Streams whose environment is being prepared, and repositories being removed.
@@ -411,6 +413,7 @@ impl Core {
         settle_previous_run(&mut conn, now)?;
 
         prepare_private_folders(&deps, owner.is_some());
+        let agent_path = AgentPath::new(&deps.worktrees_root, &deps.tools.path_env)?;
         crate::worktrees::empty_trash_on_start(&deps.worktrees_root);
         let event_signal = Arc::new(EventSignal::default());
         install_event_hooks(&mut conn, &event_signal)?;
@@ -445,7 +448,7 @@ impl Core {
         let handler_runtime = Arc::clone(&sessions);
         let codex = CodexServer::new(
             deps.tools.codex.clone(),
-            deps.tools.path_env.clone(),
+            agent_path.value.clone(),
             Arc::new(move |rpc, incoming| handler_runtime.handle(rpc, incoming)),
         );
 
@@ -457,6 +460,7 @@ impl Core {
             conn,
             deps,
             terminals,
+            agent_path,
             codex,
             sessions,
             preparing: Mutex::new(crate::workspace::PreparingState::default()),
@@ -998,6 +1002,9 @@ impl Core {
                 work_type,
             } => self.set_work_type(id, stream_id, &work_type),
             Action::SetStreamKind { stream_id, kind } => self.set_stream_kind(id, stream_id, kind),
+            Action::SetStreamPinned { stream_id, pinned } => {
+                self.set_stream_pinned(id, stream_id, pinned)
+            }
             Action::CommitChanges {
                 stream_id,
                 paths,
@@ -2352,6 +2359,7 @@ impl Core {
             note: None,
             work_type: None,
             kind: kind.map_or_else(|| self.default_stream_kind(source.is_some(), parent_id), Ok)?,
+            pinned_at: None,
             device_id: Some(self.device_id),
             created_at: now,
             updated_at: now,
@@ -2457,6 +2465,7 @@ impl Core {
                 note: None,
                 work_type: None,
                 kind: crate::domain::StreamKind::Delivery,
+                pinned_at: None,
                 device_id: Some(self.device_id),
                 created_at: now,
                 updated_at: now,
@@ -2806,6 +2815,7 @@ impl Core {
         let outcome = self.commit(id, |tx| {
             let stream = db::require_stream(tx, stream_id)?;
             let in_use = stream.note.is_some()
+                || stream.pinned_at.is_some()
                 || !stream.intent.trim().is_empty()
                 || db::stream_has_records(tx, stream_id)?;
             if in_use {
@@ -2894,6 +2904,34 @@ impl Core {
                 ),
             )?;
             Ok(ActionOutcome::WorkTypeSet { stream })
+        })
+    }
+
+    fn set_stream_pinned(
+        &self,
+        id: ActionId,
+        stream_id: StreamId,
+        pinned: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        let now = self.now();
+        self.commit(id, |tx| {
+            let mut stream = db::require_stream(tx, stream_id)?;
+            if stream.pinned_at.is_some() == pinned {
+                return Ok(ActionOutcome::StreamPinnedSet { stream });
+            }
+            stream.pinned_at = pinned.then_some(now);
+            stream.updated_at = now;
+            db::update_stream(tx, &stream)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    Some(stream.id),
+                    stream.repository_id,
+                    EventPayload::StreamPinnedChanged { pinned },
+                ),
+            )?;
+            Ok(ActionOutcome::StreamPinnedSet { stream })
         })
     }
 

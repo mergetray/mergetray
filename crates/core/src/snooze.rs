@@ -43,13 +43,23 @@ pub(crate) fn load(
     conn: &Connection,
     now: Timestamp,
 ) -> Result<HashMap<StreamId, SnoozeStatus>, CoreError> {
-    query(conn, now, "SELECT {COLUMNS} FROM streams", None)
+    let (nodes, activity_snooze_days) = query_nodes(conn, "SELECT {COLUMNS} FROM streams", [])?;
+    Ok(resolve(&nodes, now, activity_snooze_days))
 }
 
 /// The ids in the tree `?1` belongs to: its root and everything under it, and
 /// its own ancestors even if containment loops.
 const TREE: &str = "WITH RECURSIVE up(id, parent_id) AS (
         SELECT id, parent_id FROM streams WHERE id = ?1
+        UNION SELECT s.id, s.parent_id FROM streams s JOIN up ON s.id = up.parent_id
+    ), tree(id) AS (
+        SELECT id FROM up WHERE parent_id IS NULL
+        UNION SELECT s.id FROM streams s JOIN tree ON s.parent_id = tree.id
+    ), members(id) AS (SELECT id FROM tree UNION SELECT id FROM up)";
+
+/// The ids in the union of whole trees containing the stream ids in `?1` (JSON array).
+const TREES: &str = "WITH RECURSIVE up(id, parent_id) AS (
+        SELECT id, parent_id FROM streams WHERE id IN (SELECT value FROM json_each(?1))
         UNION SELECT s.id, s.parent_id FROM streams s JOIN up ON s.id = up.parent_id
     ), tree(id) AS (
         SELECT id FROM up WHERE parent_id IS NULL
@@ -71,20 +81,38 @@ pub(crate) fn load_tree(
     now: Timestamp,
     stream_id: StreamId,
 ) -> Result<HashMap<StreamId, SnoozeStatus>, CoreError> {
-    query(
+    let (nodes, activity_snooze_days) = query_nodes(
         conn,
-        now,
         &format!("{TREE} SELECT {{COLUMNS}} FROM streams WHERE id IN (SELECT id FROM members)"),
-        Some(stream_id),
-    )
+        [stream_id],
+    )?;
+    Ok(resolve(&nodes, now, activity_snooze_days))
 }
 
-fn query(
+/// Every stream id and snooze status for the union of whole trees containing `stream_ids`.
+pub(crate) fn load_trees(
     conn: &Connection,
     now: Timestamp,
+    stream_ids: &[StreamId],
+) -> Result<(Vec<StreamId>, HashMap<StreamId, SnoozeStatus>), CoreError> {
+    if stream_ids.is_empty() {
+        return Ok((Vec::new(), HashMap::new()));
+    }
+    let ids_json = serde_json::to_string(stream_ids)?;
+    let (nodes, activity_snooze_days) = query_nodes(
+        conn,
+        &format!("{TREES} SELECT {{COLUMNS}} FROM streams WHERE id IN (SELECT id FROM members)"),
+        [ids_json],
+    )?;
+    let scope = nodes.iter().map(|node| node.id).collect();
+    Ok((scope, resolve(&nodes, now, activity_snooze_days)))
+}
+
+fn query_nodes<P: rusqlite::Params>(
+    conn: &Connection,
     sql: &str,
-    stream_id: Option<StreamId>,
-) -> Result<HashMap<StreamId, SnoozeStatus>, CoreError> {
+    params: P,
+) -> Result<(Vec<Node>, u32), CoreError> {
     let activity_snooze_days: u32 = conn
         .prepare_cached("SELECT activity_snooze_days FROM settings WHERE id = 1")?
         .query_row([], |row| row.get(0))?;
@@ -105,9 +133,8 @@ fn query(
          END"
     );
     let mut statement = conn.prepare_cached(&sql.replace("{COLUMNS}", &columns))?;
-    let params = stream_id.map_or_else(Vec::new, |id| vec![id]);
     let nodes = statement
-        .query_map(rusqlite::params_from_iter(params), |row| {
+        .query_map(params, |row| {
             Ok(Node {
                 id: row.get(0)?,
                 parent_id: row.get(1)?,
@@ -121,7 +148,7 @@ fn query(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(resolve(&nodes, now, activity_snooze_days))
+    Ok((nodes, activity_snooze_days))
 }
 
 /// Each open stream's own and inherited snoozes that still hold. A snooze

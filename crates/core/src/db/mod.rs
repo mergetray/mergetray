@@ -65,7 +65,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0034_promote_voice_for_dingus.sql"),
     include_str!("migrations/0035_session_output_read_sources.sql"),
     include_str!("migrations/0036_dingus_skins.sql"),
-    include_str!("migrations/0037_sketches.sql"),
+    include_str!("migrations/0037_stream_pinned.sql"),
+    include_str!("migrations/0038_sketches.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -112,14 +113,13 @@ pub(crate) fn open_for_core(
     let conn = match path {
         Some(path) => {
             backup::before_migration(path)?;
-            prepare_sqlite_file(path)?;
+            prepare_sqlite_files(path)?;
             let mut conn = Connection::open(path)?;
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.pragma_update(None, "busy_timeout", 5000)?;
             let _mode: String =
                 conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
             migrate(&mut conn)?;
-            tighten_sqlite_files(path)?;
             conn
         }
         None => open_in_memory()?,
@@ -129,19 +129,19 @@ pub(crate) fn open_for_core(
     Ok(conn)
 }
 
-fn prepare_sqlite_file(path: &Path) -> Result<(), CoreError> {
+/// Makes the database and any files a crash left beside it private. `SQLite`
+/// gives the ones it creates later the database's own permissions.
+///
+/// Call before opening the database, never after: closing any handle to one of
+/// these files drops every lock this process holds on it, including `SQLite`'s.
+fn prepare_sqlite_files(path: &Path) -> Result<(), CoreError> {
     match crate::fs_security::create_private_file_nofollow(path) {
-        Ok(_file) => Ok(()),
+        Ok(_file) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             crate::fs_security::tighten_existing_file(path)?;
-            Ok(())
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
     }
-}
-
-fn tighten_sqlite_files(path: &Path) -> Result<(), CoreError> {
-    crate::fs_security::tighten_existing_file(path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
@@ -808,7 +808,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind, pinned_at";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -848,14 +848,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
         work_type: row.get(19)?,
         device_id: row.get(20)?,
         kind: row.get(21)?,
+        pinned_at: row.get(22)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind, pinned_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             stream.id,
             stream.repository_id,
@@ -876,7 +877,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.woken_at,
             stream.work_type,
             stream.device_id,
-            stream.kind
+            stream.kind,
+            stream.pinned_at
         ],
     )?;
     Ok(())
@@ -887,7 +889,7 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
         "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
              snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
              parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
-             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19, pinned_at = ?20
          WHERE id = ?1",
         params![
             stream.id,
@@ -908,7 +910,8 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snooze_scope,
             stream.woken_at,
             stream.work_type,
-            stream.kind
+            stream.kind,
+            stream.pinned_at
         ],
     )?;
     Ok(())
@@ -1641,6 +1644,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(scratch, 0);
+    }
+
+    /// Names the database [`other_process_takes_the_database`] tries to take.
+    const TAKE_DATABASE: &str = "MERGETRAY_TEST_TAKE_DATABASE";
+
+    /// Not a check of its own: the other process in
+    /// [`an_open_database_stays_locked_against_other_processes`], since a
+    /// process never sees its own locks.
+    #[test]
+    fn other_process_takes_the_database() {
+        let Some(path) = std::env::var_os(TAKE_DATABASE) else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 0).unwrap();
+        // Leaving write-ahead logging needs the database to itself.
+        let taken: rusqlite::Result<String> =
+            conn.pragma_update_and_check(None, "journal_mode", "delete", |row| row.get(0));
+        assert_eq!(
+            taken.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
+
+    /// Without its locks, the next program to open the database truncates the
+    /// `-shm` file this process has mapped, which kills it with SIGBUS.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The other process is this test binary, not a tool"
+    )]
+    fn an_open_database_stays_locked_against_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let _conn = open(Some(&path)).unwrap();
+
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::tests::other_process_takes_the_database"])
+            .env(TAKE_DATABASE, &path)
+            .output()
+            .unwrap();
+
+        let output = String::from_utf8_lossy(&other.stdout);
+        assert!(output.contains("1 passed"), "{output}");
     }
 
     /// A database file as an older build left it, at schema `version`.

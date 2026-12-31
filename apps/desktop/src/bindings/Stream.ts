@@ -56,6 +56,11 @@ workType: string | null,
  */
 kind: StreamKind, 
 /**
+ * When the stream was pinned to the top of the sidebar, if pinned.
+ * Missing from records logged earlier.
+ */
+pinnedAt: Timestamp | null, 
+/**
  * The device that created this stream. `None` for streams created before
  * device identity was recorded, which belong to the local device.
  */

@@ -40,6 +40,7 @@ import { isEditableTarget, isTypingTarget } from "../lib/keyboardTargets";
 import { useSetupTools } from "../lib/useSetupTools";
 import { playChime, primeChimes } from "../lib/voice/chimes";
 import { VoiceConversation, type VoicePhase, type VoiceSnapshot } from "../lib/voice/conversation";
+import { DEFAULT_VOICE_VOLUME } from "../lib/voice/player";
 import { DEFAULT_VOICE_PAUSE } from "../lib/voice/turnDetection";
 import { AttachedFile } from "./AttachedFile";
 import { Button } from "./Button";
@@ -195,6 +196,10 @@ export function OracleVoiceProvider({
   });
   const [conversation] = useState(() => createConversation(latest, setStarted));
   const snapshot = useSyncExternalStore(conversation.subscribe, conversation.getSnapshot);
+  const volume = config.voice?.volumePercent ?? DEFAULT_VOICE_VOLUME;
+  useEffect(() => {
+    conversation.setVolume(volume);
+  }, [conversation, volume]);
   const pause = config.voice?.pause ?? DEFAULT_VOICE_PAUSE;
   useEffect(() => {
     conversation.setPause(pause);

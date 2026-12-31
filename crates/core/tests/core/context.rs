@@ -447,15 +447,18 @@ fn an_agent_adds_an_image_to_its_own_streams_context() {
         Err(CoreError::Invalid(_))
     ));
 
-    // Path outside the worktree requires human approval via dispatch (and traversal via `..` counts as outside).
+    // Path outside the worktree requires human approval via dispatch. Traversal via `..` is
+    // outside too, and refused before asking, since the copy never follows `..`.
     assert!(matches!(
         add(stream, &outside_shot),
         Err(CoreError::ContextImageApprovalRequired)
     ));
-    assert!(matches!(
-        add(stream, &worktree.join("..").join("escaped.png")),
-        Err(CoreError::ContextImageApprovalRequired)
-    ));
+    std::fs::write(worktree.join("..").join("escaped.png"), b"escaped").unwrap();
+    let escaped = add(stream, &worktree.join("..").join("escaped.png")).unwrap_err();
+    assert!(
+        escaped.to_string().contains("parent directory"),
+        "{escaped}"
+    );
 
     // Human file-picker uploads outside any worktree remain unrestricted.
     let ActionOutcome::ContextImageAdded {
@@ -586,6 +589,16 @@ fn session_mcp_requests_human_approval_for_context_image_outside_worktree() {
             .exists(),
         "declined approval must not copy the image"
     );
+
+    // The next call says the person declined, once, without asking again.
+    let told = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": host_path}),
+    ));
+    assert_eq!(told["status"], "declined", "{told}");
+    assert_eq!(told["approvalId"], first["approvalId"]);
 
     // Requesting again and approving copies the file into the stream's context images.
     let second = body(&tool(
@@ -865,4 +878,215 @@ fn session_mcp_adds_context_image_for_another_stream_in_scope() {
         }),
     );
     assert_eq!(denied_oracle["result"]["isError"], true, "{denied_oracle}");
+}
+
+/// A session waiting on a hung turn, with its MCP control socket.
+fn outside_image_session(
+    h: &Harness,
+    name: &str,
+) -> (StreamId, Session, String, PathBuf, ControlServer) {
+    let fixture = h.register_clone(name);
+    let stream = h.create("External screenshot", Some(fixture.repository), None);
+    let (session, _) = h.start_session(stream, "hang").unwrap();
+    let (token, socket, server) = control(h, &session);
+    (stream, session, token, socket, server)
+}
+
+fn approval_id(response: &Value) -> mergetray_core::ids::ApprovalId {
+    assert_eq!(response["status"], "approval_required", "{response}");
+    serde_json::from_value(response["approvalId"].clone()).unwrap()
+}
+
+fn tool_error(response: &Value) -> String {
+    assert_eq!(
+        response.pointer("/result/isError"),
+        Some(&json!(true)),
+        "{response}"
+    );
+    response
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn session_mcp_refuses_a_missing_outside_image_without_asking() {
+    let h = harness();
+    let (_stream, session, token, socket, _server) = outside_image_session(&h, "ctx-img-missing");
+    let outside = tempfile::tempdir().unwrap();
+    let missing = outside.path().join("never-saved.png");
+
+    let error = tool_error(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": missing.to_str().unwrap()}),
+    ));
+    assert!(error.contains("No image at"), "{error}");
+    assert!(
+        h.session(session.id).approvals.is_empty(),
+        "a missing file must not create an approval"
+    );
+}
+
+#[test]
+fn session_mcp_finds_a_screenshot_named_with_a_narrow_no_break_space() {
+    use mergetray_core::sessions::ApprovalDecision;
+
+    let h = harness();
+    let (stream, session, token, socket, _server) = outside_image_session(&h, "ctx-img-nnbsp");
+    let outside = tempfile::tempdir().unwrap();
+    let real = outside
+        .path()
+        .join("Screenshot 2026-12-29 at 9.36.51\u{202f}PM.png");
+    std::fs::write(&real, b"shot").unwrap();
+    let typed = outside
+        .path()
+        .join("Screenshot 2026-12-29 at 9.36.51 PM.png");
+    let typed = typed.to_str().unwrap();
+
+    let requested = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": typed}),
+    ));
+    let id = approval_id(&requested);
+    let detail = h.session(session.id);
+    let pending = detail.approvals.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(pending.request.path.as_deref(), real.to_str());
+
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let claimed = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": typed}),
+    ));
+    let copied = claimed["path"].as_str().unwrap();
+    assert_eq!(
+        h.core.context_image(stream, copied).unwrap(),
+        "data:image/png;base64,c2hvdA=="
+    );
+}
+
+#[test]
+fn approving_a_request_made_before_resolved_paths_finds_the_look_alike_file() {
+    use mergetray_core::sessions::ApprovalDecision;
+
+    let mut h = harness();
+    let database = h.worktrees.path().join("ctx-img-legacy.sqlite");
+    tasks::reopen(&mut h, &database);
+    let (stream, _session, token, socket, _server) = outside_image_session(&h, "ctx-img-legacy");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(
+        outside
+            .path()
+            .join("Screenshot 2026-12-29 at 9.36.51\u{202f}PM.png"),
+        b"shot",
+    )
+    .unwrap();
+    let typed = outside
+        .path()
+        .join("Screenshot 2026-12-29 at 9.36.51 PM.png");
+    let typed = typed.to_str().unwrap();
+    let id = approval_id(&body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": typed}),
+    )));
+
+    // Requests made before this fix stored only the path the agent typed.
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE approvals SET rpc_request_id = json_remove(rpc_request_id, '$.resolvedPath')
+             WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let _accepted = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+    let claimed = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"path": typed}),
+    ));
+    let copied = claimed["path"].as_str().unwrap();
+    assert_eq!(
+        h.core.context_image(stream, copied).unwrap(),
+        "data:image/png;base64,c2hvdA=="
+    );
+}
+
+#[test]
+fn session_mcp_retry_while_pending_returns_the_same_request() {
+    let h = harness();
+    let (_stream, session, token, socket, _server) = outside_image_session(&h, "ctx-img-pending");
+    let outside = tempfile::tempdir().unwrap();
+    let image = outside.path().join("shot.png");
+    std::fs::write(&image, b"png").unwrap();
+    let path = json!({"path": image.to_str().unwrap()});
+
+    let first = approval_id(&body(&tool(&socket, &token, "add_context_image", &path)));
+    let again = approval_id(&body(&tool(&socket, &token, "add_context_image", &path)));
+    assert_eq!(first, again);
+    assert_eq!(h.session(session.id).approvals.len(), 1);
+}
+
+#[test]
+fn a_failed_copy_on_approve_resolves_the_request_and_tells_the_agent() {
+    use mergetray_core::sessions::{ApprovalDecision, ApprovalStatus};
+
+    let h = harness();
+    let (_stream, session, token, socket, _server) = outside_image_session(&h, "ctx-img-failed");
+    let outside = tempfile::tempdir().unwrap();
+    let image = outside.path().join("moved.png");
+    std::fs::write(&image, b"png").unwrap();
+    let path = json!({"path": image.to_str().unwrap()});
+
+    let id = approval_id(&body(&tool(&socket, &token, "add_context_image", &path)));
+    std::fs::remove_file(&image).unwrap();
+
+    // Approve shows the real error, and the request is no longer pending.
+    let error = h
+        .dispatch(Action::ResolveApproval {
+            approval_id: id,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("No such file"), "{error}");
+    let detail = h.session(session.id);
+    let resolved = detail.approvals.iter().find(|a| a.id == id).unwrap();
+    assert_ne!(resolved.status, ApprovalStatus::Pending);
+    assert!(resolved.request.copied_path.is_none());
+    assert_ne!(
+        detail.summary.session.state,
+        SessionState::WaitingForApproval
+    );
+
+    // The retry returns that error once, without a new request.
+    let told = tool_error(&tool(&socket, &token, "add_context_image", &path));
+    assert!(told.contains("No such file"), "{told}");
+    assert_eq!(h.session(session.id).approvals.len(), 1);
+
+    // After that, the missing file is refused up front, still without a new request.
+    let refused = tool_error(&tool(&socket, &token, "add_context_image", &path));
+    assert!(refused.contains("No image at"), "{refused}");
+    assert_eq!(h.session(session.id).approvals.len(), 1);
 }

@@ -240,6 +240,8 @@ export function eventLabel(payload: EventPayload): string {
         : `Label set to ${payload.to}`;
     case "stream_kind_changed":
       return payload.to === "issue" ? "Made an Issue" : "Made a Delivery";
+    case "stream_pinned_changed":
+      return payload.pinned ? "Pinned stream" : "Unpinned stream";
     case "source_linked":
       return `Linked ${payload.externalId}`;
     case "source_unlinked":

@@ -209,10 +209,18 @@ Provider permission to invoke a tool cannot approve the proposed change.
   proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
   own worktree can copy directly (including into another stream in scope via
-  `streamId`, preserving per-stream image storage). For an outside image, after
-  approval call `add_context_image` again with the same path (and `streamId`,
-  when targeting another stream) to collect the Markdown link. Insert it with
-  `edit_context`.
+  `streamId`, preserving per-stream image storage). An outside image is opened
+  before asking, so a missing file, symlink or file over 20 MB is refused with
+  no approval. A path that differs from a file only in look-alike spaces
+  (U+202F, U+00A0, U+2007, as in macOS screenshot names) resolves to that file.
+  After approval call `add_context_image` again with the same path (and
+  `streamId`, when targeting another stream) to collect the Markdown link, and
+  insert it with `edit_context`. While the request is pending, the call returns
+  the same `approvalId`. If the copy failed on Approve, the request is resolved
+  and the next call returns that error once; a decline returns
+  `status: "declined"` once. After that, calling again asks again. The Oracle's
+  image requests are listed by `list_pending_approvals` under the target
+  stream; its other approvals stay hidden.
 - Some operations are refused outright. Agents cannot change workflow kind,
   or start, retry, or cancel a workflow that uses Full access. Create HTTP and
   link source secrets in the app. MCP reads omit stored secrets.

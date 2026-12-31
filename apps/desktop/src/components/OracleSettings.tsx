@@ -6,6 +6,7 @@ import { agentPath, configuredApproval, initialDefaultAgent } from "../lib/agent
 import { defaultApproval } from "../lib/approvalPreference";
 import { AGENTS } from "../lib/sessionProviders";
 import { useSetupTools } from "../lib/useSetupTools";
+import { DEFAULT_VOICE_VOLUME } from "../lib/voice/player";
 import { ApprovalPicker } from "./ApprovalPicker";
 import { Box } from "./Box";
 import { Field } from "./Field";
@@ -19,6 +20,7 @@ const defaultVoice: OracleVoiceConfig = {
   model: null,
   voice: null,
   speedPercent: 100,
+  volumePercent: DEFAULT_VOICE_VOLUME,
   pause: "balanced",
 };
 

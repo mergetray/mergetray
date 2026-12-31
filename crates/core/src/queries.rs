@@ -1482,6 +1482,54 @@ impl StreamRuleContext {
         })
     }
 
+    /// Loads rule contexts for every stream in `stream_ids` in one batched summary pass
+    /// across the union of their whole trees, instead of running `tree_summaries` per stream.
+    pub(crate) fn load_batch(
+        conn: &Connection,
+        stream_ids: &[StreamId],
+        now: Timestamp,
+        pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+    ) -> Result<HashMap<StreamId, Self>, CoreError> {
+        if stream_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (scope, snoozes) = crate::snooze::load_trees(conn, now, stream_ids)?;
+        if scope.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (summaries, mut pulls, _) =
+            summaries_with_pulls(conn, now, Some(&scope), &snoozes, None)?;
+        let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
+        let mut contexts = HashMap::with_capacity(wanted.len());
+        for summary in summaries {
+            let id = summary.stream.id;
+            if !wanted.contains(&id) {
+                continue;
+            }
+            let pull = pulls.remove(&id).and_then(|mut list| list.drain(..).next());
+            let waiting_for_checks =
+                pushes
+                    .get(&id)
+                    .zip(pull.as_ref())
+                    .is_some_and(|(push, pull)| {
+                        push.awaiting_checks(&pull.snapshot.head_sha, &pull.snapshot.checks, now)
+                    });
+            let _previous = contexts.insert(
+                id,
+                Self {
+                    summary,
+                    pull,
+                    waiting_for_checks,
+                },
+            );
+        }
+        Ok(contexts)
+    }
+
+    pub(crate) const fn summary(&self) -> &StreamSummary {
+        &self.summary
+    }
+
     pub(crate) const fn pull(&self) -> Option<&PullRequest> {
         self.pull.as_ref()
     }
@@ -1989,7 +2037,7 @@ fn base_summaries(
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
         "SELECT {},
-            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
+            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed' AND e.kind != 'stream_pinned_changed'), updated_at) AS last_activity_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
                 AND s.state IN {SESSION_WORKING_STATES}) AS working_sessions,
             COALESCE(pending.count, 0) AS pending_approvals,

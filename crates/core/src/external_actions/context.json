@@ -80,7 +80,7 @@
   },
   {
     "name": "add_context_image",
-    "description": "Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to a stream's context and return a Markdown line to paste via edit_context. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Images inside this session's own worktree copy directly; images outside require human approval (returns status approval_required).",
+    "description": "Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to a stream's context and return a Markdown line to paste via edit_context. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Images inside this session's own worktree copy directly; images outside require human approval (returns status approval_required). A missing file is refused without asking. Call again with the same path to get the link once approved; it returns the same approvalId while pending, and a failed copy or decline once.",
     "inputSchema": {
       "type": "object",
       "properties": {

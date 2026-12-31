@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-Use the **Attention** grouping in the sidebar to decide where to spend time. Your snoozed streams wait in a **Snoozed** group (in each section when **Split attention by phase** is on under **Settings → General → Alpha**); open it to see them. Open a stream to see its next action, or press **⌘J** to move through streams that need you. If the work can wait, use **Snooze** to choose when it comes back. You can also right-click its sidebar row and choose a time under **Snooze**.
+Use the **Attention** grouping in the sidebar to decide where to spend time. Streams you **Pin** stay in a **Pinned** group at the top with their live status, moving to **Snoozed** while snoozed and staying counted in Overview and **⌘J**. Your snoozed streams wait in a **Snoozed** group (in each section when **Split attention by phase** is on under **Settings → General → Alpha**); open it to see them. Open a stream to see its next action, or press **⌘J** to move through streams that need you. If the work can wait, use **Snooze** to choose when it comes back. You can also right-click its sidebar row and choose a time under **Snooze**.
 
 New streams start in Planning. Until a stream has a title, context or a session, the session composer asks whether it's an **Issue** or a **Delivery** stream, and the header has nothing to do yet. Once it has one, the choice folds away and the stream reads **Continue planning or build it**: keep planning from the session composer, where an agent writes the plan into the context doc without changing files, or choose **Build it**. Clear the title and context of a new stream and it's back where it started. To drop a stream, mark it **Done**; for "not now", **Snooze** it.
 

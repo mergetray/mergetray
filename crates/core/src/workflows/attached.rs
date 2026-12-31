@@ -14,6 +14,8 @@
 //! workflow's failures, deadline, and place in the queue. Here, a step that
 //! fails or is interrupted leaves its own stream waiting for a person.
 
+use std::collections::{BTreeMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -839,6 +841,321 @@ fn all_active(conn: &Connection) -> Result<Vec<StreamRun>, CoreError> {
     Ok(statement
         .query_map([], |row| db::json_column(row, 0))?
         .collect::<Result<_, _>>()?)
+}
+
+/// Minimal view of an active saved run for the runner's read-only pass, skipping
+/// workflow node definitions, prompts, and edges so idle passes don't allocate them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveRunProbe {
+    id: StreamRunId,
+    stream_id: StreamId,
+    definition: ProbeDefinition,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    active_state_action: Option<String>,
+    #[serde(default)]
+    state_action_fingerprints: BTreeMap<String, String>,
+    state: StreamRunState,
+    held: bool,
+    asked_about_close: bool,
+    #[serde(default)]
+    steps: Vec<ProbeStep>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeDefinition {
+    #[serde(default)]
+    attached: Option<ProbeAttached>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeAttached {
+    #[serde(default)]
+    nodes: BTreeMap<String, ProbeAttachedNode>,
+    #[serde(default)]
+    state_actions: Vec<ProbeStateActionRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeAttachedNode {
+    stage: WorkflowStage,
+    #[serde(default)]
+    while_changed: bool,
+    #[serde(default)]
+    time_limit_minutes: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeStateActionRule {
+    id: String,
+    state: crate::readiness::RuleId,
+    automatic: bool,
+    #[serde(default)]
+    time_limit_minutes: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeStep {
+    status: StreamStepStatus,
+    automatic: bool,
+    started_at: Timestamp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunAction {
+    AdvanceNow,
+    CheckOutsideLock,
+}
+
+impl ActiveRunProbe {
+    const fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            StreamRunState::Ready | StreamRunState::Running | StreamRunState::NeedsYou
+        )
+    }
+
+    fn place(&self) -> Option<&ProbeAttachedNode> {
+        let cursor = self.cursor.as_deref()?;
+        self.definition.attached.as_ref()?.nodes.get(cursor)
+    }
+
+    fn has_automatic_state_action(&self) -> bool {
+        self.definition
+            .attached
+            .as_ref()
+            .is_some_and(|attached| attached.state_actions.iter().any(|rule| rule.automatic))
+    }
+
+    fn is_running_automatic_step(&self) -> bool {
+        self.state == StreamRunState::Running
+            && self.steps.last().is_some_and(|step| step.automatic)
+    }
+
+    fn needs_workflow_tracking(&self) -> bool {
+        let waits_for_update = self.state == StreamRunState::NeedsYou
+            && self.place().is_some_and(|place| place.while_changed);
+        self.state != StreamRunState::Running
+            && self.active_state_action.is_none()
+            && (self.place().is_some_and(|place| {
+                !matches!(
+                    place.stage,
+                    WorkflowStage::PullRequest | WorkflowStage::Done
+                )
+            }) || waits_for_update)
+    }
+
+    fn pr_transition_action(&self, pull: Option<PullRequestState>) -> Option<RunAction> {
+        match pull {
+            Some(PullRequestState::Merged) => Some(RunAction::AdvanceNow),
+            Some(PullRequestState::Closed) if !self.asked_about_close => {
+                Some(RunAction::AdvanceNow)
+            }
+            Some(PullRequestState::Open) if self.needs_workflow_tracking() => {
+                Some(RunAction::CheckOutsideLock)
+            }
+            Some(PullRequestState::Open) if self.asked_about_close => Some(RunAction::AdvanceNow),
+            Some(PullRequestState::Closed | PullRequestState::Open) | None => None,
+        }
+    }
+
+    fn maybe_timed_out(&self, now: Timestamp) -> bool {
+        if self.state != StreamRunState::Running {
+            return false;
+        }
+        let Some(step) = self
+            .steps
+            .last()
+            .filter(|step| step.status == StreamStepStatus::Running && step.automatic)
+        else {
+            return false;
+        };
+        let minutes = self
+            .active_state_action
+            .as_deref()
+            .and_then(|rule_id| {
+                self.definition
+                    .attached
+                    .as_ref()?
+                    .state_actions
+                    .iter()
+                    .find(|rule| rule.id == rule_id)
+                    .and_then(|rule| rule.time_limit_minutes)
+            })
+            .or_else(|| self.place().and_then(|place| place.time_limit_minutes))
+            .unwrap_or(super::stream_run::DEFAULT_TIME_LIMIT_MINUTES);
+        let deadline = step.started_at.plus_millis(i64::from(minutes) * 60_000);
+        now >= deadline
+    }
+}
+
+fn all_active_probes(
+    conn: &Connection,
+) -> Result<Vec<(ActiveRunProbe, Option<PullRequestState>)>, CoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT sr.run_json, pr.state
+         FROM stream_runs sr
+         LEFT JOIN pull_requests pr ON pr.stream_id = sr.stream_id
+         WHERE sr.active = 1
+         ORDER BY sr.started_at, sr.id",
+    )?;
+    Ok(statement
+        .query_map([], |row| Ok((db::json_column(row, 0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+fn eligible_automatic_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<HashSet<StreamId>, CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids_json = serde_json::to_string(stream_ids)?;
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT s.id
+         FROM streams s
+         WHERE s.id IN (SELECT value FROM json_each(?1))
+           AND s.kind != 'issue'
+           AND s.attention != 'done'
+           AND NOT EXISTS (
+               SELECT 1 FROM environments e WHERE e.stream_id = s.id AND e.state = 'retired'
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions sess
+               WHERE sess.stream_id = s.id AND sess.ended_at IS NULL
+                 AND sess.state IN {SESSION_WORKING_STATES}
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM workflow_runs wr
+               WHERE wr.stream_id = s.id
+                 AND wr.status IN {WORKFLOW_EXECUTING_STATUSES}
+           )"
+    ))?;
+    Ok(statement
+        .query_map([ids_json], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+fn rearm_probe_fingerprints(
+    conn: &Connection,
+    probe: &mut ActiveRunProbe,
+    context: &crate::queries::StreamRuleContext,
+    now: Timestamp,
+    errors: &mut Vec<String>,
+) {
+    let Some(attached) = probe.definition.attached.as_ref() else {
+        return;
+    };
+    let mut cleared = Vec::new();
+    for rule_id in probe.state_action_fingerprints.keys() {
+        let holds = match attached
+            .state_actions
+            .iter()
+            .find(|rule| &rule.id == rule_id)
+            .map(|rule| context.automatic_rule_holds(conn, rule.state))
+            .transpose()
+        {
+            Ok(Some(holds)) => holds,
+            Ok(None) => false,
+            Err(error) => {
+                errors.push(error.to_string());
+                return;
+            }
+        };
+        if !holds {
+            cleared.push(rule_id.clone());
+        }
+    }
+    if cleared.is_empty() {
+        return;
+    }
+    match load(conn, probe.id).and_then(|mut run| {
+        if run.is_active() {
+            for rule_id in &cleared {
+                let _removed = run.state_action_fingerprints.remove(rule_id);
+            }
+            save(conn, &run, None, now)?;
+        }
+        Ok(())
+    }) {
+        Ok(()) => {
+            for rule_id in &cleared {
+                let _removed = probe.state_action_fingerprints.remove(rule_id);
+            }
+        }
+        Err(error) => errors.push(error.to_string()),
+    }
+}
+
+fn probe_has_matching_state_action(
+    conn: &Connection,
+    probe: &ActiveRunProbe,
+    context: &crate::queries::StreamRuleContext,
+) -> Result<bool, CoreError> {
+    if context.summary().effective_attention != Attention::Active {
+        return Ok(false);
+    }
+    let Some(attached) = probe.definition.attached.as_ref() else {
+        return Ok(false);
+    };
+    for rule in &attached.state_actions {
+        if !rule.automatic {
+            continue;
+        }
+        if !context.automatic_rule_holds(conn, rule.state)? {
+            continue;
+        }
+        let fingerprint =
+            state_action_fingerprint_with_pull(conn, probe.stream_id, rule.state, context.pull())?;
+        if probe.state_action_fingerprints.get(&rule.id) == Some(&fingerprint) {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn classify_probe_action(
+    conn: &Connection,
+    probe: &ActiveRunProbe,
+    pull_state: Option<PullRequestState>,
+    auto_eligible: &HashSet<StreamId>,
+    contexts: &std::collections::HashMap<StreamId, crate::queries::StreamRuleContext>,
+    now: Timestamp,
+    errors: &mut Vec<String>,
+) -> Option<RunAction> {
+    if let Some(transition) = probe.pr_transition_action(pull_state) {
+        return Some(transition);
+    }
+    match probe.state {
+        StreamRunState::Ready => Some(RunAction::CheckOutsideLock),
+        StreamRunState::Running => probe
+            .maybe_timed_out(now)
+            .then_some(RunAction::CheckOutsideLock),
+        StreamRunState::NeedsYou if auto_eligible.contains(&probe.stream_id) => {
+            let Some(context) = contexts.get(&probe.stream_id) else {
+                errors.push(CoreError::not_found("Stream", &probe.stream_id).to_string());
+                return None;
+            };
+            match probe_has_matching_state_action(conn, probe, context) {
+                Ok(true) => Some(RunAction::AdvanceNow),
+                Ok(false) => None,
+                Err(error) => {
+                    errors.push(error.to_string());
+                    None
+                }
+            }
+        }
+        StreamRunState::NeedsYou | StreamRunState::Finished | StreamRunState::Replaced => None,
+    }
 }
 
 pub(crate) fn approved(
@@ -2101,35 +2418,31 @@ impl Core {
         pass: &mut super::runner::RunnerPass,
         errors: &mut Vec<String>,
     ) -> Result<(), CoreError> {
-        let runs = all_active(&*self.lock()?)?;
-        for observed in runs {
-            let run_id = observed.id;
-            // Clear fingerprints for state-action rules whose condition cleared,
-            // so they re-arm before we decide whether anything can advance.
-            let mut cached_context = if observed.state_action_fingerprints.is_empty() {
-                None
-            } else {
-                match self.rearm_cleared_state_actions(run_id) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        errors.push(error.to_string());
-                        None
-                    }
-                }
-            };
+        let now = self.now();
+        let pushes = self.recorded_pushes()?;
+        let pending = self.plan_advance_stream_runs(now, &pushes, errors)?;
+        for (run_id, action) in pending {
             // A run can pass through several steps that need no agent. Each
             // turn moves it, so this ends; the bound guards against surprises.
-            for _ in 0..16 {
+            for step in 0..16 {
                 if self.is_stopping() {
                     return Ok(());
                 }
-                match self.can_advance(run_id, cached_context.take().as_ref()) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        errors.push(error.to_string());
-                        break;
-                    }
+                let should_advance =
+                    if step == 0 && action == RunAction::AdvanceNow && pass.started == 0 {
+                        true
+                    } else {
+                        match self.can_advance(run_id) {
+                            Ok(true) => true,
+                            Ok(false) => false,
+                            Err(error) => {
+                                errors.push(error.to_string());
+                                false
+                            }
+                        }
+                    };
+                if !should_advance {
+                    break;
                 }
                 match self.dispatch(Actor::Automation, Action::AdvanceStreamRun { run_id }) {
                     Ok(_) => pass.started = pass.started.saturating_add(1),
@@ -2143,65 +2456,103 @@ impl Core {
         Ok(())
     }
 
-    fn rearm_cleared_state_actions(
+    fn plan_advance_stream_runs(
         &self,
-        run_id: StreamRunId,
-    ) -> Result<Option<crate::queries::StreamRuleContext>, CoreError> {
-        let now = self.now();
+        now: Timestamp,
+        pushes: &std::collections::HashMap<StreamId, crate::pulls::PushedHead>,
+        errors: &mut Vec<String>,
+    ) -> Result<Vec<(StreamRunId, RunAction)>, CoreError> {
         let conn = self.lock()?;
-        let mut run = load(&conn, run_id)?;
-        if !run.is_active() || run.state_action_fingerprints.is_empty() {
-            return Ok(None);
+        let mut probes = all_active_probes(&conn)?;
+        if probes.is_empty() {
+            return Ok(Vec::new());
         }
-        let Some(attached) = run.definition.attached.as_ref() else {
-            return Ok(None);
-        };
-        let push = self.recorded_push(run.stream_id)?;
-        let context =
-            crate::queries::StreamRuleContext::load(&conn, run.stream_id, now, push.as_ref())?;
-        let mut cleared = Vec::new();
-        for rule_id in run.state_action_fingerprints.keys() {
-            let holds = attached
-                .state_actions
+        let running_automatic = u32::try_from(
+            probes
                 .iter()
-                .find(|rule| &rule.id == rule_id)
-                .map(|rule| context.automatic_rule_holds(&conn, rule.state))
-                .transpose()?
-                .unwrap_or(false);
-            if !holds {
-                cleared.push(rule_id.clone());
+                .filter(|(probe, _)| probe.is_running_automatic_step())
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let mut rearm_streams = Vec::new();
+        let mut auto_candidates = Vec::new();
+        for (probe, pull_state) in &probes {
+            if !probe.is_active() {
+                continue;
+            }
+            if !probe.state_action_fingerprints.is_empty() && probe.definition.attached.is_some() {
+                rearm_streams.push(probe.stream_id);
+            }
+            if probe.pr_transition_action(*pull_state).is_none()
+                && probe.state == StreamRunState::NeedsYou
+                && !probe.held
+                && probe.has_automatic_state_action()
+            {
+                auto_candidates.push(probe.stream_id);
             }
         }
-        if !cleared.is_empty() {
-            for rule_id in cleared {
-                let _removed = run.state_action_fingerprints.remove(&rule_id);
+        let auto_eligible = if auto_candidates.is_empty()
+            || super::limit::reached_with_stream_running(&conn, running_automatic)?.is_some()
+        {
+            HashSet::new()
+        } else {
+            eligible_automatic_streams(&conn, &auto_candidates)?
+        };
+        let mut context_set: HashSet<StreamId> = rearm_streams.into_iter().collect();
+        context_set.extend(auto_eligible.iter().copied());
+        let context_streams: Vec<StreamId> = context_set.into_iter().collect();
+        let contexts = if context_streams.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            crate::queries::StreamRuleContext::load_batch(&conn, &context_streams, now, pushes)?
+        };
+        let mut pending = Vec::new();
+        for (probe, pull_state) in &mut probes {
+            if !probe.is_active() {
+                continue;
             }
-            save(&conn, &run, None, now)?;
+            // Clear fingerprints for state-action rules whose condition cleared,
+            // so they re-arm before we decide whether anything can advance.
+            if !probe.state_action_fingerprints.is_empty() && probe.definition.attached.is_some() {
+                if let Some(context) = contexts.get(&probe.stream_id) {
+                    rearm_probe_fingerprints(&conn, probe, context, now, errors);
+                } else {
+                    errors.push(CoreError::not_found("Stream", &probe.stream_id).to_string());
+                }
+            }
+            if let Some(action) = classify_probe_action(
+                &conn,
+                probe,
+                *pull_state,
+                &auto_eligible,
+                &contexts,
+                now,
+                errors,
+            ) {
+                pending.push((probe.id, action));
+            }
         }
-        Ok(Some(context))
+        Ok(pending)
     }
 
-    fn can_advance(
-        &self,
-        run_id: StreamRunId,
-        cached_context: Option<&crate::queries::StreamRuleContext>,
-    ) -> Result<bool, CoreError> {
+    fn can_advance(&self, run_id: StreamRunId) -> Result<bool, CoreError> {
         let run = load(&*self.lock()?, run_id)?;
         let now = self.now();
         if run.destination(self.run_tracking(&run)?, now)? != Destination::Stay {
             return Ok(true);
         }
         if run.state() == StreamRunState::NeedsYou {
+            if !run.is_active()
+                || run.held()
+                || !run.definition.attached.as_ref().is_some_and(|attached| {
+                    attached.state_actions.iter().any(|rule| rule.automatic)
+                })
+            {
+                return Ok(false);
+            }
             let push = self.recorded_push(run.stream_id)?;
             let conn = self.lock()?;
-            return Ok(next_automatic_state_action_with_context(
-                &conn,
-                &run,
-                now,
-                cached_context,
-                push.as_ref(),
-            )?
-            .is_some());
+            return Ok(next_automatic_state_action(&conn, &run, now, push.as_ref())?.is_some());
         }
         if run.state() != StreamRunState::Ready {
             return Ok(false);
@@ -3100,16 +3451,6 @@ fn next_automatic_state_action(
     now: Timestamp,
     push: Option<&crate::pulls::PushedHead>,
 ) -> Result<Option<(String, String)>, CoreError> {
-    next_automatic_state_action_with_context(conn, run, now, None, push)
-}
-
-fn next_automatic_state_action_with_context(
-    conn: &Connection,
-    run: &StreamRun,
-    now: Timestamp,
-    cached_context: Option<&crate::queries::StreamRuleContext>,
-    push: Option<&crate::pulls::PushedHead>,
-) -> Result<Option<(String, String)>, CoreError> {
     if !run.is_active() || run.state() != StreamRunState::NeedsYou || run.held() {
         return Ok(None);
     }
@@ -3137,13 +3478,7 @@ fn next_automatic_state_action_with_context(
     if waiting_reason_busy_or_limited(conn, run.stream_id)? {
         return Ok(None);
     }
-    let loaded_context;
-    let context = if let Some(context) = cached_context {
-        context
-    } else {
-        loaded_context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now, push)?;
-        &loaded_context
-    };
+    let context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now, push)?;
     for rule in &attached.state_actions {
         if !rule.automatic {
             continue;
@@ -3180,7 +3515,6 @@ fn waiting_reason_busy_or_limited(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3287,5 +3621,259 @@ mod tests {
             taken < 40,
             "advance_stream_runs took {taken}k VM steps for 1 active run with multiple state-action rules"
         );
+    }
+
+    fn count_vm_steps<T>(core: &Core, run: impl FnOnce() -> T) -> (T, u64) {
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let mut conn = core.lock().unwrap();
+            let counter = Arc::clone(&steps);
+            conn.progress_handler(
+                1000,
+                Some(move || {
+                    let _previous = counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let value = run();
+        {
+            let mut conn = core.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        }
+        (value, steps.load(Ordering::Relaxed))
+    }
+
+    fn seed_many_active_runs(
+        core: &Core,
+        auto_state_actions: bool,
+        stale_fingerprints_for: u32,
+    ) -> Vec<(StreamId, StreamRunId)> {
+        let conn = core.lock().unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO repositories (id, clone_path, default_branch, github_owner, github_name, created_at)
+            VALUES ('00000000-0000-7000-7000-000000000001', '/tmp/widgets', 'main', 'acme', 'widgets', 1);
+
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+            INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, created_at, updated_at)
+            SELECT printf('00000000-0000-7000-8000-%012d', i),
+                '00000000-0000-7000-7000-000000000001',
+                CASE WHEN i % 10 = 1 THEN NULL ELSE printf('00000000-0000-7000-8000-%012d', i - (i - 1) % 10) END,
+                'Stream ' || i, 'Intent ' || i, 'user',
+                CASE WHEN i <= 40 THEN 'active' ELSE 'done' END,
+                i * 1000, i * 1000 + 500
+            FROM n;
+
+            INSERT INTO pull_requests (id, stream_id, repo_owner, repo_name, number, state, snapshot_json, fetched_at, created_at)
+            SELECT replace(id, '-8000-', '-c000-'), id, 'acme', 'widgets',
+                CAST(substr(id, 25) AS INTEGER),
+                CASE WHEN attention = 'active' THEN 'open' ELSE 'merged' END,
+                json_set('{"title":"PR","url":"https://github.com/acme/widgets/pull/1","isDraft":false,"viewerIsAuthor":true,"reviewRequestedFromViewer":false,"approvedBy":[],"changesRequestedBy":[],"reviewRequestedFrom":["alice"],"checks":{"state":"passing","passed":3,"failed":0,"pending":0,"failing":[]},"mergeable":"mergeable","mergeState":"CLEAN","autoMerge":false,"additions":10,"deletions":2,"changedFiles":1,"updatedAt":"","reviewThreads":[]}',
+                    '$.number', CAST(substr(id, 25) AS INTEGER),
+                    '$.state', CASE WHEN attention = 'active' THEN 'open' ELSE 'merged' END,
+                    '$.headBranch', 'branch-' || CAST(substr(id, 25) AS INTEGER),
+                    '$.baseBranch', 'main',
+                    '$.headSha', 'sha-' || CAST(substr(id, 25) AS INTEGER)),
+                updated_at, created_at
+            FROM streams;
+
+            INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, created_at, updated_at, ended_at)
+            SELECT replace(id, '-8000-', '-a000-'), id, replace(id, '-8000-', '-e000-'),
+                'codex', 'thread-' || id, 'Session', '', 'idle',
+                created_at, updated_at, CASE WHEN attention = 'active' THEN NULL ELSE updated_at END
+            FROM streams;
+            "#,
+        )
+        .unwrap();
+
+        let mut workflow = store::require(
+            &conn,
+            WorkflowId::parse("00000000-0000-7002-8000-000000000002").unwrap(),
+        )
+        .unwrap();
+        if auto_state_actions {
+            for rule in &mut workflow.definition.attached.as_mut().unwrap().state_actions {
+                if matches!(
+                    rule.id.as_str(),
+                    "pr-conflicts"
+                        | "pr-failing-checks"
+                        | "pr-changes-requested"
+                        | "pr-review-comments"
+                ) {
+                    rule.automatic = true;
+                }
+            }
+        }
+        let mut created = Vec::new();
+        for i in 1..=40_u32 {
+            let sid = StreamId::parse(&format!("00000000-0000-7000-8000-{i:012}")).unwrap();
+            let rid = StreamRunId::parse(&format!("00000000-0000-7000-f000-{i:012}")).unwrap();
+            let mut run = StreamRun::new(
+                sid,
+                ApprovedWorkflow {
+                    revision: workflow.revision,
+                    definition: workflow.definition.clone(),
+                },
+                Some("respond"),
+                Timestamp::from_millis(50_000),
+            );
+            run.id = rid;
+            run.rest(false);
+            if i <= stale_fingerprints_for {
+                let _previous = run
+                    .state_action_fingerprints
+                    .insert("pr-failing-checks".to_owned(), "stale-fp".to_owned());
+                let _previous = run
+                    .state_action_fingerprints
+                    .insert("pr-conflicts".to_owned(), "stale-fp-2".to_owned());
+            }
+            insert(&conn, &run, None, Timestamp::from_millis(50_000)).unwrap();
+            created.push((sid, rid));
+        }
+        created
+    }
+
+    #[test]
+    fn advance_stream_runs_batches_context_and_limits_across_many_active_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths::from_path_env("", crate::tools::env::PathSource::Fallback, None);
+        let mut deps = crate::CoreDeps::system(tools, dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let runs = seed_many_active_runs(&core, true, 5);
+
+        // First pass clears stale fingerprints on runs 1..=5 and evaluates all 40 active runs.
+        let mut pass = super::super::runner::RunnerPass::default();
+        let mut errors = Vec::new();
+        let (result, first_steps) =
+            count_vm_steps(&core, || core.advance_stream_runs(&mut pass, &mut errors));
+        result.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(pass.started, 0);
+        for (_, rid) in runs.iter().take(5) {
+            let reloaded = load(&core.lock().unwrap(), *rid).unwrap();
+            assert!(
+                reloaded.state_action_fingerprints.is_empty(),
+                "stale fingerprint should have cleared for {rid}"
+            );
+        }
+
+        // Second (steady-state idle) pass evaluates all 40 active runs in one batched pass.
+        let (result, idle_steps) =
+            count_vm_steps(&core, || core.advance_stream_runs(&mut pass, &mut errors));
+        result.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(pass.started, 0);
+        assert!(
+            first_steps < 120,
+            "first advance_stream_runs pass took {first_steps}k VM steps for 40 active runs"
+        );
+        assert!(
+            idle_steps < 100,
+            "idle advance_stream_runs pass took {idle_steps}k VM steps for 40 active runs"
+        );
+    }
+
+    #[test]
+    fn advance_stream_runs_avoids_per_run_reloads_for_manual_idle_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths::from_path_env("", crate::tools::env::PathSource::Fallback, None);
+        let mut deps = crate::CoreDeps::system(tools, dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let _runs = seed_many_active_runs(&core, false, 0);
+
+        let mut pass = super::super::runner::RunnerPass::default();
+        let mut errors = Vec::new();
+        let (result, idle_steps) =
+            count_vm_steps(&core, || core.advance_stream_runs(&mut pass, &mut errors));
+        result.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(pass.started, 0);
+        assert!(
+            idle_steps < 5,
+            "manual idle advance_stream_runs pass took {idle_steps}k VM steps for 40 active runs"
+        );
+    }
+
+    #[test]
+    fn advance_stream_runs_preserves_snooze_rearm_and_pr_transitions_in_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = ToolPaths::from_path_env("", crate::tools::env::PathSource::Fallback, None);
+        let mut deps = crate::CoreDeps::system(tools, dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        let runs = seed_many_active_runs(&core, true, 2);
+        let (snoozed_stream, snoozed_run) = runs[0];
+        let (merged_stream, merged_run) = runs[1];
+        let (closed_stream, closed_run) = runs[2];
+        let (failing_snoozed_stream, failing_snoozed_run) = runs[3];
+        {
+            let conn = core.lock().unwrap();
+            // Snooze stream 1 (with stale fingerprint) and stream 4 (with failing checks).
+            let future = core.now().plus_millis(86_400_000);
+            let _rows = conn
+                .execute(
+                    "UPDATE streams SET attention = 'snoozed', snoozed_until = ?1, snoozed_at = 1, snooze_scope = 'stream'
+                     WHERE id IN (?2, ?3)",
+                    params![future, snoozed_stream, failing_snoozed_stream],
+                )
+                .unwrap();
+            // Stream 4 has failing checks, but because it's snoozed it must not fire.
+            let _rows = conn
+                .execute(
+                    "UPDATE pull_requests SET snapshot_json = json_set(snapshot_json, '$.checks.state', 'failing', '$.checks.failed', 1)
+                     WHERE stream_id = ?1",
+                    [failing_snoozed_stream],
+                )
+                .unwrap();
+            // Stream 2's PR merged -> run should finish.
+            let _rows = conn
+                .execute(
+                    "UPDATE pull_requests SET state = 'merged', snapshot_json = json_set(snapshot_json, '$.state', 'merged')
+                     WHERE stream_id = ?1",
+                    [merged_stream],
+                )
+                .unwrap();
+            // Stream 3's PR closed -> run should ask about close.
+            let _rows = conn
+                .execute(
+                    "UPDATE pull_requests SET state = 'closed', snapshot_json = json_set(snapshot_json, '$.state', 'closed')
+                     WHERE stream_id = ?1",
+                    [closed_stream],
+                )
+                .unwrap();
+        }
+
+        let mut pass = super::super::runner::RunnerPass::default();
+        let mut errors = Vec::new();
+        core.advance_stream_runs(&mut pass, &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(pass.started >= 2);
+
+        let conn = core.lock().unwrap();
+        // Snoozed stream 1 still had its stale fingerprints cleared.
+        assert!(
+            load(&conn, snoozed_run)
+                .unwrap()
+                .state_action_fingerprints
+                .is_empty()
+        );
+        // Snoozed stream 4 with failing checks did NOT start a state action.
+        let snoozed_failing = load(&conn, failing_snoozed_run).unwrap();
+        assert_eq!(snoozed_failing.state(), StreamRunState::NeedsYou);
+        assert!(snoozed_failing.active_state_action().is_none());
+        // Merged PR finished its run.
+        assert_eq!(
+            load(&conn, merged_run).unwrap().state(),
+            StreamRunState::Finished
+        );
+        // Closed PR asked about close.
+        let closed = load(&conn, closed_run).unwrap();
+        assert_eq!(closed.state(), StreamRunState::NeedsYou);
+        assert!(closed.asked_about_close());
     }
 }

@@ -125,6 +125,17 @@ export function optimisticSummary(
         ? { ...current, stream: { ...current.stream, kind: action.kind } }
         : current;
     }
+    if (action.type === "set_stream_pinned") {
+      return action.streamId === current.stream.id
+        ? {
+            ...current,
+            stream: {
+              ...current.stream,
+              pinnedAt: action.pinned ? (current.stream.pinnedAt ?? Date.now()) : null,
+            },
+          }
+        : current;
+    }
     if (action.type === "set_parent") {
       return action.streamIds.includes(current.stream.id)
         ? { ...current, stream: { ...current.stream, parentId: action.parentId } }
@@ -158,6 +169,7 @@ export const pendingActions = {
         "edit_stream",
         "set_note",
         "set_stream_kind",
+        "set_stream_pinned",
         "set_parent",
         "set_comment_state",
         "set_settings",
