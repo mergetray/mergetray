@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HOUR,
   actionLabel,
+  actionRecordLabel,
   dateInputValue,
   hourOptions,
   localWake,
@@ -157,4 +158,14 @@ describe("custom snooze times", () => {
     expect(hourOptions[12]?.label).toBe("12 PM");
     expect(hourOptions[23]?.label).toBe("11 PM");
   });
+});
+
+it("labels a sketch redo as a redo, not an undo", () => {
+  expect(actionRecordLabel("undo_draft", { type: "undo_draft", redo: true })).toBe(
+    "Redid a sketch change",
+  );
+  expect(actionRecordLabel("undo_draft", { type: "undo_draft", redo: false })).toBe(
+    "Undid a sketch change",
+  );
+  expect(actionRecordLabel("merge_pull_request", null)).toBe(actionLabel("merge_pull_request"));
 });

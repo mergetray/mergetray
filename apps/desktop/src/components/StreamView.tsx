@@ -54,7 +54,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { StreamTab } from "../bindings/StreamTab";
 import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
-import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
+import { absoluteDate, actionRecordLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
 import { rememberedTab, rememberTab } from "../lib/streamTabs";
 import { DEMO_SCENE, WEBSITE_DEMO } from "../lib/websiteDemo";
@@ -1802,7 +1802,7 @@ function ActionItem({
             {actorLabel(entry)}
           </span>
           <span className="action-label">
-            <span>{actionLabel(entry.kind)}</span>
+            <span>{actionRecordLabel(entry.kind, entry.arguments)}</span>
             {streamTitle !== undefined && (
               <span className="action-stream" title={streamTitle}>
                 {" · "}

@@ -649,6 +649,7 @@ impl Core {
             &sessions,
             observed.session_activity,
             latest_run,
+            issue_work(&summaries, id),
         )?;
         Ok(StreamDetail {
             stream_workflow,
@@ -2089,6 +2090,7 @@ fn base_summaries(
             awaiting_comments: Vec::new(),
             open_work: 0,
             open_delivery: None,
+            open_sub_stream: None,
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
@@ -2199,6 +2201,8 @@ struct ReadinessInputs {
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
     /// Each Issue's newest Delivery sub-stream that isn't done.
     open_deliveries: HashMap<StreamId, StreamId>,
+    /// Each Issue's open sub-stream at any depth (see `open_sub_streams`).
+    open_sub_streams: HashMap<StreamId, StreamId>,
 }
 
 /// When work last started in each stream or anywhere under it: a session
@@ -2669,6 +2673,7 @@ impl ReadinessInputs {
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
             open_deliveries: HashMap::new(),
+            open_sub_streams: HashMap::new(),
             repositories,
             environments,
             sessions,
@@ -2773,6 +2778,7 @@ impl ReadinessInputs {
                 .get(&stream.id)
                 .map_or(0, |progress| progress.work.total - progress.work.done),
             open_delivery: self.open_deliveries.get(&stream.id).copied(),
+            open_sub_stream: self.open_sub_streams.get(&stream.id).copied(),
         }
     }
 
@@ -2793,11 +2799,91 @@ impl ReadinessInputs {
             .collect();
         self.progress = crate::lifecycle::tree_progress(&nodes);
         self.open_deliveries = open_deliveries(summaries);
+        self.open_sub_streams = open_sub_streams(summaries);
     }
 }
 
-/// Each Issue's newest Delivery sub-stream that isn't done. Scopes are whole
-/// trees, so an Issue's children are always among `summaries`.
+/// The open work under `issue` that it waits on, as its readiness sees it.
+pub(crate) fn issue_work(
+    summaries: &[StreamSummary],
+    issue: StreamId,
+) -> Option<readiness::IssueWork> {
+    readiness::IssueWork::from_parts(
+        open_deliveries(summaries).get(&issue).copied(),
+        open_sub_streams(summaries).get(&issue).copied(),
+    )
+}
+
+/// Each Issue's open sub-stream at any depth: one that is neither snoozed
+/// nor done, under sub-streams that aren't either, counting Issues as well
+/// as Deliveries. The newest open Delivery
+/// is the work under way, so it comes first; otherwise the nearest open
+/// sub-stream, newest first. Scopes are whole trees, so every descendant is
+/// among `summaries`.
+fn open_sub_streams(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
+    use crate::domain::StreamKind;
+    let mut children: HashMap<StreamId, Vec<&StreamSummary>> = HashMap::new();
+    for summary in summaries {
+        if let Some(parent) = summary.stream.parent_id {
+            children.entry(parent).or_default().push(summary);
+        }
+    }
+    let mut open = HashMap::new();
+    for issue in summaries
+        .iter()
+        .filter(|summary| summary.stream.kind == StreamKind::Issue)
+    {
+        // (is a Delivery, nearer, created at, id): the largest wins.
+        type Rank = (bool, std::cmp::Reverse<u32>, Timestamp, StreamId);
+        let mut best: Option<(Rank, StreamId)> = None;
+        let mut stack: Vec<(&StreamSummary, u32)> = children
+            .get(&issue.stream.id)
+            .into_iter()
+            .flatten()
+            .map(|child| (*child, 1))
+            .collect();
+        let mut seen = 0_usize;
+        while let Some((summary, depth)) = stack.pop() {
+            seen += 1;
+            if seen > summaries.len() {
+                break; // Defensive: containment must be a tree.
+            }
+            let stream = &summary.stream;
+            // A snoozed or done sub-stream is put aside with everything
+            // under it, as the rollup counts it: own-scope snoozes and
+            // cancels don't reach its children themselves.
+            if summary.effective_attention != Attention::Active {
+                continue;
+            }
+            // Deliveries rank by age alone, whatever their depth.
+            let delivery = stream.kind == StreamKind::Delivery;
+            let key = (
+                delivery,
+                std::cmp::Reverse(if delivery { 0 } else { depth }),
+                stream.created_at,
+                stream.id,
+            );
+            if best.as_ref().is_none_or(|(current, _)| key > *current) {
+                best = Some((key, stream.id));
+            }
+            stack.extend(
+                children
+                    .get(&stream.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (*child, depth.saturating_add(1))),
+            );
+        }
+        if let Some((_, stream_id)) = best {
+            let _previous = open.insert(issue.stream.id, stream_id);
+        }
+    }
+    open
+}
+
+/// Each Issue's newest Delivery sub-stream that is neither snoozed nor done,
+/// by the same rule as `open_sub_streams`. Scopes are whole trees, so an
+/// Issue's children are always among `summaries`.
 fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
     use crate::domain::StreamKind;
     let issues: HashSet<StreamId> = summaries
@@ -2812,7 +2898,7 @@ fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
             continue;
         };
         if child.kind != StreamKind::Delivery
-            || child.attention == Attention::Done
+            || summary.effective_attention != Attention::Active
             || !issues.contains(&parent)
         {
             continue;

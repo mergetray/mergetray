@@ -865,6 +865,221 @@ fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
     assert_eq!(readiness.next_action, "Continue planning or build");
 }
 
+fn create_issue(
+    h: &Harness,
+    title: &str,
+    repository_id: RepositoryId,
+    parent_id: Option<StreamId>,
+) -> StreamId {
+    match h
+        .dispatch(Action::CreateStream {
+            title: title.to_owned(),
+            intent: String::new(),
+            repository_id: Some(repository_id),
+            parent_id,
+            source: None,
+            local_checkout: false,
+            kind: Some(StreamKind::Issue),
+        })
+        .unwrap()
+    {
+        ActionOutcome::StreamCreated { stream } => stream.id,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A button's label, whether it leads, and the stream it opens.
+type Button = (String, bool, Option<StreamId>);
+
+/// The Issue's readiness rule, subtitle, readiness buttons and workflow buttons.
+fn issue_bar(
+    h: &Harness,
+    issue: StreamId,
+) -> (
+    mergetray_core::readiness::RuleId,
+    String,
+    Vec<Button>,
+    Vec<Button>,
+) {
+    let target = |action: &CallToAction| match action {
+        CallToAction::OpenStream { stream_id, .. } => Some(*stream_id),
+        _ => None,
+    };
+    let detail = h.detail(issue);
+    let readiness = detail.summary.readiness;
+    let buttons = readiness
+        .actions
+        .iter()
+        .map(|step| {
+            let name = match &step.action {
+                CallToAction::OpenStream { name, .. } | CallToAction::RunAction { name, .. } => {
+                    name.clone()
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            (name, step.primary, target(&step.action))
+        })
+        .collect();
+    let workflow = detail
+        .attached_workflow
+        .actions
+        .iter()
+        .map(|action| (action.label.clone(), action.primary, target(&action.action)))
+        .collect();
+    (readiness.rule, readiness.next_action, buttons, workflow)
+}
+
+/// An Issue whose only open work is a child Issue waits on it, in the
+/// Waiting group, and opens it rather than offering Build it now.
+#[test]
+fn an_issue_with_an_open_child_issue_waits_on_it() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("open-child-issue").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+
+    let (rule, subtitle, buttons, workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::IssueBuilding);
+    assert_eq!(subtitle, "Waiting on its sub-streams");
+    let open = vec![("Open sub-stream".to_owned(), true, Some(child))];
+    assert_eq!(buttons, open);
+    assert_eq!(workflow, open);
+    let detail = h.detail(project);
+    assert_eq!(
+        detail.summary.readiness.category,
+        mergetray_core::readiness::ReadinessCategory::Waiting
+    );
+    assert_eq!(
+        detail.summary.status.group,
+        Some(mergetray_core::status::InboxGroup::Waiting)
+    );
+}
+
+/// Open work further down counts too: the Issue opens the build under way
+/// in a grandchild Delivery, the active work.
+#[test]
+fn an_issue_waits_on_a_grandchild_delivery() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("grandchild-delivery").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+    let build = h.create("BUILD: Sketches", Some(repo), Some(child));
+
+    let (rule, subtitle, buttons, workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::IssueBuilding);
+    assert_eq!(subtitle, "Waiting on its sub-streams");
+    let open = vec![("Open sub-stream".to_owned(), true, Some(build))];
+    assert_eq!(buttons, open);
+    assert_eq!(workflow, open);
+}
+
+/// Once every sub-stream is closed, the Issue is back to planning.
+#[test]
+fn an_issue_whose_sub_streams_are_all_closed_plans_again() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("sub-streams-done").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+    let build = h.create("BUILD: Sketches", Some(repo), Some(child));
+    // Resolving them would resolve the project too, so they're dropped.
+    for stream_id in [build, child] {
+        let _closed = h
+            .dispatch(Action::SetAttention {
+                stream_id,
+                change: AttentionChange::Cancelled,
+            })
+            .unwrap();
+    }
+
+    let (rule, subtitle, buttons, workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::Planning);
+    assert_eq!(subtitle, "Continue planning or build");
+    assert_eq!(buttons, [("Build it now".to_owned(), true, None)]);
+    assert_eq!(workflow, [("Build it now".to_owned(), true, None)]);
+}
+
+/// A snoozed sub-stream isn't work under way: the Issue doesn't wait on it.
+#[test]
+fn an_issue_does_not_wait_on_a_snoozed_sub_stream() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("snoozed-sub-stream").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: child,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+
+    let (rule, subtitle, buttons, _workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::Planning);
+    assert_eq!(subtitle, "Continue planning or build");
+    assert_eq!(buttons, [("Build it now".to_owned(), true, None)]);
+}
+
+/// Snoozing a child Issue puts aside the work under it too, even its own
+/// build that's still active, as its rollup does.
+#[test]
+fn an_issue_does_not_wait_on_work_under_a_snoozed_sub_stream() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("under-snoozed-sub-stream").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+    let _build = h.create("BUILD: Sketches", Some(repo), Some(child));
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: child,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+
+    let (rule, subtitle, buttons, workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::Planning);
+    assert_eq!(subtitle, "Continue planning or build");
+    assert_eq!(buttons, [("Build it now".to_owned(), true, None)]);
+    assert_eq!(workflow, [("Build it now".to_owned(), true, None)]);
+}
+
+/// A snoozed build of its own doesn't count either: the Issue opens the
+/// work under way in a child Issue instead.
+#[test]
+fn an_issue_with_a_snoozed_build_opens_its_active_sub_stream() {
+    use mergetray_core::readiness::RuleId;
+    let h = harness();
+    let repo = h.register_clone("snoozed-own-build").repository;
+    let project = create_issue(&h, "Project", repo, None);
+    let build = h.create("BUILD: Project", Some(repo), Some(project));
+    let child = create_issue(&h, "Sketches", repo, Some(project));
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: build,
+            change: AttentionChange::Snoozed {
+                until: None,
+                scope: None,
+            },
+        })
+        .unwrap();
+
+    let (rule, subtitle, buttons, workflow) = issue_bar(&h, project);
+    assert_eq!(rule, RuleId::IssueBuilding);
+    assert_eq!(subtitle, "Waiting on its sub-streams");
+    let open = vec![("Open sub-stream".to_owned(), true, Some(child))];
+    assert_eq!(buttons, open);
+    assert_eq!(workflow, open);
+}
+
 /// A Delivery stream that has started planning reads "Continue planning or
 /// [Build it]": the composer is where planning goes on, so no Plan button.
 #[test]

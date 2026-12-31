@@ -1,6 +1,7 @@
 //! Committing a stream's uncommitted changes from the Code tab: only the files
 //! chosen, with the message given, as a core action over the worktree.
 use super::*;
+use mergetray_core::readiness::{ReadinessCategory, RuleId};
 use mergetray_core::stream_code::CodeScope;
 
 /// The fixture comes back too: dropping it deletes the clone.
@@ -574,4 +575,142 @@ fn commits_a_rename_that_is_already_staged() {
         "A\tafter.ts\nD\tbefore.ts"
     );
     assert!(listed(&h, stream, CodeScope::Uncommitted).is_empty());
+}
+
+/// What the stream shows as its next step.
+fn shown(h: &Harness, stream: StreamId) -> (RuleId, ReadinessCategory, String) {
+    let readiness = h.detail(stream).summary.readiness;
+    (readiness.rule, readiness.category, readiness.next_action)
+}
+
+/// A commit on the stream's worktree, ready to open a pull request from.
+fn ready_to_open(h: &Harness, fixture: &CloneFixture, title: &str) -> StreamId {
+    let stream = h.create(title, Some(fixture.repository), None);
+    let path = PathBuf::from(h.environment(stream).path);
+    std::fs::write(path.join(format!("{stream}.txt")), "new\n").unwrap();
+    git(&path, &["add", "."]);
+    let _sha = commit(&path, title);
+    stream
+}
+
+/// GitHub opens a pull request before it queues its checks. In a repository
+/// whose pull requests run checks, the new one waits for them straight away
+/// instead of asking for something while GitHub catches up.
+#[test]
+fn a_new_pull_request_waits_for_its_checks_where_the_repository_runs_them() {
+    use mergetray_core::pulls::{CheckRun, ChecksState, ChecksSummary};
+    let h = harness();
+    let fixture = h.register_clone("create-pr-waits-for-checks");
+    let running = ChecksSummary {
+        state: ChecksState::Pending,
+        passed: 0,
+        failed: 0,
+        pending: 1,
+        failing: Vec::new(),
+        runs: vec![CheckRun {
+            name: "test".to_owned(),
+            state: ChecksState::Pending,
+            url: None,
+        }],
+    };
+
+    // No pull request here has run checks: nothing to wait for.
+    let first = ready_to_open(&h, &fixture, "First change");
+    let ActionOutcome::PullRequestRecorded { pull_request, .. } =
+        create_pr(&h, first, "First change").unwrap()
+    else {
+        panic!("expected a pull request");
+    };
+    assert_ne!(shown(&h, first).1, ReadinessCategory::Waiting);
+
+    // Once one has, the next new pull request waits for its checks to start.
+    h.github
+        .update_pull_request(pull_request.snapshot.number, |pr| {
+            pr.checks = running.clone();
+        });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull_request.id,
+        })
+        .unwrap();
+    let second = ready_to_open(&h, &fixture, "Second change");
+    let ActionOutcome::PullRequestRecorded { pull_request, .. } =
+        create_pr(&h, second, "Second change").unwrap()
+    else {
+        panic!("expected a pull request");
+    };
+    let number = pull_request.snapshot.number;
+    assert_eq!(
+        shown(&h, second),
+        (
+            RuleId::PrChecksPending,
+            ReadinessCategory::Waiting,
+            format!("Waiting for checks to start on #{number}")
+        )
+    );
+
+    // GitHub queues them.
+    h.github
+        .update_pull_request(number, |pr| pr.checks = running.clone());
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull_request.id,
+        })
+        .unwrap();
+    assert_eq!(shown(&h, second).2, format!("Checks running on #{number}"));
+
+    // Checks that never start stop holding a third one after a while.
+    let third = ready_to_open(&h, &fixture, "Third change");
+    let ActionOutcome::PullRequestRecorded { pull_request, .. } =
+        create_pr(&h, third, "Third change").unwrap()
+    else {
+        panic!("expected a pull request");
+    };
+    assert_eq!(shown(&h, third).1, ReadinessCategory::Waiting);
+    h.clock.advance_millis(3 * 60_000);
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull_request.id,
+        })
+        .unwrap();
+    assert_ne!(shown(&h, third).1, ReadinessCategory::Waiting);
+
+    // Checks seen only long ago may be from CI the repository no longer runs.
+    h.clock.advance_millis(31 * 24 * 60 * 60_000);
+    let fourth = ready_to_open(&h, &fixture, "Fourth change");
+    let _recorded = create_pr(&h, fourth, "Fourth change").unwrap();
+    assert_ne!(shown(&h, fourth).1, ReadinessCategory::Waiting);
+}
+
+/// GitHub settles reviewers, auto-merge and checks a moment after a pull
+/// request action, so sync looks at that pull request again within seconds
+/// for a short while, even when it's out of view.
+#[test]
+fn sync_follows_up_on_a_pull_request_soon_after_an_action_on_it() {
+    use std::sync::atomic::Ordering;
+    let h = harness();
+    let fixture = h.register_clone("create-pr-follow-up");
+    let stream = ready_to_open(&h, &fixture, "Follow up");
+    let _created = create_pr(&h, stream, "Follow up").unwrap();
+    let fetches = || h.github.fetch_pull_request_calls.load(Ordering::SeqCst);
+    let synced = |h: &Harness| {
+        let before = fetches();
+        let report = h.core.sync_due();
+        assert!(report.errors.is_empty(), "{report:?}");
+        fetches() > before
+    };
+
+    assert!(!synced(&h), "the action just checked it");
+    h.clock.advance_millis(2_000);
+    assert!(synced(&h), "followed up two seconds after the action");
+    h.clock.advance_millis(1_000);
+    assert!(!synced(&h), "not again straight away");
+    h.clock.advance_millis(2_000);
+    assert!(synced(&h), "and again a couple of seconds later");
+
+    // After the follow-up window, the usual schedule applies.
+    h.clock.advance_millis(20_000);
+    assert!(synced(&h));
+    h.clock.advance_millis(2_000);
+    assert!(!synced(&h), "back to the usual schedule");
 }

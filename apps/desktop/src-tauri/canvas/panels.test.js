@@ -281,3 +281,15 @@ describe("Zoom to selection", () => {
     expect(page).toMatch(/const following = \(\) =>\s*followsSelection && tool === "inspect"/);
   });
 });
+
+describe("a page that reloads while a sketch has the panels", () => {
+  const page = readFileSync(new URL("./canvas.html", import.meta.url), "utf8");
+
+  // Its setup (height, scheme, Inspect's state, code) waits for the sketch to close.
+  it("gets the setup a new page gets once the sketch closes", () => {
+    expect(page).toMatch(/if \(board && data\.type === "ready"\) \{[\s\S]{0,300}readyWhileBoard = true;[\s\S]{0,40}return;/);
+    expect(page).toMatch(/if \(data\.type === "ready"\) pageReady\(\);/);
+    expect(page).toMatch(/function pageReady\(\) \{[\s\S]{0,600}tellFull\(\);[\s\S]{0,80}ask\(\{ type: "scheme", dark \}\)/);
+    expect(page).toMatch(/if \(!frame\) \{[\s\S]{0,200}if \(readyWhileBoard\) \{\s*readyWhileBoard = false;\s*pageReady\(\);/);
+  });
+});
