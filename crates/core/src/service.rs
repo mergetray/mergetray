@@ -664,6 +664,17 @@ impl Core {
         // Keep the lease through the entire action, including post-commit
         // cleanup. Replacement never waits behind work or cuts it off.
         let replacing = matches!(action, Action::UpdateAndRestart { .. });
+        // Sync's own refreshes, and reading a pull request that's already
+        // there, leave nothing on GitHub to settle. The desktop app's
+        // `READS_PULL_REQUEST` (`api/queries.ts`) matches this.
+        let follows_up = actor != Actor::Sync
+            && !matches!(
+                action,
+                Action::AttachPullRequest { .. }
+                    | Action::LinkPullRequest { .. }
+                    | Action::TrackPullRequest { .. }
+                    | Action::RefreshPullRequest { .. }
+            );
         let read_lease = (!replacing).then(|| self.action_gate.try_read());
         let write_lease = replacing.then(|| self.action_gate.try_write());
         let admitted = read_lease.as_ref().is_none_or(Result::is_ok)
@@ -741,6 +752,12 @@ impl Core {
         }
         if let Ok(outcome) = &result {
             self.notify_remote_access_outcome(outcome);
+            if follows_up
+                && let ActionOutcome::PullRequestRecorded { pull_request, .. }
+                | ActionOutcome::PullRequestUpdated { pull_request, .. } = outcome
+            {
+                self.follow_up_pull_request(pull_request);
+            }
         }
         if result.is_ok() && policy.wakes_runner {
             self.runner_signal.notify();
