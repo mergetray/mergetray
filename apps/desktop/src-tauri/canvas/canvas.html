@@ -834,8 +834,17 @@
         // (sketches.js): what they ask goes to the board frame instead.
         let board = null;
         let boardOrigin = null;
+        // The page said it was ready while a sketch had the panels (pageReady).
+        let readyWhileBoard = false;
+        // The board's edits, kept apart from the page's: what the inspector asked, and of
+        // which layers (sketches.js's selection, not the helper's word), so a step the
+        // board's helper sends back is checked before sketches.js writes it.
+        const boardEdits = createEdits();
         const toPage = (message) => {
-          if (board) return boardOrigin && board.contentWindow?.postMessage({ canvas: true, ...message }, boardOrigin);
+          if (board) {
+            const nodes = window.mergetraySketchSelection?.() ?? [];
+            return boardOrigin && board.contentWindow?.postMessage({ canvas: true, ...message, edit: boardEdits.ask(message, { nodes }) }, boardOrigin);
+          }
           return pageOrigin && page.contentWindow.postMessage({ canvas: true, ...message, edit: edits.ask(message) }, pageOrigin);
         };
         // The sizes each device comes in. The first is the one it starts at.
@@ -3411,6 +3420,30 @@
           drawRows();
         });
 
+        /** What a new page in the frame is told and shown once it says it's ready. */
+        function pageReady() {
+          readyWhileBoard = false;
+          ready = true;
+          frame.classList.remove("waiting", "blank");
+          edits.clear();
+          if (using) ask({ type: "using", on: true });
+          marks.over = marks.selected = null; // a new page
+          shown = chosen = null;
+          showLayers();
+          drawMarks();
+          lookSoon();
+          inspector.want();
+          code.tell();
+          note("");
+          tellFull();
+          if (component) {
+            ask({ type: "scheme", dark });
+            // Its root is selected for its layers, with Inspect only (panels.js).
+            if (selectsOnLoad({ tool, component })) selectComponent();
+          }
+          else if (libraryFailed) readLibrary(true);
+        }
+
         /* What the page says, from helper.js inside it */
         addEventListener("message", ({ source, origin, data }) => {
           if (board && KEY !== null && source === board.contentWindow && data?.canvas === true && data.board === true && data.key === KEY) {
@@ -3425,27 +3458,19 @@
             return;
           }
           pageOrigin = origin;
-          if (data.type === "ready") {
+          // While a sketch has the inspector and Layers, the hidden page's own
+          // marks, properties and tree would replace the board's.
+          if (board && ["mark", "properties", "tree"].includes(data.type)) return;
+          if (board && data.type === "ready") {
+            // The rest of its setup waits for the sketch to close (useBoard).
             ready = true;
             frame.classList.remove("waiting", "blank");
             edits.clear();
-            if (using) ask({ type: "using", on: true });
-            marks.over = marks.selected = null; // a new page
-            shown = chosen = null;
-            showLayers();
-            drawMarks();
-            lookSoon();
-            inspector.want();
-            code.tell();
-            note("");
-            tellFull();
-            if (component) {
-              ask({ type: "scheme", dark });
-              // Its root is selected for its layers, with Inspect only (panels.js).
-              if (selectsOnLoad({ tool, component })) selectComponent();
-            }
-            else if (libraryFailed) readLibrary(true);
-          } else if (data.type === "location") {
+            readyWhileBoard = true;
+            return;
+          }
+          if (data.type === "ready") pageReady();
+          else if (data.type === "location") {
             if (component) return;
             state.page = pageAddress(data.url);
             visit(state.page);
@@ -3559,17 +3584,26 @@
           useBoard(frame) {
             if (frame === board) return;
             board = frame;
+            boardEdits.clear();
             boardOrigin = null;
             document.body.classList.toggle("sketching-board", Boolean(frame));
             marks.over = marks.selected = null;
             showProperties(null);
             showTree(null);
             if (!frame) {
+              // A page that loaded while the sketch was open never got its setup.
+              if (readyWhileBoard) {
+                readyWhileBoard = false;
+                pageReady();
+                return;
+              }
               // The page's own layers, as they are now.
               inspector.want();
               inspect("selected", null);
             }
           },
+          /** What of a board's step the inspector asked for (sketches.js writes only that). */
+          checkStep: (edit, changes) => boardEdits.step(edit, changes, () => undefined),
           // The inspector's own color control, for a sketch's board (sketches.js).
           colorSection: (...asked) => inspector.colorSection(...asked),
           node: (id) => shown?.find((each) => each.id === Number(id) || String(each.id) === String(id))?.node ?? null,

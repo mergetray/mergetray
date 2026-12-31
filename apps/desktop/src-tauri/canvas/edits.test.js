@@ -109,3 +109,27 @@ describe("what can be undone", () => {
     expect(edits.step(edit, [step], () => undefined)).toEqual([step]);
   });
 });
+
+describe("what a sketch's board may change for a person's edit", () => {
+  // The board's helper shares its page with the page's scripts: a step is checked
+  // against what was asked, and against the layers selected when it was asked.
+  const style = { type: "style", changes: { opacity: "0.5" } };
+  const step = (node, name, after) => ({ node, name, after });
+
+  it("keeps the asked change on a selected layer, once", () => {
+    const edits = globalThis.createEdits();
+    const edit = edits.ask(style, { nodes: ["n1", "n2"] });
+    expect(edits.step(edit, [step("n1", "opacity", "0.5"), step("n2", "opacity", "0.5")], () => undefined)).toHaveLength(2);
+    expect(edits.step(edit, [step("n1", "opacity", "0.5")], () => undefined)).toEqual([]);
+  });
+
+  it("drops a change to another layer, another property or another value", () => {
+    const edits = globalThis.createEdits();
+    const edit = edits.ask(style, { nodes: ["n1"] });
+    expect(
+      edits.step(edit, [step("n1", "opacity", "0.5"), step("n9", "opacity", "0.5"), step("n1", "#text", "pwned"), step("n1", "opacity", "0")], () => undefined),
+    ).toEqual([step("n1", "opacity", "0.5")]);
+    // Nothing was asked: nothing goes through.
+    expect(edits.step(undefined, [step("n1", "opacity", "0.5")], () => undefined)).toEqual([]);
+  });
+});

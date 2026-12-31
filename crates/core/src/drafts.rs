@@ -515,6 +515,9 @@ fn family(class: &str) -> String {
                         "leading-",
                         "tracking-",
                         "whitespace-",
+                        // Each axis on its own, before the both-axes one.
+                        "overflow-x-",
+                        "overflow-y-",
                         "overflow-",
                         "opacity-",
                         "shadow-",
@@ -574,7 +577,21 @@ fn set_attr(source: &str, element: &Element, name: &str, value: &str) -> String 
             ..
         }) => {
             let quote = quote_of(source, inner);
-            next.replace_range(inner.clone(), &jsx::attr_value(value, quote));
+            // An entity reads back the same in JSX, but Tailwind reads the file's own text,
+            // so `font-['Inter']` in single quotes takes the attribute to double ones.
+            let other = if quote == b'"' { b'\'' } else { b'"' };
+            if value.contains(char::from(quote)) && !value.contains(char::from(other)) {
+                next.replace_range(
+                    inner.start.saturating_sub(1)..inner.end.saturating_add(1),
+                    &format!(
+                        "{q}{}{q}",
+                        jsx::attr_value(value, other),
+                        q = char::from(other)
+                    ),
+                );
+            } else {
+                next.replace_range(inner.clone(), &jsx::attr_value(value, quote));
+            }
         }
         Some(attr) => next.replace_range(
             attr.range.clone(),
@@ -1131,8 +1148,15 @@ fn bring_imports(folder: &mut Folder, node: &str, needs: Needs) -> Result<(), Co
     let mut next = folder.source(&key)?.clone();
     let has = imported_names(&next);
     for (name, line) in needs {
-        if !has.contains_key(&name) {
-            next = add_import(&next, &line);
+        match has.get(&name) {
+            None => next = add_import(&next, &line),
+            Some(there) if *there == line => {}
+            // Its name is another component there: one of the two would draw as the other.
+            Some(_) => {
+                return Err(CoreError::invalid(format!(
+                    "{name} here is another component than the one it's going to. Rename one of them first."
+                )));
+            }
         }
     }
     folder.set_source(&key, next);
@@ -1276,7 +1300,8 @@ fn imported_names(source: &str) -> HashMap<String, String> {
         let Some((module, _)) = letters.as_str().split_once(quote) else {
             continue;
         };
-        let from = format!("{quote}{module}{quote}");
+        // Written with double quotes, so one module reads as one whatever quotes it had.
+        let from = serde_json::Value::String(module.to_owned()).to_string();
         let clause = clause.trim();
         // `import "./x.css"` brings nothing; `import type` nothing that draws.
         let Some(clause) = clause.strip_suffix("from") else {
@@ -1343,14 +1368,27 @@ fn fresh_copy(folder: &mut Folder, source: &str) -> Result<(String, String, Need
     // A component can come in if a draft of this sketch already imports it,
     // as Convert leaves an instance's import in its draft.
     let mut imports = HashMap::new();
+    let mut ambiguous = Vec::new();
     for draft in folder.sources.values() {
         for (name, line) in imported_names(draft) {
-            let _first = imports.entry(name).or_insert(line);
+            match imports.get(&name) {
+                None => {
+                    let _first = imports.insert(name, line);
+                }
+                Some(first) if *first != line && !ambiguous.contains(&name) => ambiguous.push(name),
+                Some(_) => {}
+            }
         }
     }
     let element = jsx::plain(source, &|name| imports.contains_key(name)).map_err(refused)?;
     let mut used = Vec::new();
     components_in(&element, &mut used);
+    // Two drafts import different components by that name: which one was copied isn't known.
+    if let Some(name) = used.iter().find(|name| ambiguous.contains(name)) {
+        return Err(refused(format!(
+            "{name} is two different components in this sketch"
+        )));
+    }
     let needs = used
         .into_iter()
         .filter_map(|name| imports.get(&name).map(|line| (name, line.clone())))
@@ -1505,8 +1543,10 @@ impl Core {
     ) -> Result<SketchBoard, CoreError> {
         // A query: an element someone added without an id is counted in
         // `unstamped`, and `StampDraftIds` gives it one.
-        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
+        // The turn first: an open elsewhere can't move the sketch out of
+        // this stream between the check and what's done here.
         let _turn = self.sketch_turn()?;
+        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
         let folder = Folder::load(&dir)?;
         let renderable = crate::sketches::app_dir(&root).is_some();
         Ok(board_of(sketch, renderable, &folder))
@@ -1529,8 +1569,10 @@ impl Core {
         sketch_id: SketchId,
         nodes: &[String],
     ) -> Result<Vec<String>, CoreError> {
-        let (_sketch, _root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
+        // The turn first: an open elsewhere can't move the sketch out of
+        // this stream between the check and what's done here.
         let _turn = self.sketch_turn()?;
+        let (_sketch, _root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
         let folder = Folder::load(&dir)?;
         nodes
             .iter()
@@ -1564,8 +1606,10 @@ impl Core {
         ops: &[DraftOp],
         step: bool,
     ) -> Result<ActionOutcome, CoreError> {
-        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
+        // The turn first: an open elsewhere can't move the sketch out of
+        // this stream between the check and what's done here.
         let _turn = self.sketch_turn()?;
+        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
         let before = snapshot(&dir)?;
         let mut folder = Folder::load(&dir)?;
         let _stamped = folder.stamp_ids();
@@ -1595,8 +1639,10 @@ impl Core {
         sketch_id: SketchId,
         redo: bool,
     ) -> Result<ActionOutcome, CoreError> {
-        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
+        // The turn first: an open elsewhere can't move the sketch out of
+        // this stream between the check and what's done here.
         let _turn = self.sketch_turn()?;
+        let (sketch, root, dir) = self.open_sketch_folder(stream_id, sketch_id)?;
         let now = snapshot(&dir)?;
         let wanted = {
             let mut all = self
@@ -1711,6 +1757,29 @@ impl Core {
         Ok(())
     }
 
+    /// Takes a sketch's undo and redo out, for [`Self::give_back_sketch_steps`].
+    fn take_sketch_steps(&self, sketch_id: SketchId) -> Result<Steps, CoreError> {
+        Ok(self
+            .sketch_steps
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .remove(&sketch_id)
+            .unwrap_or_default())
+    }
+
+    /// Puts back steps [`Self::take_sketch_steps`] took, unless newer ones were made since.
+    fn give_back_sketch_steps(&self, sketch_id: SketchId, steps: Steps) -> Result<(), CoreError> {
+        let mut all = self
+            .sketch_steps
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?;
+        let now = all.entry(sketch_id).or_default();
+        if now.undo.is_empty() && now.redo.is_empty() {
+            *now = steps;
+        }
+        Ok(())
+    }
+
     /// Forgets a sketch's undo, once its files have moved or gone.
     pub(crate) fn forget_sketch_steps(&self, sketch_id: SketchId) -> Result<(), CoreError> {
         let _steps = self
@@ -1753,15 +1822,19 @@ impl Core {
             "components"
         };
         let file = format!("{components}/{folder_name}/{}.tsx", kebab(name));
-        if root.join(&file).exists() {
-            return Err(CoreError::Conflict {
-                message: format!("{file} already exists. Choose another name."),
-                stream_id: Some(stream_id),
-                repository_id: Some(sketch.repository_id),
-            });
-        }
-        let (before, after, prop_names) = {
+        let (before, after, prop_names, history) = {
             let _turn = self.sketch_turn()?;
+            // Checked again under the turn: an open elsewhere may have moved
+            // the sketch out of this stream since.
+            let _still_here = self.open_sketch_folder(stream_id, sketch_id)?;
+            // Under the turn, so two conversions to one name can't both write it.
+            if root.join(&file).exists() {
+                return Err(CoreError::Conflict {
+                    message: format!("{file} already exists. Choose another name."),
+                    stream_id: Some(stream_id),
+                    repository_id: Some(sketch.repository_id),
+                });
+            }
             let before = snapshot(&dir)?;
             let mut folder = Folder::load(&dir)?;
             let _stamped = folder.stamp_ids();
@@ -1801,20 +1874,9 @@ impl Core {
             }
             folder.set_source(&key, next);
             let written = root.join(&file);
-            crate::sketches::no_links(&root, &written)?;
-            if let Some(parent) = written.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&written, &built)?;
-            let after = folder.files(&dir)?;
-            if let Err(error) = self.put_sketch(&sketch, &root, &dir, &after, &before) {
-                let _removed = std::fs::remove_file(&written);
-                return Err(error);
-            }
-            // Undo can't take back the component file or its agent, so
-            // Convert isn't a step, and nothing before it can be undone.
-            self.forget_sketch_steps(sketch_id)?;
-            (before, after, prop_names)
+            let (after, history) =
+                self.write_conversion(&sketch, (&root, &dir), &written, &built, &folder, &before)?;
+            (before, after, prop_names, history)
         };
         let started = self
             .stream_and_repository(stream_id, "Converting needs a repository.")
@@ -1835,8 +1897,46 @@ impl Core {
             });
         if let Err(error) = &started {
             self.unconvert(&sketch, &root, &dir, &file, (&before, &after), error)?;
+            // Back as it was: what could be undone before can be again.
+            self.give_back_sketch_steps(sketch_id, history)?;
         }
         started
+    }
+
+    /// Writes a conversion's component and its sketch, the component's file
+    /// being new (checked under the turn). From its first write on, a failure
+    /// takes the component back out and gives the sketch its undo back. Undo
+    /// can't take back the component or its agent, so Convert isn't a step:
+    /// the sketch's history is kept aside, for a conversion taken back.
+    fn write_conversion(
+        &self,
+        sketch: &Sketch,
+        (root, dir): (&Path, &Path),
+        written: &Path,
+        built: &str,
+        folder: &Folder,
+        before: &Files,
+    ) -> Result<(Files, Steps), CoreError> {
+        crate::sketches::no_links(root, written)?;
+        if let Some(parent) = written.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let history = self.take_sketch_steps(sketch.id)?;
+        let converted = std::fs::write(written, built)
+            .map_err(CoreError::from)
+            .and_then(|()| folder.files(dir))
+            .and_then(|after| {
+                self.put_sketch(sketch, root, dir, &after, before)
+                    .map(|_renderable| after)
+            });
+        match converted {
+            Ok(after) => Ok((after, history)),
+            Err(error) => {
+                let _removed = std::fs::remove_file(written);
+                self.give_back_sketch_steps(sketch.id, history)?;
+                Err(error)
+            }
+        }
     }
 
     /// Takes back a conversion whose agent didn't start: the component goes
@@ -2006,7 +2106,8 @@ fn is_identifier(name: &str) -> bool {
         && name
             .chars()
             .all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
-        && !matches!(name, "className" | "props" | "children" | "key" | "ref")
+        // `cn` is the class helper the component may import.
+        && !matches!(name, "className" | "props" | "children" | "key" | "ref" | "cn")
         && !RESERVED.contains(&name)
 }
 
@@ -2111,11 +2212,26 @@ fn component_source(
         text.replace_range(start..attr.range.end, "");
     }
     let element = jsx::parse_element(&text, 0).map_err(CoreError::invalid)?;
-    let (classes, _placement) = without_placement(&plain_classes(&element)?);
-    let joined = serde_json::Value::String(classes.join(" ")).to_string();
+    let (mut classes, _placement) = without_placement(&plain_classes(&element)?);
+    // Its placement goes to the instance, but its absolute layers still sit inside it.
+    let holds_placed = element.elements().any(|child| {
+        child
+            .text_attr("className")
+            .is_some_and(|classes| classes.split_whitespace().any(|class| class == "absolute"))
+    });
+    let contains = holds_placed && !classes.iter().any(|class| family(class) == ":position");
     let cn = cn_import(root, file);
+    if contains && cn.is_some() {
+        classes.insert(0, "relative".to_owned());
+    }
+    let joined = serde_json::Value::String(classes.join(" ")).to_string();
     let class_attr = if cn.is_some() {
         format!("className={{cn({joined}, className)}} {{...props}}")
+    } else if contains {
+        // Tailwind writes `.relative` after `.absolute`, so it's left out when the instance is placed.
+        format!(
+            "className={{[{joined}, /(^|\\s)(absolute|fixed|sticky)(\\s|$)/.test(className ?? \"\") ? \"\" : \"relative\", className].filter(Boolean).join(\" \")}} {{...props}}"
+        )
     } else {
         format!("className={{[{joined}, className].filter(Boolean).join(\" \")}} {{...props}}")
     };
@@ -2200,6 +2316,21 @@ mod tests {
             ]
         );
         assert_eq!(family("hover:bg-red-500"), "hover:bg-color");
+        // The inspector sets each overflow axis on its own.
+        let both = changed_classes(
+            &["overflow-x-hidden".to_owned()],
+            &["overflow-y-auto".to_owned()],
+            &[],
+        );
+        assert_eq!(both, ["overflow-x-hidden", "overflow-y-auto"]);
+        assert_eq!(
+            changed_classes(
+                &["overflow-x-hidden".to_owned()],
+                &["overflow-x-auto".to_owned()],
+                &[]
+            ),
+            ["overflow-x-auto"]
+        );
         assert_eq!(family("font-[700]"), ":font-weight");
         assert_eq!(family("border-[2px]"), ":border-width");
         assert_eq!(family("border-[#333]"), ":border-color");
@@ -2252,7 +2383,8 @@ mod tests {
             [
                 ("A", "import { A } from \"./x\";\n"),
                 ("C", "import { B as C } from \"./x\";\n"),
-                ("D", "import D from './d';\n"),
+                // Written with double quotes, so one module reads as one.
+                ("D", "import D from \"./d\";\n"),
                 ("F", "import { F } from \"./f\";\n"),
                 ("H", "import { G as H } from \"./f\";\n"),
                 ("I", "import I from \"./i\";\n"),
@@ -2281,6 +2413,29 @@ mod tests {
                 "import { Other } from \"./other\";\n"
             ),
             "import {\n  Card,\n} from \"./card\";\nimport { Other } from \"./other\";\n\nexport x;\n"
+        );
+    }
+
+    #[test]
+    fn a_class_with_quotes_is_written_so_tailwind_still_reads_it() {
+        let source = "<div className='w-[100px]' />";
+        let element = jsx::parse_element(source, 0).unwrap();
+        let classes = ["w-[100px]".to_owned(), "font-['Inter']".to_owned()];
+        // The attribute takes the other quote, rather than an entity Tailwind wouldn't read.
+        let next = set_classes(source, &element, &classes);
+        assert_eq!(next, r#"<div className="w-[100px] font-['Inter']" />"#);
+        let element = jsx::parse_element(&next, 0).unwrap();
+        assert_eq!(
+            element.text_attr("className"),
+            Some("w-[100px] font-['Inter']")
+        );
+        // Only when it has both is one of them written as an entity.
+        let both = "<p title='a' />";
+        let element = jsx::parse_element(both, 0).unwrap();
+        let next = set_attr(both, &element, "title", "it's \"so\"");
+        assert_eq!(
+            jsx::parse_element(&next, 0).unwrap().text_attr("title"),
+            Some("it's \"so\"")
         );
     }
 

@@ -1,6 +1,7 @@
 import { WEBSITE_DEMO } from "./websiteDemo";
 
 import type { Attention } from "../bindings/Attention";
+import type { JsonValue } from "../bindings/serde_json/JsonValue";
 
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
@@ -284,6 +285,14 @@ const ACTION_LABELS: Record<string, string> = {
   start_automation_run: "Started an automation run",
   expire_automation_run: "Stopped an automation run at its time limit",
 };
+
+/** An action log entry's label, from its arguments where they change what it did. */
+export function actionRecordLabel(kind: string, args: JsonValue | null): string {
+  const redo =
+    typeof args === "object" && args !== null && !Array.isArray(args) && args["redo"] === true;
+  if (kind === "undo_draft" && redo) return "Redid a sketch change";
+  return actionLabel(kind);
+}
 
 export function actionLabel(kind: string): string {
   const known = ACTION_LABELS[kind];

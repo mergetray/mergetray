@@ -1478,7 +1478,12 @@
       if (!element.getAttribute("style")) element.removeAttribute("style");
       previews.delete(element);
     };
-    const clearAll = () => {
+    /**
+     * `failed`: the write was refused, so the draft never got what the inspector
+     * put on the page. Its text goes back too, and what was asked is forgotten,
+     * so asking for the same value again is a change again.
+     */
+    const clearAll = (failed = false) => {
       for (const element of [...previews.keys()]) clear(element);
       clearTimeout(settling);
       settling = 0;
@@ -1486,6 +1491,16 @@
       if (!changed.size) return;
       for (const [element, before] of changed)
         for (const [name, was] of before) {
+          if (failed) {
+            const home = ruled(element, name);
+            ownAsks.get(element)?.delete(name);
+            if (home) asks.get(placeOf(home))?.values.delete(name);
+          }
+          if (name === "#text" && failed) {
+            if (element.childNodes.length === 1 && element.firstChild.nodeType === Node.TEXT_NODE) element.firstChild.nodeValue = was;
+            else element.textContent = was;
+            continue;
+          }
           if (/^[@#]/.test(name)) continue;
           element.style.removeProperty(name);
           if (Array.isArray(was) && was[0]) element.style.setProperty(name, ...was);
@@ -1625,7 +1640,7 @@
           soon();
         }, 4000);
       } else if (data.type === "board-clear") {
-        clearAll();
+        clearAll(data.failed === true);
         watching.takeRecords();
         soon();
       } else if (data.type === "board-report") soon();

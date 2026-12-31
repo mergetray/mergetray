@@ -177,6 +177,14 @@ describe("how a layer in an auto layout frame is sized: Fixed, Hug or Fill", () 
     expect(css("height", "hug")).toEqual({ height: "fit-content", "align-self": null });
     expect(css("width", "fixed")).toEqual({ width: "120px", "flex-grow": null, "flex-basis": null });
   });
+  it("on a page, writes neutral values, since null only undoes the inspector's own change", () => {
+    const css = (axis, chosen, parentDirection = "row") =>
+      window.sizeModeCss({ axis, mode: chosen, parentDirection, size: { width: 120.4, height: 40 }, page: true });
+    expect(css("width", "fill")).toEqual({ "flex-grow": "1", "flex-basis": "0%", width: "auto" });
+    expect(css("height", "fill")).toEqual({ "align-self": "stretch", height: "auto" });
+    expect(css("width", "fixed")).toEqual({ width: "120px", "flex-grow": "0", "flex-basis": "auto" });
+    expect(css("height", "hug")).toEqual({ height: "fit-content", "align-self": "auto" });
+  });
 });
 
 describe("editing several layers at once", () => {
@@ -193,7 +201,9 @@ describe("editing several layers at once", () => {
   it("keeps a kind's own sections only when every layer is that kind", () => {
     const words = window.mergeProperties([layer({}, { words: true, text: "Hi" }), layer({}, { words: true, text: "Yo", id: 2 })]);
     expect(words.words).toBe(true);
-    expect(words.text).toBe(null);
+    // Texts that differ are Mixed, so Content still shows and can set them all.
+    expect(words.text).toBe("");
+    expect(words.mixed).toContain("#text");
     expect(window.mergeProperties([layer({}, { words: true }), layer({}, { id: 2 })]).words).toBe(false);
     // In its parent: only when they all sit in the same kind of frame.
     expect(window.mergeProperties([layer({}, { parent: "flex" }), layer({}, { parent: "block", id: 2 })]).parent).toBe("");

@@ -358,7 +358,9 @@
     for (const axis of ["width", "height"]) {
       const size = sizeClass(classes, axis);
       const along = axis === main;
-      if (along && classes.some((name) => name === "grow" || name === "flex-1")) modes[axis] = "fill";
+      // `grow-[2]` is how the inspector writes a Grow it's given; a zero one doesn't grow.
+      const grows = (name) => name === "grow" || name === "flex-1" || Number.parseFloat(/^grow-\[([\d.]+)\]$/.exec(name)?.[1] ?? "0") > 0;
+      if (along && classes.some(grows)) modes[axis] = "fill";
       else if (size?.endsWith("-full")) modes[axis] = "fill";
       else if (!along && classes.includes("self-stretch") && !size) modes[axis] = "fill";
       else if (!along && !size && !classes.some((name) => name.startsWith("self-")) && parentItems === "stretch") modes[axis] = "fill";
@@ -429,11 +431,13 @@
     const isOriginal = (id) => layers.some((layer) => layer.sketch === sketchId && layer.node === id);
     const one = selected.length === 1 ? byId(selected[0]) : null;
     const into = !duplicate && one?.kind === "frame" && !isOriginal(one.id) ? one : null;
-    const shifted = []; // [parent, index] of each paste into auto layout so far
+    // [parent, index] of each paste into auto layout so far, as its index among the
+    // original children: each earlier one at or before a slot moves it on by one.
+    const shifted = [];
     const at = (parent, index) => {
-      const index2 = index + shifted.filter(([where, earlier]) => where === parent && earlier <= index).length;
-      shifted.push([parent, index2]);
-      return index2;
+      const moved = index + shifted.filter(([where, earlier]) => where === parent && earlier <= index).length;
+      shifted.push([parent, index]);
+      return moved;
     };
     return layers.map((layer, count) => {
       const paste = (parent, index, x, y) => ({ type: "paste", parent, index, x: round(x), y: round(y), source: layer.jsx });

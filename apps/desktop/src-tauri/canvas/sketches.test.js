@@ -38,6 +38,8 @@ beforeAll(async () => {
   // canvas.html's side: the normal inspector and Layers, switched to the board.
   window.mergetrayCanvas = {
     useBoard: (frame) => boards.push(frame),
+    // canvas.html checks a step against the inspector's request (edits.test.js); here, all of it goes.
+    checkStep: (edit, changes) => changes,
     // The inspector's color control, as canvas.html lends it.
     colorSection: (title, name, get, put) => {
       const element = document.createElement("details");
@@ -287,6 +289,19 @@ describe("copy, cut, paste and duplicate on the board", () => {
   });
 });
 
+describe("a step from the board's helper", () => {
+  it("writes only what canvas.html says the inspector asked for", async () => {
+    const real = window.mergetrayCanvas.checkStep;
+    window.mergetrayCanvas.checkStep = () => [];
+    asked.length = 0;
+    helperSays({ type: "step", edit: 1, changes: [{ node: "n1", name: "opacity", after: "0" }] });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    window.mergetrayCanvas.checkStep = real;
+    expect(asked.filter((body) => body.ask === "edit")).toEqual([]);
+    expect(window.mergetraySketchSelection()).toEqual(expect.any(Array));
+  });
+});
+
 describe("a write's preview, until the board renders it", () => {
   const settle = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
   const view = () => ({ x: Number.parseFloat(document.getElementById("board-world").style.transform.match(/translate\(([-\d.]+)px/)[1]), y: 120 });
@@ -416,6 +431,54 @@ describe("motion on the board", () => {
     expect(asked.filter((body) => body.ask === "edit").map((body) => body.ops)).toEqual([[{ type: "place", node: "n3", x: 402, y: 10 }]]);
   });
 
+  it("starts a second burst of nudges from where the first asked to go, before it's answered", async () => {
+    await load(boardOf([card(), loose]), { n1: { x: 0, y: 0, w: 240, h: 160 }, n2: { x: 16, y: 12, w: 30, h: 20 }, n3: { x: 400, y: 0, w: 20, h: 20 } });
+    helperSays({ type: "board-selected", node: "n3" });
+    const real = globalThis.fetch;
+    // The app is slow to answer: both bursts are written before the first comes back.
+    globalThis.fetch = async (url, options = {}) => {
+      const answer = real(url, options);
+      if (options.body && JSON.parse(options.body).ask === "edit") await settle(500);
+      return answer;
+    };
+    asked.length = 0;
+    press("ArrowRight");
+    await settle(350);
+    press("ArrowRight");
+    await settle(350);
+    globalThis.fetch = real;
+    expect(asked.filter((body) => body.ask === "edit").map((body) => body.ops)).toEqual([
+      [{ type: "place", node: "n3", x: 401, y: 0 }],
+      [{ type: "place", node: "n3", x: 402, y: 0 }],
+    ]);
+    await settle(600);
+  });
+
+  it("writes a resting nudge before undo, so undo takes back that one", async () => {
+    await load(boardOf([card(), loose]), { n1: { x: 0, y: 0, w: 240, h: 160 }, n2: { x: 16, y: 12, w: 30, h: 20 }, n3: { x: 400, y: 0, w: 20, h: 20 } });
+    helperSays({ type: "board-selected", node: "n3" });
+    asked.length = 0;
+    press("ArrowRight");
+    press("z", { metaKey: true });
+    await settle(100);
+    expect(asked.map((body) => body.ask).filter((ask) => ask === "edit" || ask === "undo")).toEqual(["edit", "undo"]);
+  });
+
+  it("tells the board a write failed, so the inspector's changes come off with the preview", async () => {
+    await load(boardOf([card(), loose]), { n1: { x: 0, y: 0, w: 240, h: 160 }, n2: { x: 16, y: 12, w: 30, h: 20 }, n3: { x: 400, y: 0, w: 20, h: 20 } });
+    helperSays({ type: "board-selected", node: "n3" });
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, options = {}) => {
+      if (options.body && JSON.parse(options.body).ask === "edit") return new Response("The sketch can't be written.", { status: 422 });
+      return real(url, options);
+    };
+    sent.length = 0;
+    press("ArrowRight");
+    await settle(350);
+    globalThis.fetch = real;
+    expect(sent.filter((message) => message.type === "board-clear")).toEqual([{ canvas: true, type: "board-clear", failed: true }]);
+  });
+
   it("leaves the arrows to a field that has them", async () => {
     helperSays({ type: "board-selected", node: "n3" });
     const field = document.createElement("input");
@@ -480,6 +543,23 @@ describe("motion on the board", () => {
     expect(document.getElementById("board").style.getPropertyValue("--board-dot")).toBe("rgb(255 255 255 / 0.16)");
     await settle(350);
     expect(asked.at(-1).ops).toEqual([{ type: "set_background", color: "#1e1e24" }]);
+  });
+
+  it("goes back to the saved board color when its write fails", async () => {
+    const real = globalThis.fetch;
+    globalThis.fetch = async (url, options = {}) => {
+      const body = options.body ? JSON.parse(options.body) : null;
+      if (body?.ask === "edit") return new Response("The sketch can't be written.", { status: 422 });
+      return real(url, options);
+    };
+    canvasColor.put("#abcdef");
+    expect(document.getElementById("board").style.getPropertyValue("--board-ground")).toBe("#abcdef");
+    await settle(350);
+    globalThis.fetch = real;
+    // The saved board has no color of its own.
+    expect(document.getElementById("board").style.getPropertyValue("--board-ground")).toBe("");
+    expect(canvasColor.get()).toBe("transparent");
+    expect(document.querySelector("#sketch-actions .error").textContent).toBe("The sketch can't be written.");
   });
 });
 
@@ -683,6 +763,45 @@ describe("a size mode set on several layers", () => {
     const sized = (op, was) => [...was.filter((name) => !op.remove.includes(name)), ...op.add].filter((name) => /^(w-|grow|basis-)/.test(name)).sort();
     expect(new Set([sized(ops[0], ["w-[120px]"]), sized(ops[1], ["w-[80px]"]), sized(ops[2], ["w-[200px]"])].map(String)).size).toBe(1);
     await frames();
+  });
+
+  it("makes Fill layers Fixed when several are resized together", async () => {
+    const filled = (id) => ({ id, name: id, kind: "rect", tag: "div", classes: ["grow", "basis-[0%]", "h-[40px]"], text: null, component: null, children: [] });
+    current = boardOf([{ id: "f", x: 0, y: 0, root: { id: "f", name: "Frame 1", kind: "frame", tag: "div", classes: ["flex", "w-[600px]"], text: null, component: null, children: [filled("y"), filled("b")] } }]);
+    changed = null;
+    helperSays({ type: "step", changes: [{ node: "f", name: "opacity", after: "1" }] });
+    await settle(350);
+    helperSays({
+      type: "board",
+      sketch: "ideas",
+      origin: { x: -400, y: -400 },
+      size: { w: 1200, h: 900 },
+      nodes: { f: { x: 0, y: 0, w: 600, h: 40, inner: { x: 0, y: 0, w: 600, h: 40 }, layout: "row", gap: 0 }, y: { x: 0, y: 0, w: 300, h: 40 }, b: { x: 300, y: 0, w: 300, h: 40 } },
+    });
+    await frames();
+    helperSays({ type: "board-selected", node: "y" });
+    const row = document.createElement("div");
+    row.className = "row";
+    row.dataset.node = "b";
+    document.getElementById("rows").append(row);
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true }));
+    row.remove();
+    await frames();
+    asked.length = 0;
+    const view = { x: Number.parseFloat(document.getElementById("board-world").style.transform.match(/translate\(([-\d.]+)px/)[1]), y: 120 };
+    const east = [...document.querySelectorAll("#board-marks .handle")].find((handle) => handle.dataset.side === "e");
+    const pointerAt = (type, x, y) => new PointerEvent(type, { bubbles: true, clientX: view.x + x, clientY: view.y + y, button: 0, buttons: type === "pointerup" ? 0 : 1, pointerId: 1 });
+    east.dispatchEvent(pointerAt("pointerdown", 600, 20));
+    document.getElementById("board").dispatchEvent(pointerAt("pointermove", 660, 20));
+    await frames();
+    document.getElementById("board").dispatchEvent(pointerAt("pointerup", 660, 20));
+    await settle();
+    const ops = asked.filter((body) => body.ask === "edit").at(-1).ops;
+    // Fill's grow and basis would keep them sharing the row, whatever width was written.
+    expect(ops).toEqual([
+      { type: "set_classes", node: "y", add: ["w-[330px]"], remove: ["grow", "basis-[0%]"] },
+      { type: "set_classes", node: "b", add: ["w-[330px]"], remove: ["grow", "basis-[0%]"] },
+    ]);
   });
 });
 

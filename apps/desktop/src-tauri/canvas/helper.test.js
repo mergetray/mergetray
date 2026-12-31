@@ -44,6 +44,16 @@ describe("a sketch's board", () => {
   });
 });
 
+describe("a board write that failed", () => {
+  // The inspector's text is on the page before the write; a refused write
+  // takes it back, and forgets what was asked so asking again is a change.
+  it("puts text back and forgets the asks only when the canvas says it failed", () => {
+    expect(source).toMatch(/clearAll\(data\.failed === true\)/);
+    expect(source).toMatch(/if \(name === "#text" && failed\)/);
+    expect(source).toMatch(/if \(failed\) \{\s*const home = ruled\(element, name\);\s*ownAsks\.get\(element\)\?\.delete\(name\);/);
+  });
+});
+
 describe("several layers selected on a board", () => {
   // A render can make a layer's element again: the inspector's next change
   // must still reach every selected layer, so they're kept by id.

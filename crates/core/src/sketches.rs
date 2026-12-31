@@ -301,6 +301,18 @@ fn active_checkout(conn: &Connection, stream_id: StreamId) -> Result<Option<Path
         .map(|environment| PathBuf::from(environment.path)))
 }
 
+/// Whether an agent is working in the stream now, in any of its sessions.
+fn agent_working(conn: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE stream_id = ?1 AND ended_at IS NULL AND state IN {})",
+            db::SESSION_WORKING_STATES
+        ),
+        params![stream_id],
+        |found| found.get(0),
+    )?)
+}
+
 fn title(conn: &Connection, stream_id: Option<StreamId>) -> Result<Option<String>, CoreError> {
     let Some(stream_id) = stream_id else {
         return Ok(None);
@@ -309,8 +321,15 @@ fn title(conn: &Connection, stream_id: Option<StreamId>) -> Result<Option<String
 }
 
 fn present(conn: &Connection, found: Row) -> Result<Sketch, CoreError> {
+    // Open only while its copy is there: a worktree made again doesn't have it,
+    // and opening the sketch restores it.
     let open_in_stream_id = match found.open_in_stream_id {
-        Some(stream_id) if active_checkout(conn, stream_id)?.is_some() => Some(stream_id),
+        Some(stream_id)
+            if active_checkout(conn, stream_id)?
+                .is_some_and(|root| root.join(DRAFTS_DIR).join(&found.key).is_dir()) =>
+        {
+            Some(stream_id)
+        }
         Some(_) | None => None,
     };
     Ok(Sketch {
@@ -401,7 +420,15 @@ pub(crate) fn no_links(base: &Path, path: &Path) -> Result<(), CoreError> {
                 )));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Nothing there, or a file where a folder will be: no link below it either.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -436,8 +463,154 @@ fn stage(target: &Path, contents: &[u8]) -> Result<PathBuf, CoreError> {
     Ok(staged)
 }
 
+/// Refuses to open a sketch where a converted instance's component isn't: the
+/// stream that made it may not have committed it, and the route would break.
+/// Checked before anything moves, on the sketch as it is now, naming what's missing.
+fn components_travel(
+    found: &Row,
+    stream_id: StreamId,
+    root: &Path,
+    home: &Path,
+    before_root: Option<&Path>,
+) -> Result<(), CoreError> {
+    let latest = match before_root {
+        Some(before_root) if before_root.join(DRAFTS_DIR).join(&found.key).is_dir() => {
+            let folder = before_root.join(DRAFTS_DIR).join(&found.key);
+            no_links(before_root, &folder)?;
+            snapshot(&folder)?
+        }
+        _ => snapshot(home)?,
+    };
+    let missing = unresolved_imports(&latest, root, &root.join(DRAFTS_DIR).join(&found.key));
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let them = if missing.len() == 1 { "it" } else { "them" };
+    Err(CoreError::Conflict {
+        message: format!(
+            "“{}” uses {}, which this stream's worktree doesn't have. Commit {them} in the stream that made {them}, or open the sketch there.",
+            found.name,
+            missing.join(", "),
+        ),
+        stream_id: Some(stream_id),
+        repository_id: Some(found.repository_id),
+    })
+}
+
+/// The relative modules a sketch's drafts import that wouldn't resolve with
+/// the sketch in `here`, in `root`: each by its path from `root`, as written.
+fn unresolved_imports(files: &BTreeMap<String, Vec<u8>>, root: &Path, here: &Path) -> Vec<String> {
+    const ENDINGS: [&str; 9] = [
+        "",
+        ".tsx",
+        ".ts",
+        ".jsx",
+        ".js",
+        "/index.tsx",
+        "/index.ts",
+        "/index.jsx",
+        "/index.js",
+    ];
+    let mut missing = Vec::new();
+    for (path, contents) in files {
+        if !Path::new(path)
+            .extension()
+            .is_some_and(|ending| ending.eq_ignore_ascii_case("tsx"))
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(contents);
+        let from = here.join(path);
+        let Some(dir) = from.parent() else {
+            continue;
+        };
+        for module in relative_modules(&text) {
+            // Where it points, worked out by hand: it may not exist.
+            let mut at = PathBuf::new();
+            for part in dir.join(module).components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        let _up = at.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    other @ (std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::Normal(_)) => at.push(other),
+                }
+            }
+            let found = if let Ok(inside) = at.strip_prefix(here) {
+                let inside = inside.to_string_lossy();
+                ENDINGS
+                    .iter()
+                    .any(|ending| files.contains_key(&format!("{inside}{ending}")))
+            } else {
+                ENDINGS.iter().any(|ending| {
+                    let mut candidate = at.clone().into_os_string();
+                    candidate.push(ending);
+                    Path::new(&candidate).is_file()
+                })
+            };
+            if !found {
+                let shown = at.strip_prefix(root).map_or_else(
+                    |_outside| module.to_owned(),
+                    |inside| inside.to_string_lossy().into_owned(),
+                );
+                if !missing.contains(&shown) {
+                    missing.push(shown);
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// The `./` and `../` modules a source imports (`from "…"`).
+fn relative_modules(text: &str) -> Vec<&str> {
+    let mut modules = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("from") {
+        let after = rest.get(at + 4..).unwrap_or_default();
+        let before_ok = at == 0
+            || rest
+                .get(..at)
+                .and_then(|head| head.chars().last())
+                .is_some_and(|letter| letter.is_whitespace() || letter == '}');
+        rest = after;
+        let trimmed = after.trim_start();
+        let Some(quote) = trimmed
+            .chars()
+            .next()
+            .filter(|letter| matches!(letter, '"' | '\''))
+        else {
+            continue;
+        };
+        let Some(module) = trimmed.get(1..).and_then(|body| body.split(quote).next()) else {
+            continue;
+        };
+        if before_ok && (module.starts_with("./") || module.starts_with("../")) {
+            modules.push(module);
+        }
+    }
+    modules
+}
+
+/// The first of `base`, `base-2`, `base-3`… that isn't taken.
+fn free_key(base: &str, taken: &[String]) -> Option<String> {
+    (1_u32..=u32::MAX)
+        .map(|n| {
+            if n == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}-{n}")
+            }
+        })
+        .find(|key| !taken.contains(key))
+}
+
 /// Makes `dir` hold exactly `files`, writing only what differs. Every new
-/// file is written aside first, so a failed write changes nothing.
+/// file is written aside first (in `dir` itself, which is always there), so
+/// a failed write changes nothing. A file can become a folder of the same
+/// name and back: what's gone is taken out before what's new goes in.
 pub(crate) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), CoreError> {
     no_links(dir, dir)?;
     std::fs::create_dir_all(dir)?;
@@ -450,10 +623,7 @@ pub(crate) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(
             }
             let target = dir.join(path);
             no_links(dir, &target)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            staged.push((stage(&target, contents)?, target));
+            staged.push((stage(&dir.join("file"), contents)?, target));
         }
         Ok(())
     };
@@ -463,13 +633,26 @@ pub(crate) fn restore(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(
         }
         return Err(error);
     }
-    for (aside, target) in &staged {
-        std::fs::rename(aside, target)?;
-    }
     for path in now.keys() {
-        if !files.contains_key(path) {
-            std::fs::remove_file(dir.join(path))?;
+        if files.contains_key(path) {
+            continue;
         }
+        let gone = dir.join(path);
+        std::fs::remove_file(&gone)?;
+        // Its folders too, once nothing is left in them.
+        let mut folder = gone.parent();
+        while let Some(at) = folder.filter(|at| *at != dir && at.starts_with(dir)) {
+            if std::fs::remove_dir(at).is_err() {
+                break;
+            }
+            folder = at.parent();
+        }
+    }
+    for (aside, target) in &staged {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(aside, target)?;
     }
     Ok(())
 }
@@ -567,7 +750,14 @@ async function Drafts({{ params }}: {{ params: Params }}) {{
       </div>
     );
   }}
-  const placed = sketch.board.drafts;
+  // As the canvas reads the board: a draft board.json doesn't place yet is at 0, 0.
+  const known = sketch.board.drafts.filter((draft) => sketch.drafts[draft.id]);
+  const placed = [
+    ...known,
+    ...Object.keys(sketch.drafts)
+      .filter((id) => !known.some((draft) => draft.id === id))
+      .map((id) => ({{ id, x: 0, y: 0 }})),
+  ];
   const left = Math.min(0, ...placed.map((draft) => draft.x)) - MARGIN;
   const top = Math.min(0, ...placed.map((draft) => draft.y)) - MARGIN;
   return (
@@ -635,24 +825,39 @@ fn write_index(root: &Path) -> Result<(), CoreError> {
             imports,
             "import board{sketch_index} from \"./{key}/{BOARD_FILE}\";"
         );
-        let mut drafts = Vec::new();
-        for (draft_index, draft) in board.drafts.iter().enumerate() {
-            if !dir
-                .join(key)
-                .join(format!("{}.draft.tsx", draft.id))
-                .is_file()
+        // Every draft file, as the core reads the board (`Folder::load`): one
+        // board.json doesn't place yet still renders, where the route puts it.
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(dir.join(key))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".draft.tsx")
+                && entry.file_type()?.is_file()
+                && !id.is_empty()
+                && id
+                    .chars()
+                    .all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '_'))
             {
-                continue;
+                ids.push(id.to_owned());
             }
+        }
+        ids.sort_by_key(|id| {
+            (
+                board
+                    .drafts
+                    .iter()
+                    .position(|placed| &placed.id == id)
+                    .unwrap_or(usize::MAX),
+                id.clone(),
+            )
+        });
+        let mut drafts = Vec::new();
+        for (draft_index, id) in ids.iter().enumerate() {
             let _written = writeln!(
                 imports,
-                "import draft{sketch_index}_{draft_index} from \"./{key}/{}.draft\";",
-                draft.id
+                "import draft{sketch_index}_{draft_index} from \"./{key}/{id}.draft\";"
             );
-            drafts.push(format!(
-                "\"{}\": draft{sketch_index}_{draft_index}",
-                draft.id
-            ));
+            drafts.push(format!("\"{id}\": draft{sketch_index}_{draft_index}"));
         }
         let _written = writeln!(
             entries,
@@ -788,17 +993,8 @@ impl Core {
             .into_iter()
             .map(|found| found.key)
             .collect();
-        let base = slug(&name);
-        let key = (1_u32..=10_000)
-            .map(|n| {
-                if n == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}-{n}")
-                }
-            })
-            .find(|key| !taken.contains(key))
-            .unwrap_or(base);
+        let key = free_key(&slug(&name), &taken)
+            .ok_or_else(|| CoreError::invalid("Every folder name for this sketch is taken."))?;
         let sketch_id = SketchId::generate();
         let home = self.sketch_home(repository_id, sketch_id);
         let board = crate::drafts::empty_board();
@@ -998,24 +1194,36 @@ impl Core {
             };
             // An agent working there could write to it after it's saved and
             // before it's gone, so it waits for the agent.
-            if let Some((open, _)) = &before {
-                let working = crate::sessions::store::sessions_for_stream(&conn, *open, 50)?
-                    .iter()
-                    .any(|session| session.ended_at.is_none() && session.state.is_active());
-                if working {
-                    return Err(CoreError::Conflict {
-                        message: format!(
-                            "“{}” is open in a stream where an agent is working. Open it here once that agent's turn ends.",
-                            found.name
-                        ),
-                        stream_id: Some(stream_id),
-                        repository_id: Some(found.repository_id),
-                    });
-                }
+            if let Some((open, _)) = &before
+                && agent_working(&conn, *open)?
+            {
+                return Err(CoreError::Conflict {
+                    message: format!(
+                        "“{}” is open in a stream where an agent is working. Open it here once that agent's turn ends.",
+                        found.name
+                    ),
+                    stream_id: Some(stream_id),
+                    repository_id: Some(found.repository_id),
+                });
             }
             (found, root, before)
         };
         let home = self.sketch_home(found.repository_id, sketch_id);
+        let here = root.join(DRAFTS_DIR).join(&found.key);
+        // Open here with its copy still in place, it stays as it is. Any other
+        // way, its copy is restored from home into this worktree, which may
+        // lack a component that Convert wrote elsewhere, or into a worktree
+        // that's since been made again.
+        let already = found.open_in_stream_id == Some(stream_id) && here.is_dir();
+        if !already {
+            components_travel(
+                &found,
+                stream_id,
+                &root,
+                &home,
+                before.as_ref().map(|(_, at)| at.as_path()),
+            )?;
+        }
         if let Some((_, before_root)) = &before {
             let folder = before_root.join(DRAFTS_DIR).join(&found.key);
             no_links(before_root, &folder)?;
@@ -1043,9 +1251,7 @@ impl Core {
             }
             write_index(before_root)?;
         }
-        let here = root.join(DRAFTS_DIR).join(&found.key);
         no_links(&root, &here)?;
-        let already = found.open_in_stream_id == Some(stream_id) && here.is_dir();
         if !already {
             let files = snapshot(&home)?;
             restore(&here, &files)?;
@@ -1085,6 +1291,9 @@ impl Core {
     /// Saves back the open sketches someone else changed in a worktree,
     /// for streams with no session working right now. How many it saved.
     pub fn save_sketches_back(&self) -> Result<u32, CoreError> {
+        // Taken before who has each sketch is read, so an open in another
+        // stream can't land between that read and the save.
+        let _turn = self.sketch_turn()?;
         let open = {
             let conn = self.lock()?;
             let mut statement = conn.prepare(&format!(
@@ -1098,10 +1307,7 @@ impl Core {
                 let Some(stream_id) = sketch.open_in_stream_id else {
                     continue;
                 };
-                let working = crate::sessions::store::sessions_for_stream(&conn, stream_id, 50)?
-                    .iter()
-                    .any(|session| session.ended_at.is_none() && session.state.is_active());
-                if working {
+                if agent_working(&conn, stream_id)? {
                     continue;
                 }
                 if let Some(root) = active_checkout(&conn, stream_id)? {
@@ -1110,33 +1316,49 @@ impl Core {
             }
             open
         };
-        let _turn = self.sketch_turn()?;
         let mut saved = 0_u32;
+        // One sketch that can't be read or saved doesn't hold up the others,
+        // and the runner hears about each one that failed.
+        let mut failed = Vec::new();
         for (sketch, root) in open {
             let folder = root.join(DRAFTS_DIR).join(&sketch.key);
             if !folder.is_dir() {
                 continue;
             }
             if let Err(error) = no_links(&root, &folder) {
-                tracing::warn!(sketch = %sketch.id, %error, "didn't save a sketch back");
+                failed.push(format!("“{}”: {error}", sketch.name));
                 continue;
             }
             // An editor or agent may have added or taken out drafts: the route's list follows,
             // whether or not anything is new to save.
             if let Err(error) = write_index(&root) {
-                tracing::warn!(sketch = %sketch.id, %error, "couldn't list a sketch's drafts");
+                failed.push(format!("“{}”'s list of drafts: {error}", sketch.name));
             }
             let home = self.sketch_home(sketch.repository_id, sketch.id);
-            let files = snapshot(&folder)?;
-            if home.is_dir() && snapshot(&home)? == files {
-                continue;
-            }
-            match restore(&home, &files) {
-                Ok(()) => saved = saved.saturating_add(1),
-                Err(error) => {
-                    tracing::warn!(sketch = %sketch.id, %error, "couldn't save a sketch back");
+            let outcome = snapshot(&folder).and_then(|files| {
+                if home.is_dir() && snapshot(&home)? == files {
+                    return Ok(false);
                 }
+                restore(&home, &files).map(|()| true)
+            });
+            match outcome {
+                Ok(true) => saved = saved.saturating_add(1),
+                Ok(false) => {}
+                Err(error) => failed.push(format!("“{}”: {error}", sketch.name)),
             }
+        }
+        if !failed.is_empty() {
+            let message = format!(
+                "Couldn't save {} back (saved {saved}): {}",
+                if failed.len() == 1 {
+                    "a sketch".to_owned()
+                } else {
+                    format!("{} sketches", failed.len())
+                },
+                failed.join("; ")
+            );
+            tracing::warn!(%message, "sketch save-back");
+            return Err(CoreError::invalid(message));
         }
         Ok(saved)
     }
@@ -1148,6 +1370,7 @@ impl Core {
         path: &Path,
         force: bool,
     ) -> Result<(), CoreError> {
+        let _turn = self.sketch_turn()?;
         let gone = path
             .canonicalize()
             .unwrap_or_else(|_missing| path.to_path_buf());
@@ -1173,7 +1396,6 @@ impl Core {
             }
             open
         };
-        let _turn = self.sketch_turn()?;
         for (sketch, root, stream_id) in open {
             let folder = root.join(DRAFTS_DIR).join(&sketch.key);
             if !folder.is_dir() {
@@ -1246,5 +1468,38 @@ mod tests {
             up_to_root("src/app/mergetray/drafts/[[...entry]]"),
             "../../../../../"
         );
+    }
+
+    #[test]
+    fn a_new_key_is_never_one_already_taken() {
+        let taken: Vec<String> = std::iter::once("ideas".to_owned())
+            .chain((2..=10_000).map(|n| format!("ideas-{n}")))
+            .collect();
+        assert_eq!(free_key("ideas", &taken).as_deref(), Some("ideas-10001"));
+        assert_eq!(free_key("other", &taken).as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn restore_replaces_a_file_with_a_folder_and_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| (name.to_owned(), text.as_bytes().to_vec());
+        restore(
+            dir.path(),
+            &BTreeMap::from([file("notes", "a"), file("keep", "k")]),
+        )
+        .unwrap();
+        // `notes` the file becomes `notes/item` in a folder of that name.
+        let folder = BTreeMap::from([file("notes/item", "b"), file("keep", "k")]);
+        restore(dir.path(), &folder).unwrap();
+        assert_eq!(snapshot(dir.path()).unwrap(), folder);
+        // And back: the folder, empty once its file goes, is taken out for the file.
+        let back = BTreeMap::from([file("notes", "c"), file("keep", "k")]);
+        restore(dir.path(), &back).unwrap();
+        assert_eq!(snapshot(dir.path()).unwrap(), back);
+        // A folder left with nothing in it goes too.
+        let deep = BTreeMap::from([file("a/b/c", "d")]);
+        restore(dir.path(), &deep).unwrap();
+        restore(dir.path(), &BTreeMap::from([file("keep", "k")])).unwrap();
+        assert!(!dir.path().join("a").exists());
     }
 }

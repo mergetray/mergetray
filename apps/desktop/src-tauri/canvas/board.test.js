@@ -232,6 +232,9 @@ describe("sizing in an auto layout frame, from the draft's classes", () => {
     expect(board.sizeModes(["flex-1", "w-full"], "column")).toEqual({ width: "fill", height: "fill" });
     expect(board.sizeModes([], "row")).toEqual({ width: "hug", height: "fill" });
     expect(board.sizeModes([], "row", "center")).toEqual({ width: "hug", height: "hug" });
+    // A grow the inspector wrote as a number is Fill too; a zero one isn't.
+    expect(board.sizeModes(["grow-[2]", "h-[40px]"], "row")).toEqual({ width: "fill", height: "fixed" });
+    expect(board.sizeModes(["grow-[0]", "w-fit"], "row").width).toBe("hug");
   });
   it("keeps each mode when the frame's direction changes", () => {
     // Fill across in a row is grow; in a column it's stretch, and the other way round.
@@ -252,6 +255,11 @@ describe("copy, paste and duplicate on a board", () => {
     expect(plan([copied("n2", { offset: { x: 16, y: 12 } })], ["n1"])).toEqual([
       { type: "paste", parent: "n1", index: null, x: 16, y: 12, source: '<p data-mt-node="n2">x</p>' },
     ]);
+  });
+
+  it("keeps the order of several layers pasted into an auto layout frame", () => {
+    // n3 holds n4 and n5: three more go after them, in the order they were copied.
+    expect(plan([copied("n6"), copied("n7"), copied("n8")], ["n3"]).map((op) => op.index)).toEqual([2, 3, 4]);
   });
 
   it("pastes next to the original otherwise: offset in a free frame or on the board, right after it in auto layout", () => {

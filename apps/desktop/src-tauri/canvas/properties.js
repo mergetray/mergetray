@@ -16,6 +16,9 @@ window.mergeProperties = (list) => {
   const css = { ...first.css };
   const mixed = [];
   for (const name of Object.keys(first.css ?? {})) if (!same((each) => each.css?.[name])) mixed.push(name);
+  // Texts that differ are Mixed, not missing: the Content field can still set them all.
+  const texts = list.every((each) => each.text !== null);
+  if (texts && !same((each) => each.text)) mixed.push("#text");
   return {
     ...first,
     css,
@@ -25,7 +28,7 @@ window.mergeProperties = (list) => {
     tag: "",
     // A kind's own sections only when every layer is that kind.
     words: list.every((each) => each.words),
-    text: same((each) => each.text) ? first.text : null,
+    text: same((each) => each.text) ? first.text : texts ? "" : null,
     parent: same((each) => each.parent) ? first.parent : "",
     parentDirection: same((each) => each.parentDirection) ? first.parentDirection : "",
     drawn: same((each) => each.drawn) ? first.drawn : null,
@@ -44,11 +47,14 @@ window.sizeModeOf = ({ axis, sized, grow, alignSelf, parentDirection, parentAlig
   if (/^-?[\d.]+px$/.test(size)) return "fixed";
   return "hug";
 };
-window.sizeModeCss = ({ axis, mode, parentDirection, size }) => {
+// On a sketch, null takes the class out. On a page, null only undoes the inspector's
+// own change and leaves the page's CSS, so `page` writes neutral values instead.
+window.sizeModeCss = ({ axis, mode, parentDirection, size, page = false }) => {
   const main = (parentDirection ?? "row").startsWith("column") ? "height" : "width";
   const along = axis === main;
-  if (mode === "fill") return along ? { "flex-grow": "1", "flex-basis": "0%", [axis]: null } : { "align-self": "stretch", [axis]: null };
-  const rest = along ? { "flex-grow": null, "flex-basis": null } : { "align-self": null };
+  const off = (neutral) => (page ? neutral : null);
+  if (mode === "fill") return along ? { "flex-grow": "1", "flex-basis": "0%", [axis]: off("auto") } : { "align-self": "stretch", [axis]: off("auto") };
+  const rest = along ? { "flex-grow": off("0"), "flex-basis": off("auto") } : { "align-self": off("auto") };
   if (mode === "hug") return { [axis]: "fit-content", ...rest };
   return { [axis]: `${Math.round(size?.[axis] ?? 0)}px`, ...rest };
 };
@@ -198,13 +204,15 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   function showMixed(element, mixed) {
     element.classList.toggle("mixed", mixed);
     for (const input of element.querySelectorAll("input, textarea")) {
-      if (input.dataset.hint === undefined) input.dataset.hint = input.placeholder;
       if (mixed) {
+        // The hint its update just gave it, for when it isn't mixed any more.
+        if (input.placeholder !== "Mixed") input.dataset.hint = input.placeholder;
         if (document.activeElement !== input) input.value = "";
         input.placeholder = "Mixed";
         input.dataset.mixed = "1";
-      } else {
-        input.placeholder = input.dataset.hint;
+      } else if (input.dataset.mixed) {
+        // An update that sets its own hint has; one that doesn't gets the saved one back.
+        if (input.placeholder === "Mixed") input.placeholder = input.dataset.hint ?? "";
         delete input.dataset.mixed;
       }
     }
@@ -708,7 +716,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     picking = { from, put };
     hsv = toHsv(rgba(color));
     $("used").replaceChildren(
-      ...data.colors.slice(0, 18).map(({ color: used }) => {
+      ...(data?.colors ?? []).slice(0, 18).map(({ color: used }) => {
         const swatch = button("swatch", `#${hex(rgba(used))}`);
         swatch.style.setProperty("--color", used);
         swatch.addEventListener("click", () => picked(toHsv(rgba(used))));
@@ -920,7 +928,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
 
   section("In its parent", (each) => inFlex(each) || inGrid(each), () => [
     // In an auto layout frame: Fixed, Hug or Fill on each axis, whichever way the frame runs.
-    only(inFlex, line(sizeMode("width", "W"), sizeMode("height", "H"))),
+    // Fill means another property in a row than in a column: several layers in both kinds can't share one.
+    only((each) => inFlex(each) && !(each.count && !each.parentDirection), line(sizeMode("width", "W"), sizeMode("height", "H"))),
     choose("align-self", [
       ["auto", "Auto"], ["flex-start", "top", "Start"], ["center", "middle", "Center"], ["flex-end", "bottom", "End"], ["stretch", "stretch", "Stretch"],
     ], { name: "Align self" }),
@@ -947,7 +956,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     const made = choose(axis, [["fixed", "Fixed", "Fixed: a set size"], ["hug", "Hug", "Hug: as big as its contents"], ["fill", "Fill", "Fill: the room in its frame"]], {
       name,
       read: () => window.sizeModeOf(facts()),
-      write: (mode) => window.sizeModeCss({ axis, mode, parentDirection: data.parentDirection, size: data.size }),
+      write: (mode) => window.sizeModeCss({ axis, mode, parentDirection: data.parentDirection, size: data.size, page: !data.drawn && !data.count }),
     });
     // What the mode is read from, so the helper reads it too.
     collecting?.push("flex-grow", "align-self");
@@ -1541,7 +1550,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     for (const each of [...controls]) {
       each.update();
       each.element?.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
-      if (each.element) showMixed(each.element, each.props.some((prop) => data.mixed?.includes(prop)));
+      // A control with no values of its own (a wrapper, like a four-way's) leaves its fields' Mixed alone.
+      if (each.element && each.props.length) showMixed(each.element, each.props.some((prop) => data.mixed?.includes(prop)));
     }
     drawPalette();
     for (const each of sections) {

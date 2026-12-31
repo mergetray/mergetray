@@ -351,6 +351,32 @@ fn save_back_picks_up_an_agents_edit() {
 }
 
 #[test]
+fn a_sketch_that_cant_be_read_doesnt_hold_up_the_others_and_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stuck, stuck_root) = next_app(&h, &fixture, "Stuck");
+    let _stuck_sketch = new_sketch(&h, stuck, "Stuck ideas");
+    let unreadable = stuck_root.join(".mergetray/drafts/stuck-ideas/locked.md");
+    std::fs::write(&unreadable, "no\n").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    std::fs::write(root.join(".mergetray/drafts/ideas/notes.md"), "hi\n").unwrap();
+
+    // The unreadable one is skipped, whichever comes first; the other is saved,
+    // and the runner hears which one couldn't be.
+    let saved = h.core.save_sketches_back();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let message = saved.unwrap_err().to_string();
+    assert!(message.contains("“Stuck ideas”"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(home(&h, &fixture, id).join("notes.md")).unwrap(),
+        "hi\n"
+    );
+}
+
+#[test]
 fn retiring_saves_sketches_first_and_a_failed_save_stops_it() {
     let h = harness();
     let fixture = h.register_clone("site");
@@ -559,7 +585,9 @@ fn save_back_never_reads_through_a_symlinked_folder() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::remove_dir_all(root.join(".mergetray/drafts/ideas")).unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join(".mergetray/drafts/ideas")).unwrap();
-    assert_eq!(h.core.save_sketches_back().unwrap(), 0);
+    // Not saved, and the runner hears why.
+    let message = h.core.save_sketches_back().unwrap_err().to_string();
+    assert!(message.contains("symlink"), "{message}");
     assert!(saved.join("board.json").is_file());
     // Retiring stops, saying why, rather than saving the empty folder home.
     let message = h
@@ -602,4 +630,52 @@ fn save_back_lists_the_drafts_an_editor_added_or_took_out() {
     std::fs::remove_file(root.join(".mergetray/drafts/index.ts")).unwrap();
     assert_eq!(h.core.save_sketches_back().unwrap(), 0);
     assert!(index().contains("./ideas/n90.draft\""), "{}", index());
+}
+
+#[test]
+fn a_draft_an_editor_adds_without_a_place_is_still_listed_for_the_route() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let (_, created) = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    let folder = root.join(".mergetray/drafts/ideas");
+    // Stamped, but board.json doesn't place it: the board the core reads puts it at 0, 0.
+    let draft = std::fs::read_to_string(folder.join(format!("{}.draft.tsx", created[0])))
+        .unwrap()
+        .replace(&format!("\"{}\"", created[0]), "\"n91\"");
+    std::fs::write(folder.join("n91.draft.tsx"), draft).unwrap();
+    assert_eq!(h.core.save_sketches_back().unwrap(), 1);
+    let board = h.core.sketch_board(stream, id).unwrap();
+    assert!(board.drafts.iter().any(|draft| draft.id == "n91"));
+    let index = std::fs::read_to_string(root.join(".mergetray/drafts/index.ts")).unwrap();
+    assert!(index.contains("./ideas/n91.draft\""), "{index}");
+    // And the route places what the index lists that the board doesn't.
+    let route =
+        std::fs::read_to_string(root.join("src/app/mergetray/drafts/[[...entry]]/page.tsx"))
+            .unwrap();
+    assert!(route.contains("x: 0, y: 0"), "{route}");
+}
+
+#[test]
+fn a_sketch_whose_folder_is_gone_isnt_listed_as_open_and_opening_restores_it() {
+    let h = harness();
+    let fixture = h.register_clone("site");
+    let (stream, root) = next_app(&h, &fixture, "Pricing");
+    let id = new_sketch(&h, stream, "Ideas");
+    let _made = edit_draft(&h, stream, id, vec![frame("Card", 0, 0)]).unwrap();
+    // As when the worktree was retired and made again: tracked files back, the sketch's not.
+    std::fs::remove_dir_all(root.join(".mergetray/drafts/ideas")).unwrap();
+    assert_eq!(h.core.sketches(stream).unwrap()[0].open_in_stream_id, None);
+    let _opened = h
+        .dispatch(Action::OpenSketch {
+            stream_id: stream,
+            sketch_id: id,
+        })
+        .unwrap();
+    assert!(root.join(".mergetray/drafts/ideas/board.json").is_file());
+    assert_eq!(
+        h.core.sketches(stream).unwrap()[0].open_in_stream_id,
+        Some(stream)
+    );
 }

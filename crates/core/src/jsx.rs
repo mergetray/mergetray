@@ -107,6 +107,40 @@ fn string_end(source: &str, at: usize) -> Option<usize> {
     None
 }
 
+/// Whether a `/` after `before` (the last letter that isn't space) starts a
+/// regular expression rather than a division: not after a value.
+const fn regex_may_follow(before: u8) -> bool {
+    !(before.is_ascii_alphanumeric() || matches!(before, b')' | b']' | b'_' | b'$' | b'"'))
+}
+
+/// Just past the regular expression starting at `at`, its flags included.
+/// `None` when it doesn't end on its line: then it wasn't one.
+fn regex_end(source: &str, at: usize) -> Option<usize> {
+    let mut next = at + 1;
+    let mut in_class = false;
+    loop {
+        match byte(source, next) {
+            0 | b'\n' => return None,
+            b'\\' => next += 2,
+            b'[' => {
+                in_class = true;
+                next += 1;
+            }
+            b']' => {
+                in_class = false;
+                next += 1;
+            }
+            b'/' if !in_class => break,
+            _ => next += 1,
+        }
+    }
+    next += 1;
+    while byte(source, next).is_ascii_alphabetic() {
+        next += 1;
+    }
+    Some(next)
+}
+
 /// Whether a `<` after `before` starts JSX rather than a comparison.
 const fn jsx_may_follow(before: u8) -> bool {
     matches!(
@@ -131,6 +165,13 @@ pub(crate) fn expression_end(source: &str, at: usize) -> Option<usize> {
             b'/' if starts(source, next, "//") || starts(source, next, "/*") => {
                 next = skip_space(source, next);
                 continue;
+            }
+            b'/' if regex_may_follow(before) => {
+                if let Some(end) = regex_end(source, next) {
+                    next = end;
+                    before = b'"';
+                    continue;
+                }
             }
             b'{' | b'(' | b'[' => depth += 1,
             b'}' | b')' | b']' => {
@@ -326,15 +367,28 @@ pub(crate) fn parse_element(source: &str, at: usize) -> Result<Element, String> 
 /// The element a component returns: the first after a `return`.
 pub(crate) fn root(source: &str) -> Option<Element> {
     let mut next = 0;
+    let mut before = 0_u8;
     while next < source.len() {
         let letter = byte(source, next);
         if matches!(letter, b'"' | b'\'' | b'`') {
             next = string_end(source, next)?;
+            before = b'"';
             continue;
         }
         if starts(source, next, "//") || starts(source, next, "/*") {
             next = skip_space(source, next);
             continue;
+        }
+        if letter == b'/'
+            && regex_may_follow(before)
+            && let Some(end) = regex_end(source, next)
+        {
+            next = end;
+            before = b'"';
+            continue;
+        }
+        if !letter.is_ascii_whitespace() {
+            before = letter;
         }
         let boundary = next == 0 || !is_name(byte(source, next.saturating_sub(1)));
         if boundary && starts(source, next, "return") && !is_name(byte(source, next + 6)) {
@@ -419,11 +473,11 @@ fn string_literal(literal: &str) -> Option<String> {
     let mut value = String::new();
     while let Some(letter) = letters.next() {
         match letter {
-            '\\' => match letters.next()? {
-                'n' => value.push('\n'),
-                't' => value.push('\t'),
-                other => value.push(other),
-            },
+            '\\' => {
+                if let Some(escaped) = escape(&mut letters)? {
+                    value.push(escaped);
+                }
+            }
             // Its closing quote has to be the last thing.
             _ if letter == quote => return letters.as_str().is_empty().then_some(value),
             '$' if quote == '`' && letters.as_str().starts_with('{') => return None,
@@ -431,6 +485,79 @@ fn string_literal(literal: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The letter an escape after a `\\` stands for, `None` for a line continuation.
+/// The outer `None` is an escape JavaScript wouldn't take (or a legacy octal one).
+#[expect(
+    clippy::option_option,
+    reason = "Refused, or read as nothing: two different answers."
+)]
+fn escape(letters: &mut std::str::Chars<'_>) -> Option<Option<char>> {
+    let letter = match letters.next()? {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'v' => '\u{b}',
+        '0' if !letters
+            .as_str()
+            .starts_with(|next: char| next.is_ascii_digit()) =>
+        {
+            '\0'
+        }
+        '1'..='9' | '0' => return None,
+        'x' => char::from_u32(hex(letters, 2)?)?,
+        'u' => return unicode_escape(letters).map(Some),
+        '\r' => {
+            if letters.as_str().starts_with('\n') {
+                let _newline = letters.next();
+            }
+            return Some(None);
+        }
+        '\n' | '\u{2028}' | '\u{2029}' => return Some(None),
+        other => other,
+    };
+    Some(Some(letter))
+}
+
+/// After a `\\u`: `{…}` or four digits, a surrogate pair read as one letter.
+fn unicode_escape(letters: &mut std::str::Chars<'_>) -> Option<char> {
+    if letters.as_str().starts_with('{') {
+        let _brace = letters.next();
+        let digits = letters.as_str().find('}')?;
+        let code = letters.as_str().get(..digits)?;
+        if code.is_empty() || !code.chars().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u32::from_str_radix(code, 16).ok()?;
+        let _closing = letters.nth(digits)?;
+        return char::from_u32(value);
+    }
+    let unit = hex(letters, 4)?;
+    if !(0xD800..0xDC00).contains(&unit) {
+        return char::from_u32(unit);
+    }
+    let rest = letters.as_str().strip_prefix("\\u")?;
+    let mut after = rest.chars();
+    let low = hex(&mut after, 4)?;
+    if !(0xDC00..0xE000).contains(&low) {
+        return None;
+    }
+    *letters = after;
+    char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+}
+
+/// `count` hex digits, taken from `letters`.
+fn hex(letters: &mut std::str::Chars<'_>, count: usize) -> Option<u32> {
+    let digits = letters.as_str().get(..count)?;
+    if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    let _last = letters.nth(count.checked_sub(1)?)?;
+    Some(value)
 }
 
 /// What a JSX text shows: lines trimmed, blank ones dropped, joined by spaces.
@@ -537,10 +664,15 @@ pub(crate) fn indent_at(source: &str, at: usize) -> String {
 
 /// An element's text moved from `from` indentation to `to`.
 pub(crate) fn reindent(text: &str, from: &str, to: &str) -> String {
+    // A line that starts inside a literal is its text, not indentation.
+    let literals = literals(text);
+    let mut at = 0;
     text.split('\n')
         .enumerate()
         .map(|(index, line)| {
-            if index == 0 {
+            let start = at;
+            at += line.len() + 1;
+            if index == 0 || literals.iter().any(|literal| literal.contains(&start)) {
                 line.to_owned()
             } else if line.trim().is_empty() {
                 String::new()
@@ -553,6 +685,91 @@ pub(crate) fn reindent(text: &str, from: &str, to: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Where the string and template literals are in an element's text, past their opening quote.
+fn literals(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    if let Some(element) = text.find('<').and_then(|at| parse_element(text, at).ok()) {
+        element_literals(text, &element, &mut found);
+    }
+    found
+}
+
+fn element_literals(source: &str, element: &Element, found: &mut Vec<Range<usize>>) {
+    for attr in &element.attrs {
+        match &attr.value {
+            Some(Value::Text { inner, .. }) => found.push(inner.clone()),
+            Some(Value::Expression(range)) => expression_literals(source, range.clone(), found),
+            None => {}
+        }
+    }
+    for child in &element.children {
+        match child {
+            Child::Element(child) => element_literals(source, child, found),
+            Child::Expression(range) => expression_literals(source, range.clone(), found),
+            Child::Text(_) => {}
+        }
+    }
+}
+
+/// The literals in an expression, read the way `expression_end` reads it.
+fn expression_literals(source: &str, range: Range<usize>, found: &mut Vec<Range<usize>>) {
+    let mut next = range.start;
+    let mut before = 0_u8;
+    while next < range.end {
+        let letter = byte(source, next);
+        match letter {
+            b'"' | b'\'' | b'`' => {
+                let Some(end) = string_end(source, next) else {
+                    return;
+                };
+                found.push(next + 1..end);
+                next = end;
+                before = b'"';
+                continue;
+            }
+            b'/' if starts(source, next, "//") || starts(source, next, "/*") => {
+                next = skip_space(source, next);
+                continue;
+            }
+            b'/' if regex_may_follow(before) => {
+                if let Some(end) = regex_end(source, next) {
+                    next = end;
+                    before = b'"';
+                    continue;
+                }
+            }
+            b'<' if jsx_may_follow(before)
+                && (byte(source, next + 1).is_ascii_alphabetic()
+                    || byte(source, next + 1) == b'>') =>
+            {
+                let Ok(element) = parse_element(source, next) else {
+                    return;
+                };
+                element_literals(source, &element, found);
+                next = element.end;
+                before = b')';
+                continue;
+            }
+            _ => {}
+        }
+        if !letter.is_ascii_whitespace() {
+            before = letter;
+        }
+        if letter.is_ascii_alphanumeric() {
+            let word_end = source
+                .get(next..)
+                .and_then(|rest| rest.find(|c: char| !c.is_ascii_alphanumeric()))
+                .map_or(source.len(), |end| next + end);
+            if source.get(next..word_end) == Some("return") {
+                before = 0;
+            }
+            next = word_end;
+            continue;
+        }
+        next += 1;
+    }
 }
 
 /// The range to remove for an element on its own line: the line itself.
@@ -724,6 +941,61 @@ mod tests {
                 &|_| false
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn regular_expressions_are_skipped_like_strings() {
+        let source = "const pattern = /'/;\nexport default function Draft() { return <div />; }\n";
+        assert_eq!(
+            root(source).map(|element| element.name),
+            Some("div".to_owned())
+        );
+        // A slash in a class, an escaped one, and flags.
+        let source = "const a = /[/'\"]\\/`/gi;\nconst half = 4 / 2; const b = '/';\nexport default function D() { return <p />; }\n";
+        assert_eq!(
+            root(source).map(|element| element.name),
+            Some("p".to_owned())
+        );
+        // Inside an expression too.
+        let source = "<p title={/'/.test(x) ? \"a\" : \"b\"}>{n / 2}</p>";
+        assert!(parse_element(source, 0).is_ok());
+    }
+
+    #[test]
+    fn decodes_escapes_to_their_values() {
+        assert_eq!(string_literal("'\\u0041\\r\\x42'").as_deref(), Some("A\rB"));
+        assert_eq!(
+            string_literal("`\\u{1F600}\\0\\b\\f\\v`").as_deref(),
+            Some("\u{1F600}\0\u{8}\u{c}\u{b}")
+        );
+        assert_eq!(
+            string_literal("'\\uD83D\\uDE00'").as_deref(),
+            Some("\u{1F600}")
+        );
+        assert_eq!(string_literal("'one \\\ntwo'").as_deref(), Some("one two"));
+        for code in [
+            "'\\x4'",
+            "'\\u00G1'",
+            "'\\uD83D'",
+            "'\\u{110000}'",
+            "'\\07'",
+        ] {
+            assert_eq!(string_literal(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn reindents_around_template_literals() {
+        let moved = "<p title={`a\n   b`}>\n    {`hello\n     world\n\n  !`}\n  </p>";
+        assert_eq!(
+            reindent(moved, "  ", "      "),
+            "<p title={`a\n   b`}>\n        {`hello\n     world\n\n  !`}\n      </p>"
+        );
+        let nested = "<a>\n    {on && <b>{`x\n  y`}</b>}\n  </a>";
+        assert_eq!(
+            reindent(nested, "  ", ""),
+            "<a>\n  {on && <b>{`x\n  y`}</b>}\n</a>"
         );
     }
 

@@ -409,9 +409,13 @@
     setNote("");
     frame.src = target.href;
   }
+  // The layers selected, as the canvas has them: what the inspector's next edit may change.
+  window.mergetraySketchSelection = () => [...selected];
   addEventListener("message", ({ source, data }) => {
     if (source !== frame.contentWindow || data?.board !== true || data.key !== KEY) return;
-    if (data.type === "step") return takeStep(data.changes ?? []);
+    // The helper shares the board's page with its scripts: only what the inspector
+    // asked for, on the layers selected then, is written (canvas.html checks it).
+    if (data.type === "step") return takeStep(window.mergetrayCanvas?.checkStep?.(data.edit, data.changes ?? []) ?? []);
     if (data.type === "board-selected") {
       // A layer we selected that the page hasn't rendered yet stays selected.
       if (!data.node && selected.length && pendingOf(selected[0])) return;
@@ -496,8 +500,16 @@
     clearTimeout(backgroundTimer);
     if (backgroundWaiting === null) return null;
     const chosen = backgroundWaiting;
+    const at = opening;
     const written = await write([{ type: "set_background", color: chosen || null }]);
-    if (backgroundWaiting === chosen) backgroundWaiting = null;
+    if (backgroundWaiting === chosen) {
+      backgroundWaiting = null;
+      // Not saved: the board shows the color it has again.
+      if (written === null && at === opening) {
+        showBackground(board?.background ?? null);
+        drawActions();
+      }
+    }
     return written;
   }
   /**
@@ -511,9 +523,31 @@
     backgroundWaiting = null;
     return Promise.all(written);
   }
+  // Where a layer on the board was last asked to go, until that write is answered: a nudge
+  // or drag made meanwhile starts from there, not from the board the core last sent.
+  const placedAt = new Map(); // `${sketch} ${layer}` -> { x, y }
+  /** A layer on the board's place, counting a move still being written. */
+  function placedDraft(id) {
+    return placedAt.get(`${openId} ${id}`) ?? board?.drafts.find((each) => each.id === id);
+  }
   /** One gesture's ops, written by the core; the page catches up on its own. */
   async function write(ops, { standIns = [] } = {}) {
     if (!ops.length || !openId) return null;
+    const placing = ops
+      .filter((op) => op.type === "place")
+      .map((op) => {
+        const key = `${openId} ${op.node}`;
+        const mark = { x: op.x, y: op.y };
+        placedAt.set(key, mark);
+        return [key, mark];
+      });
+    try {
+      return await writeNow(ops, standIns);
+    } finally {
+      for (const [key, mark] of placing) if (placedAt.get(key) === mark) placedAt.delete(key);
+    }
+  }
+  async function writeNow(ops, standIns) {
     error = "";
     // Said before the write: the dev server can render it before the app answers,
     // and the preview has to stay until that render, not come off at the answer.
@@ -541,7 +575,8 @@
       return created;
     } catch (caught) {
       // Back as it was: the previews and stand-ins go, and why it didn't work shows.
-      toPage({ type: "board-clear" });
+      // `failed`: what the inspector put on the page (text too) comes off as well.
+      toPage({ type: "board-clear", failed: true });
       if (standIns.length) {
         toPage({ type: "board-standin-drop", keys: standIns });
         pending = pending.filter((one) => !standIns.includes(one.key));
@@ -566,8 +601,12 @@
   }
   async function stepSketch(way) {
     if (!openId) return;
-    toPage({ type: "board-settle" });
     const at = opening;
+    // A change still resting (a nudge, the inspector's, the board's color) is the latest
+    // one: written first, so undo takes back that and not the gesture before it.
+    await flushResting();
+    if (at !== opening || !openId) return;
+    toPage({ type: "board-settle" });
     try {
       const outcome = await ask({ ask: "undo", sketchId: openId, redo: way === "redo" });
       if (at === opening) setBoard(outcome.board);
@@ -1171,7 +1210,7 @@
       const item = byId(id);
       if (!item || (!dx && !dy)) continue;
       if (!item.parent) {
-        const draft = board.drafts.find((each) => each.id === id);
+        const draft = placedDraft(id);
         ops.push({ type: "place", node: id, x: Math.round((draft?.x ?? 0) + dx), y: Math.round((draft?.y ?? 0) + dy) });
       } else if (boxes[item.parent]) {
         const at = B.clampInto(boxes[id], boxes[item.parent]);
@@ -1764,7 +1803,7 @@
             const box = final.boxes[item.id];
             settle(item.id, box);
             if (!item.parent) {
-              const draft = board.drafts.find((each) => each.id === item.id);
+              const draft = placedDraft(item.id);
               const dx = box.x - startBoxes[item.id].x;
               const dy = box.y - startBoxes[item.id].y;
               if (dx || dy) ops.push({ type: "place", node: item.id, x: Math.round((draft?.x ?? 0) + dx), y: Math.round((draft?.y ?? 0) + dy) });
@@ -1892,12 +1931,23 @@
           const box = final[item.id];
           const was = starts[index];
           const add = [];
-          if (across) add.push(`w-[${Math.round(box.w)}px]`);
-          if (down && item.kind !== "text") add.push(`h-[${Math.round(box.h)}px]`);
-          if (add.length) ops.push({ type: "set_classes", node: item.id, add, remove: [] });
+          const remove = [];
+          const parent = item.parent ? byId(item.parent) : null;
+          const direction = parent ? directionOf(parent) : null;
+          // As for one layer: in an auto layout frame, a dragged size is Fixed.
+          const fixed = (axis) => direction && remove.push(...B.sizeModeClasses(item.classes, axis, "fixed", direction).remove);
+          if (across) {
+            add.push(`w-[${Math.round(box.w)}px]`);
+            fixed("width");
+          }
+          if (down && item.kind !== "text") {
+            add.push(`h-[${Math.round(box.h)}px]`);
+            fixed("height");
+          }
+          if (add.length) ops.push({ type: "set_classes", node: item.id, add, remove });
           if (box.x === was.x && box.y === was.y) return;
           if (!item.parent) {
-            const draft = board.drafts.find((each) => each.id === item.id);
+            const draft = placedDraft(item.id);
             ops.push({ type: "place", node: item.id, x: Math.round((draft?.x ?? 0) + box.x - was.x), y: Math.round((draft?.y ?? 0) + box.y - was.y) });
           } else if (boxes[item.parent] && !directionOf(byId(item.parent))) {
             const at = B.clampInto(box, boxes[item.parent]);
@@ -1978,7 +2028,7 @@
         const ops = [{ type: "set_classes", node: item.id, add, remove }];
         if (box.x !== from.x || box.y !== from.y) {
           if (!item.parent) {
-            const draft = board.drafts.find((each) => each.id === item.id);
+            const draft = placedDraft(item.id);
             ops.push({ type: "place", node: item.id, x: Math.round((draft?.x ?? 0) + box.x - from.x), y: Math.round((draft?.y ?? 0) + box.y - from.y) });
           } else if (boxes[item.parent]) {
             const at = B.clampInto(box, boxes[item.parent]);

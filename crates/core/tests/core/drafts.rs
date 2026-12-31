@@ -14,7 +14,10 @@ struct Drawn {
 }
 
 fn drawn() -> Drawn {
-    let h = harness();
+    drawn_in(harness())
+}
+
+fn drawn_in(h: Harness) -> Drawn {
     let fixture = h.register_clone("site");
     let (stream, root) = next_app(&h, &fixture, "Pricing");
     let sketch = new_sketch(&h, stream, "Ideas");
@@ -765,6 +768,152 @@ fn a_nested_frame_keeps_its_place_as_the_instances_classes() {
     );
 }
 
+/// A free frame inside a free frame: the inner one is placed with `absolute`, and holds a layer.
+fn nested_free_frame(d: &Drawn) {
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _made = d
+        .edit(vec![DraftOp::Insert {
+            parent: "n1".to_owned(),
+            index: None,
+            kind: DraftKind::Frame,
+            name: "Badge".to_owned(),
+            classes: vec!["w-[80px]".to_owned(), "h-[40px]".to_owned()],
+            text: None,
+            x: Some(8),
+            y: Some(8),
+        }])
+        .unwrap();
+    let _made = d.edit(vec![text("n2", "Label", 4, 4, "New")]).unwrap();
+    library(d);
+}
+
+#[test]
+fn a_converted_free_frame_still_holds_its_layers() {
+    let d = drawn();
+    nested_free_frame(&d);
+    let _converted = convert(&d, "n2", Vec::new()).unwrap();
+    let component =
+        std::fs::read_to_string(d.root.join("src/components/ui/pricing-card.tsx")).unwrap();
+    // `cn` lets the instance's `absolute` win over the component's own `relative`.
+    assert!(
+        component.contains(
+            r#"<div className={cn("relative w-[80px] h-[40px]", className)} {...props}>"#
+        ),
+        "{component}"
+    );
+    assert!(
+        component.contains(r#"<p className="absolute left-[4px] top-[4px] text-[16px]">New</p>"#),
+        "{component}"
+    );
+}
+
+#[test]
+fn without_cn_a_converted_free_frame_is_relative_unless_placed() {
+    let d = drawn();
+    nested_free_frame(&d);
+    std::fs::remove_file(d.root.join("src/lib/utils.ts")).unwrap();
+    let _converted = convert(&d, "n2", Vec::new()).unwrap();
+    let component =
+        std::fs::read_to_string(d.root.join("src/components/ui/pricing-card.tsx")).unwrap();
+    // Tailwind writes `.relative` after `.absolute`, so both classes would lose the placement.
+    assert!(
+        component.contains(r#"<div className={["w-[80px] h-[40px]", /(^|\s)(absolute|fixed|sticky)(\s|$)/.test(className ?? "") ? "" : "relative", className].filter(Boolean).join(" ")} {...props}>"#),
+        "{component}"
+    );
+}
+
+#[test]
+fn a_conversion_whose_agent_cant_start_keeps_the_sketchs_undo() {
+    // The default agent isn't installed: the design agent can't start, so the conversion is taken back.
+    let d = drawn_in(harness_with_tools(|tools| tools.pi = None));
+    let _set =
+        d.h.dispatch(Action::SetAgentPreference {
+            preference: mergetray_core::settings::AgentPreference::DefaultAgent {
+                provider: mergetray_core::sessions::SessionProvider::Pi,
+            },
+        })
+        .unwrap();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _made = d.edit(vec![text("n1", "Title", 16, 12, "Pro")]).unwrap();
+    library(&d);
+    let drawn = d.read("n1");
+    let _refused = convert(&d, "n1", Vec::new()).unwrap_err();
+    assert!(!d.root.join("src/components/ui/pricing-card.tsx").exists());
+    assert_eq!(d.read("n1"), drawn);
+    // What was drawn before can still be undone.
+    let _undone =
+        d.h.dispatch(Action::UndoDraft {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+            redo: false,
+        })
+        .unwrap();
+    assert!(!d.read("n1").contains("Title"), "{}", d.read("n1"));
+}
+
+#[test]
+fn a_converted_sketch_opens_only_where_its_component_is() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _made = d.edit(vec![frame("Badge", 400, 0)]).unwrap();
+    library(&d);
+    let _converted = convert(&d, "n1", Vec::new()).unwrap();
+    // Another stream's worktree doesn't have the uncommitted component.
+    let (other, other_root) = next_app(&d.h, &d.fixture, "Elsewhere");
+    let open = || {
+        d.h.dispatch(Action::OpenSketch {
+            stream_id: other,
+            sketch_id: d.sketch,
+        })
+    };
+    let message = open().unwrap_err().to_string();
+    assert!(
+        message.contains("src/components/ui/pricing-card"),
+        "{message}"
+    );
+    // Nothing moved: it's still open, and whole, where it was.
+    assert!(d.file("n1").is_file());
+    assert!(!other_root.join(".mergetray/drafts/ideas").exists());
+    // Once that stream has the component, it opens there.
+    std::fs::create_dir_all(other_root.join("src/components/ui")).unwrap();
+    let _copied = std::fs::copy(
+        d.root.join("src/components/ui/pricing-card.tsx"),
+        other_root.join("src/components/ui/pricing-card.tsx"),
+    )
+    .unwrap();
+    let _opened = open().unwrap();
+    assert!(
+        other_root
+            .join(".mergetray/drafts/ideas/n1.draft.tsx")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_converted_sketch_reopened_in_a_remade_worktree_needs_its_component() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _made = d.edit(vec![frame("Badge", 400, 0)]).unwrap();
+    library(&d);
+    let _converted = convert(&d, "n1", Vec::new()).unwrap();
+    let _saved = d.h.core.save_sketches_back().unwrap();
+    // The worktree made again has neither the sketch's copy nor the uncommitted component.
+    std::fs::remove_dir_all(d.root.join(".mergetray/drafts/ideas")).unwrap();
+    std::fs::remove_file(d.root.join("src/components/ui/pricing-card.tsx")).unwrap();
+    let message =
+        d.h.dispatch(Action::OpenSketch {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("src/components/ui/pricing-card"),
+        "{message}"
+    );
+    assert!(!d.root.join(".mergetray/drafts/ideas").exists());
+}
+
 #[test]
 fn converting_needs_a_design_system_and_a_frame() {
     let d = drawn();
@@ -840,7 +989,8 @@ fn reserved_words_arent_prop_names() {
     let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
     let _made = d.edit(vec![text("n1", "Title", 0, 0, "Hi")]).unwrap();
     library(&d);
-    for word in ["default", "class", "for", "new", "function"] {
+    // `cn` is the class helper the component imports.
+    for word in ["default", "class", "for", "new", "function", "cn"] {
         let message = convert(
             &d,
             "n1",
@@ -1326,6 +1476,45 @@ fn moved(node: &str, parent: Option<&str>, x: i32, y: i32) -> DraftOp {
 }
 
 #[test]
+fn an_instance_isnt_moved_where_its_name_is_another_component() {
+    let d = drawn();
+    let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
+    let _made = d.edit(vec![frame("Other", 400, 0)]).unwrap();
+    let _import = holding_an_instance(&d);
+    // The other frame's draft has a PricingCard of its own, from another folder.
+    let other = format!(
+        "import {{ PricingCard }} from \"../../../src/components/b/pricing-card\";\n\n{}",
+        d.read("n2")
+    );
+    std::fs::write(d.file("n2"), &other).unwrap();
+    let held = d.read("n1");
+    let message = d
+        .edit(vec![moved("n9", Some("n2"), 10, 10)])
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("PricingCard"), "{message}");
+    // Nothing changed.
+    assert_eq!(d.read("n1"), held);
+    assert_eq!(d.read("n2"), other);
+    // The same module written with other quotes is the same component.
+    std::fs::write(
+        d.file("n2"),
+        other.replace(
+            "\"../../../src/components/b/pricing-card\"",
+            "'../../../src/components/ui/pricing-card'",
+        ),
+    )
+    .unwrap();
+    let _moved = d.edit(vec![moved("n9", Some("n2"), 10, 10)]).unwrap();
+    assert_eq!(
+        d.read("n2").matches("import { PricingCard }").count(),
+        1,
+        "{}",
+        d.read("n2")
+    );
+}
+
+#[test]
 fn an_instance_moved_to_another_draft_takes_its_import() {
     let d = drawn();
     let _made = d
@@ -1419,9 +1608,10 @@ fn pasted_attribute_text_stays_inside_its_attribute() {
     let source = r#"<div className="w-4&quot; title={globalThis.probe()} lang=&quot;x" data-mt-node="n9" data-mt-name="Box&quot; title={globalThis.probe()} lang=&quot; 2" data-mt-kind="frame" />"#;
     let created = d.edit(vec![paste(None, None, 0, 0, source)]).unwrap();
     let written = d.read(&created[0]);
-    // Still the three attributes it came with, and no others.
+    // Still the three attributes it came with, and no others: the class text
+    // has a double quote, so it's written between single ones.
     assert!(
-        written.contains(r#"className="w-4&quot; title={globalThis.probe()} lang=&quot;x""#),
+        written.contains(r#"className='w-4" title={globalThis.probe()} lang="x'"#),
         "{written}"
     );
     let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
