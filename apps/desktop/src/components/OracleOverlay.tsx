@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -26,6 +27,7 @@ import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
+import { onAskDingus } from "../lib/askDingus";
 import { isContentEditableTarget, openDialog } from "../lib/keyboardTargets";
 import { bubbleLanding, createChatMotion, handOff, type ChatMotion } from "../lib/chatMotion";
 import { promptText } from "../lib/pendingMessages";
@@ -59,6 +61,7 @@ import {
   type Size,
 } from "../lib/oraclePosition";
 import { MAX_SIDEBAR_WIDTH } from "../lib/sidebarWidth";
+import { withStreamMention, type StreamMention } from "../lib/streamMention";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
@@ -91,7 +94,7 @@ import { LiveWords, SessionView } from "./SessionView";
 import { SidebarResizer } from "./SidebarResizer";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
-import { useSessionDraft, type SessionChoice } from "./useSessionDraft";
+import { updateSessionDraft, useSessionDraft, type SessionChoice } from "./useSessionDraft";
 
 const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
@@ -235,6 +238,11 @@ function startsChatDrag({ target, currentTarget, nativeEvent }: MouseEvent<HTMLE
 }
 
 type FlyoutTab = "chat" | "memory";
+/** A stream someone asked Dingus about, numbered so asking again about the same one counts. */
+interface AskedAbout {
+  stream: StreamMention;
+  count: number;
+}
 type OracleFabStatus = "idle" | "working" | "waiting" | "unread";
 
 function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
@@ -283,6 +291,8 @@ export function OracleOverlay({
 
   // ⌘D hides Dingus altogether, across restarts.
   const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
+  /** The last stream someone asked him about, for his chat to put in its composer. */
+  const [asked, setAsked] = useState<AskedAbout | null>(null);
   // Hidden with ⌘D: the next time his chat opens, it's a new one.
   const [startNew, setStartNew] = useState(false);
   const [savedDock] = useState(loadDock);
@@ -385,6 +395,8 @@ export function OracleOverlay({
   /** The chat is gone: Dingus floats, back where he was. */
   const finishClose = () => {
     glideFabTo(fabPos);
+    // Done with: opening the chat again doesn't ask again.
+    setAsked(null);
     setOpen(false);
     setExpanded(false);
   };
@@ -516,6 +528,20 @@ export function OracleOverlay({
     setHidden(false);
     openFlyout();
   };
+
+  // "Ask Dingus" about a stream: bring him back if he's hidden, and open or focus his chat.
+  const askAbout = useEffectEvent((stream: StreamMention) => {
+    if (hidden) showDingus();
+    else if (!shown) openFlyout();
+    setAsked((last) => ({ stream, count: (last?.count ?? 0) + 1 }));
+  });
+  useEffect(
+    () =>
+      onAskDingus((stream) => {
+        askAbout(stream);
+      }),
+    [],
+  );
 
   // Poof the button in when ⌘D brings it back, but not when the app starts.
   useLayoutEffect(() => {
@@ -789,6 +815,7 @@ export function OracleOverlay({
           elementRef={flyoutRef}
           contentRef={contentRef}
           startNew={startNew}
+          asked={asked}
           onStartedNew={() => {
             setStartNew(false);
           }}
@@ -902,10 +929,13 @@ function OracleFlyout({
   chatDrag,
   onClose,
   startNew,
+  asked,
   onStartedNew,
 }: {
   /** Open on a new chat rather than the latest (he was hidden with ⌘D and brought back). */
   startNew: boolean;
+  /** A stream to put in the composer as a chip, once per ask. */
+  asked: AskedAbout | null;
   onStartedNew: () => void;
   elementRef: RefObject<HTMLElement | null>;
   /** The chat, which can be shorter than the flyout's box. */
@@ -1046,6 +1076,40 @@ function OracleFlyout({
         ? (latestSession?.session ?? null)
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
           (sent !== undefined ? null : (latestSession?.session ?? null)));
+
+  // Asked about a stream: back to the chat, with the stream as a chip in the composer showing and
+  // the cursor after it.
+  const focusComposer = useRef(false);
+  const askedCount = asked?.count ?? 0;
+  const askedStream = asked?.stream;
+  const [shownAsk, setShownAsk] = useState(askedCount);
+  if (askedCount !== shownAsk) {
+    setShownAsk(askedCount);
+    if (askedCount > 0 && tab !== "chat") showTab("chat");
+  }
+  const putAsked = useEffectEvent((stream: StreamMention) => {
+    updateSessionDraft(activeSession?.id ?? ORACLE_NEW_CHAT_DRAFT_KEY, (current) => ({
+      ...current,
+      draft: withStreamMention(current.draft, stream),
+    }));
+    focusComposer.current = true;
+  });
+  useEffect(() => {
+    if (askedStream !== undefined) putAsked(askedStream);
+  }, [askedCount, askedStream]);
+  // Once the composer is there: the chat may still be starting, or coming back from Memory.
+  const activeSessionKey = activeSession?.id ?? null;
+  useEffect(() => {
+    if (!focusComposer.current || tab !== "chat") return;
+    const field = flyoutRef.current?.querySelector<HTMLTextAreaElement>(
+      ".oracle-flyout-body textarea:not([disabled])",
+    );
+    if (field == null) return;
+    focusComposer.current = false;
+    field.focus();
+    // The chips come before the text, so its start is just after them.
+    field.setSelectionRange(0, 0);
+  }, [askedCount, tab, loading, detail, activeSessionKey, flyoutRef]);
 
   // Voice talks in whichever conversation shows, and shows the one it starts.
   const voice = useOracleVoice();
@@ -1223,6 +1287,8 @@ function OracleFlyout({
         ref={contentRef}
         className="oracle-flyout-content"
         data-voice={voiceOn && tab === "chat" ? "" : undefined}
+        // Files dropped anywhere on the chat go to its composer, or to the voice bar in its place.
+        data-file-drop={voiceOn || tab !== "chat" ? undefined : ""}
       >
         <div className="oracle-flyout-body">
           {error !== null && (
