@@ -293,7 +293,7 @@ function mockDingusPrompt(): DingusPrompt {
     text: `Open streams at session start (call list_streams for live details):\n${streams
       .filter((s) => s.origin !== "oracle")
       .slice(0, 25)
-      .map((s) => `- "${s.title}"`)
+      .map((s) => `- [${s.title.replace(/[\\[\]]/g, "\\$&")}](mergetray://stream/${s.id})`)
       .join(
         "\n",
       )}\n\nWorkspace: ~/.mergetray/dev/oracle (persistent Oracle scratch folder, no git repository).`,
@@ -1798,6 +1798,23 @@ function runTurn(m: MockSession, text: string) {
           finishTurn(m, turnId, "The image sits above the work.");
         }, 1500);
       }, 1500);
+      return;
+    }
+    if (text === "streams") {
+      // Cites streams the way Dingus is told to, so their cards show.
+      const cited = streams.filter((s) => s.origin !== "oracle").slice(0, 3);
+      const link = (s: Stream) => `[${s.title}](mergetray://stream/${s.id})`;
+      const [first] = cited;
+      finishTurn(
+        m,
+        turnId,
+        [
+          first === undefined ? "No streams yet." : `Start with ${link(first)}; it's closest.`,
+          "",
+          ...cited.map((s) => `- ${link(s)}`),
+          `- [An old one](mergetray://stream/${crypto.randomUUID()})`,
+        ].join("\n"),
+      );
       return;
     }
     if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {

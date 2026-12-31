@@ -1213,3 +1213,28 @@ fn oracle_context_image_requests_are_listed_under_their_target_stream() {
         assert_eq!(listed[0]["kind"], "context_image");
     }
 }
+
+#[test]
+fn dingus_prompt_gives_each_open_stream_a_link_and_says_to_use_it() {
+    let h = harness();
+    let stream_id = h.create("Payments", None, None);
+    let text = h
+        .core
+        .dingus_prompt()
+        .unwrap()
+        .parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // The snapshot carries the link, so he can cite a stream without a tool call.
+    assert!(
+        text.contains(&format!("- [Payments](mergetray://stream/{stream_id}) (")),
+        "{text}"
+    );
+    // And a fixed rule, which no persona override drops, says to use it.
+    assert!(
+        text.contains("[Payments](mergetray://stream/<stream id>)"),
+        "{text}"
+    );
+}

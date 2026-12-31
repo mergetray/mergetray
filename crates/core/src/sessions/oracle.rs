@@ -213,6 +213,18 @@ pub(crate) fn compose(inputs: &OracleInputs<'_>) -> DingusPrompt {
     }
 }
 
+/// A stream as Dingus cites it: a Markdown link the chat shows as a card.
+fn stream_link(title: &str, id: crate::ids::StreamId) -> String {
+    let mut label = String::with_capacity(title.len());
+    for character in title.chars() {
+        if matches!(character, '\\' | '[' | ']') {
+            label.push('\\');
+        }
+        label.push(character);
+    }
+    format!("[{label}](mergetray://stream/{id})")
+}
+
 fn live_state(inputs: &OracleInputs<'_>) -> String {
     let mut out = Vec::new();
     if !inputs.repositories.is_empty() {
@@ -352,8 +364,8 @@ impl Core {
             .take(25)
             .map(|summary| {
                 format!(
-                    "\"{}\" ({:?}, {})",
-                    summary.stream.title,
+                    "{} ({:?}, {})",
+                    stream_link(&summary.stream.title, summary.stream.id),
                     summary.effective_attention,
                     summary.readiness.next_action
                 )
@@ -403,7 +415,7 @@ mod tests {
     #[test]
     fn default_prompt_has_every_part_in_order() {
         let repositories = vec!["mergetray/mergetray (repo-1)".to_owned()];
-        let open_streams = vec!["\"Payments\" (Active, Review)".to_owned()];
+        let open_streams = vec!["[Payments](mergetray://stream/s-1) (Active, Review)".to_owned()];
         let prompt = compose(&OracleInputs {
             memory: "Prefers squash merges.",
             persona: None,
@@ -435,7 +447,7 @@ mod tests {
             "# How you work",
             "Your memory at session start:\nPrefers squash merges.",
             "Registered repositories at session start:\n- mergetray/mergetray (repo-1)",
-            "Open streams at session start (call list_streams for live details):\n- \"Payments\" (Active, Review)",
+            "Open streams at session start (call list_streams for live details):\n- [Payments](mergetray://stream/s-1) (Active, Review)",
             "Workspace: /tmp/oracle (persistent Oracle scratch folder, no git repository).",
         ];
         let positions: Vec<usize> = order
