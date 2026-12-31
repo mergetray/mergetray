@@ -56,6 +56,7 @@ mod snooze;
 pub mod sources;
 pub mod status;
 pub mod stream_code;
+mod stream_merges;
 pub mod stream_workflow;
 pub mod terminals;
 pub mod triggers;

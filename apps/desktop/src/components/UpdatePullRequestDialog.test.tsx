@@ -157,6 +157,7 @@ beforeEach(() => {
       thread("no-reason", "wont_fix", null, "needs_wont_fix_note"),
     ],
     operationInProgress: false,
+    merged: null,
   };
   host = document.createElement("div");
   document.body.append(host);

@@ -67,6 +67,7 @@ const code: StreamCode = {
   openComments: 2,
   unlistedComments: [],
   operationInProgress: false,
+  merged: null,
   excludedPaths: ["generated.txt"],
   files: [
     {
@@ -189,6 +190,7 @@ beforeEach(async () => {
   code.files = originalFiles;
   code.unlistedComments = [];
   code.operationInProgress = false;
+  code.merged = null;
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", undefined);
@@ -450,6 +452,21 @@ it("renders CodeRabbit review comments as cleaned Markdown in open and collapsed
   expect(collapsedSummary?.textContent).not.toContain("<picture");
   expect(collapsedSummary?.textContent).toContain("Minor");
   expect(collapsedSummary?.textContent).toContain("Return scan_after");
+});
+
+it("says where a merged stream's branch went instead of what it's ahead of", async () => {
+  expect(host.querySelector(".code-head-meta")?.textContent).toContain("review → main");
+  code.merged = { into: "main", commit: "2b7a440c0ffee" };
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+  const meta = host.querySelector(".code-head-meta")?.textContent;
+  expect(meta).toContain("Merged into main as 2b7a440 · 0 commits");
+  expect(meta).not.toContain("→");
 });
 
 it("suppresses live typing animation in the Code tab while a git operation is in progress", async () => {

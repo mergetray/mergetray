@@ -121,6 +121,7 @@ function realCode(
       (comment) => !shown.some((file) => file.path === comment.path),
     ),
     operationInProgress: false,
+    merged: null,
   };
 }
 
@@ -245,6 +246,7 @@ export function mockCode(
     openComments: 0,
     unlistedComments: [],
     operationInProgress: false,
+    merged: null,
     lastTurn:
       scope.type === "last_turn" && session !== null
         ? {

@@ -2,6 +2,7 @@
 import type { CodeComment } from "./CodeComment";
 import type { CodeCommit } from "./CodeCommit";
 import type { CodeFile } from "./CodeFile";
+import type { CodeMerge } from "./CodeMerge";
 import type { CodeReview } from "./CodeReview";
 import type { CodeTurn } from "./CodeTurn";
 
@@ -25,4 +26,9 @@ lastTurn: CodeTurn | null, reviews: Array<CodeReview>, openComments: number, unl
 /**
  * A git merge, rebase, cherry-pick, revert, sequencer, or bisect is in progress.
  */
-operationInProgress: boolean, };
+operationInProgress: boolean, 
+/**
+ * Once the stream's branch has merged: where it went. Its changes are
+ * then read against the base it merged from, not the base branch now.
+ */
+merged: CodeMerge | null, };
