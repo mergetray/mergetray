@@ -7958,6 +7958,13 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+.overview-date-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
 .overview-toolbar-sort {
   flex: none;
   margin-left: auto;
@@ -8125,9 +8132,10 @@ button.action-summary:hover .action-chevron {
 .overview-table th:first-child {
   padding-left: calc(var(--overview-cell-start) + var(--overview-marker) + var(--overview-gap));
 }
-/* Fits the widest next move across all group tables (set from Home), capped. */
+/* Fits the widest next move across all group tables (set from Home in pixels,
+   already capped): fixed tables treat a width mixing pixels and percentages as auto. */
 .overview-table th:nth-child(2) {
-  width: min(var(--overview-next-width, 28%), 40%);
+  width: var(--overview-next-width, 28%);
 }
 .overview-table td:nth-child(2),
 .overview-table td:nth-child(2) button {

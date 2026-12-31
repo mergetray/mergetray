@@ -9,6 +9,8 @@ import { mockBackend } from "../api/mock";
 import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { RepositoryView } from "../bindings/RepositoryView";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { dateInputValue } from "../lib/format";
+import { archivedWindowLabel } from "../lib/overview";
 import { buildAttentionGroups } from "../lib/tree";
 import { stream } from "../lib/streamFixture.test-support";
 import { DEFAULT_OVERVIEW, Home, type Mode, type OverviewState } from "./Home";
@@ -668,5 +670,94 @@ it("folds and unfolds each Waiting section from its heading, and remembers it", 
     expect(shown(again.host, "ci-b")).toBe(true);
   } finally {
     again.cleanup();
+  }
+});
+
+function archivedStream(id: string, title: string, closedAt: number): StreamSummary {
+  const summary = stream(id, { category: "done" });
+  summary.stream.title = title;
+  summary.status.lifecycle = { state: "done", reason: null, changedAt: closedAt, closedBy: null };
+  return summary;
+}
+
+function archivedTitles(host: HTMLElement): string[] {
+  return [...host.querySelectorAll(".overview-table tbody .overview-title button")].map(
+    (element) => element.textContent,
+  );
+}
+
+async function chooseHistory(host: HTMLElement, label: string) {
+  const trigger = host.querySelector<HTMLButtonElement>("button[aria-label='Archived history']");
+  if (trigger === null) throw new Error("Expected the Archived history select");
+  await act(async () => {
+    trigger.click();
+    await Promise.resolve();
+  });
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (element) => element.textContent.trim() === label,
+  );
+  if (option === undefined) throw new Error(`Expected a "${label}" option`);
+  await act(async () => {
+    option.click();
+    await Promise.resolve();
+  });
+}
+
+function dateInput(host: HTMLElement, label: string): HTMLInputElement {
+  const input = host.querySelector(`input[aria-label='${label}']`);
+  if (!(input instanceof HTMLInputElement)) throw new Error(`Expected a "${label}" input`);
+  return input;
+}
+
+it("filters Archived by a custom range that starts as the last 30 days", async () => {
+  const now = Date.now();
+  const recent = archivedStream("recent", "Closed yesterday", now - 86_400_000);
+  const older = archivedStream("older", "Closed ten days ago", now - 10 * 86_400_000);
+  const view = mountHome([recent, older], [], "done");
+  await settle();
+  try {
+    await chooseHistory(view.host, "Custom range");
+
+    const from = dateInput(view.host, "Closed from");
+    const to = dateInput(view.host, "Closed to");
+    expect(from.value).toBe(dateInputValue(now - 30 * 86_400_000));
+    expect(to.value).toBe(dateInputValue(now));
+    expect(view.host.textContent).toContain(
+      `Archived · ${archivedWindowLabel({ history: "custom", from: from.value, to: to.value })}`,
+    );
+    expect(archivedTitles(view.host)).toHaveLength(2);
+
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        from,
+        dateInputValue(now - 5 * 86_400_000),
+      );
+      from.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await settle();
+    expect(archivedTitles(view.host)).toEqual(["Closed yesterday"]);
+    expect(dateInput(view.host, "Closed to").min).toBe(dateInputValue(now - 5 * 86_400_000));
+  } finally {
+    view.cleanup();
+  }
+});
+
+it("reads Today from the current day, not the day Overview opened", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date(2026, 11, 30, 23, 50));
+    const lateYesterday = archivedStream("late", "Closed before midnight", Date.now() - 60_000);
+    const view = mountHome([lateYesterday], [], "done");
+    await settle();
+    try {
+      vi.setSystemTime(new Date(2026, 11, 31, 0, 10));
+      await chooseHistory(view.host, "Today");
+      await settle();
+      expect(archivedTitles(view.host)).toEqual([]);
+    } finally {
+      view.cleanup();
+    }
+  } finally {
+    vi.useRealTimers();
   }
 });
