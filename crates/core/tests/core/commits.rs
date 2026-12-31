@@ -714,3 +714,75 @@ fn sync_follows_up_on_a_pull_request_soon_after_an_action_on_it() {
     h.clock.advance_millis(2_000);
     assert!(!synced(&h), "back to the usual schedule");
 }
+
+/// A new pull request whose checks never start stops waiting after three
+/// minutes even though GitHub reports nothing new, and open views are told,
+/// once, so they don't keep showing Waiting.
+#[test]
+fn views_hear_when_a_new_pull_request_stops_waiting_for_checks() {
+    use mergetray_core::ChangeNotifier;
+    use mergetray_core::pulls::{CheckRun, ChecksState, ChecksSummary};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let worktrees = tempfile::tempdir().unwrap();
+    let notified = Arc::new(AtomicUsize::new(0));
+    let mut core_deps = deps(github.clone(), clock.clone(), worktrees.path());
+    let counter = Arc::clone(&notified);
+    core_deps.on_change = Some(ChangeNotifier(Arc::new(move || {
+        let _previous = counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    let h = Harness {
+        core: Arc::new(Core::open_in_memory(core_deps).unwrap()),
+        github,
+        clock,
+        dirs: Vec::new(),
+        worktrees,
+    };
+    let fixture = h.register_clone("create-pr-checks-never-start");
+
+    // An earlier pull request here ran checks.
+    let earlier = ready_to_open(&h, &fixture, "Earlier change");
+    let ActionOutcome::PullRequestRecorded { pull_request, .. } =
+        create_pr(&h, earlier, "Earlier change").unwrap()
+    else {
+        panic!("expected a pull request");
+    };
+    h.github
+        .update_pull_request(pull_request.snapshot.number, |pr| {
+            pr.checks = ChecksSummary {
+                state: ChecksState::Passing,
+                passed: 1,
+                failed: 0,
+                pending: 0,
+                failing: Vec::new(),
+                runs: vec![CheckRun {
+                    name: "test".to_owned(),
+                    state: ChecksState::Passing,
+                    url: None,
+                }],
+            };
+        });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull_request.id,
+        })
+        .unwrap();
+
+    let stream = ready_to_open(&h, &fixture, "Never checked");
+    let _created = create_pr(&h, stream, "Never checked").unwrap();
+    assert_eq!(shown(&h, stream).1, ReadinessCategory::Waiting);
+    let sync = |advance: i64| {
+        h.clock.advance_millis(advance);
+        let before = notified.load(Ordering::SeqCst);
+        let report = h.core.sync_due();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(report.updated, 0, "GitHub reports nothing new");
+        notified.load(Ordering::SeqCst) - before
+    };
+
+    assert_eq!(sync(60_000), 0, "still waiting: nothing to tell");
+    assert_eq!(sync(2 * 60_000), 1, "the wait ended");
+    assert_ne!(shown(&h, stream).1, ReadinessCategory::Waiting);
+    assert_eq!(sync(60_000), 0, "told once");
+}

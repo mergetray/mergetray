@@ -2166,26 +2166,38 @@ export function requestStateRefresh(client: QueryClient) {
         !WEBSITE_DEMO &&
         [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]));
       let dirty = false;
-      let scheduled = false;
+      let refreshing = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let dueAt = Infinity;
+      const run = () => {
+        timer = undefined;
+        dueAt = Infinity;
+        dirty = false;
+        refreshing = true;
+        // Let in-flight fetches settle, then deliver changes received during them.
+        void client
+          .invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false })
+          .finally(() => {
+            refreshing = false;
+            if (dirty) refresh();
+          });
+      };
       const refresh = () => {
         dirty = true;
-        if (scheduled) return;
-        scheduled = true;
+        if (refreshing) return;
         const delay = slow
           ? ENVIRONMENT_REFRESH_MS
           : showsFollowUp(query.queryKey)
             ? FOLLOW_UP_REFRESH_MS
             : STATE_REFRESH_MS;
-        setTimeout(() => {
-          dirty = false;
-          // Let in-flight fetches settle, then deliver changes received during them.
-          void client
-            .invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false })
-            .finally(() => {
-              scheduled = false;
-              if (dirty) refresh();
-            });
-        }, delay);
+        const due = Date.now() + delay;
+        // A follow-up that started since brings a waiting refresh forward.
+        if (timer !== undefined) {
+          if (due >= dueAt) return;
+          clearTimeout(timer);
+        }
+        dueAt = due;
+        timer = setTimeout(run, delay);
       };
       request = refresh;
       stateRefreshes.set(query, request);
