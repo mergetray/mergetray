@@ -412,9 +412,11 @@ fn a_snooze_holds_the_wakeup_until_it_ends() {
             })
             .unwrap();
     };
-    // Starting a turn wakes the streams above it, so snooze after that.
     let (worker, _) = w.h.start_session(w.child, "hang").unwrap();
-    let _working = w.h.wait_for_state(worker.id, SessionState::Working);
+    // Codex can accept the turn before its start notification wakes the parent.
+    wait_until("the child's turn to start", || {
+        w.h.session(worker.id).turns.len() == 1
+    });
     snooze(60_000);
     let _stopped =
         w.h.dispatch(Action::InterruptSession {
