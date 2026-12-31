@@ -51,6 +51,9 @@ pub(crate) struct SyncSchedule {
     pub remote_focused: HashMap<u64, StreamId>,
     /// Streams just brought into view: check them on the next pass.
     pub focus_pending: HashSet<StreamId>,
+    /// When someone last acted on each stream's pull request, so sync
+    /// follows up while GitHub settles what the action changed.
+    pub acted: HashMap<StreamId, Timestamp>,
     pub pull_request_checked: HashMap<PullRequestId, Timestamp>,
     pub discovery_checked: HashMap<StreamId, Timestamp>,
     pub repository_listed: HashMap<RepositoryId, Timestamp>,
@@ -75,6 +78,14 @@ impl SyncSchedule {
         }
         streams.extend(self.remote_focused.values().copied());
         streams
+    }
+
+    /// The streams whose pull requests are still being followed up after an
+    /// action, forgetting the rest.
+    fn followed_up(&mut self, now: Timestamp) -> HashMap<StreamId, Timestamp> {
+        self.acted
+            .retain(|_stream, acted| schedule::following_up(*acted, now));
+        self.acted.clone()
     }
 }
 
@@ -481,7 +492,7 @@ impl Core {
                 draft,
             },
         )?;
-        self.attach_pull_request_then(id, stream_id, Some(number), None, |tx| {
+        let outcome = self.attach_pull_request_then(id, stream_id, Some(number), None, |tx| {
             if let Some(committed) = &committed {
                 let _stream = self.record_commit(
                     tx,
@@ -494,7 +505,49 @@ impl Core {
             }
             // Opening the pull request acts on the agent's answers.
             self.review_stream_answers(tx, id, stream_id)
-        })
+        })?;
+        if let ActionOutcome::PullRequestRecorded { pull_request, .. } = &outcome {
+            self.remember_opened(pull_request)?;
+        }
+        // The stream page reads the last git check, which was before the push.
+        if let Err(error) = self.local_change_probe(stream_id, false) {
+            tracing::warn!(%stream_id, %error, "couldn't check the worktree after opening");
+        }
+        Ok(outcome)
+    }
+
+    /// Remembers a just-opened pull request's head as pushed, so it waits for
+    /// its checks while GitHub queues them, if the latest pull requests into
+    /// the same base branch have had checks. GitHub opens a pull request
+    /// before it queues them, and its first snapshot has none.
+    fn remember_opened(&self, pull_request: &PullRequest) -> Result<(), CoreError> {
+        let snapshot = &pull_request.snapshot;
+        if super::has_checks(&snapshot.checks) {
+            return Ok(());
+        }
+        let now = self.now();
+        let expects_checks = store::base_branch_runs_checks(
+            &*self.lock()?,
+            &pull_request.repo,
+            &snapshot.base_branch,
+            snapshot.number,
+            now,
+        )?;
+        if !expects_checks {
+            return Ok(());
+        }
+        let push = super::PushedHead {
+            superseded: Vec::new(),
+            pushed: snapshot.head_sha.clone(),
+            pushed_at: now,
+            expects_checks,
+        };
+        let _previous = self
+            .pushed_heads
+            .lock()
+            .map_err(|_poisoned| CoreError::LockPoisoned)?
+            .insert(pull_request.stream_id, push);
+        Ok(())
     }
 
     pub(crate) fn attach_pull_request_with(
@@ -1497,9 +1550,37 @@ impl Core {
         report
     }
 
-    /// Waits for a stream focus or session change, or `timeout`, whichever comes first.
+    /// Waits for a stream focus or session change, or `timeout`, whichever
+    /// comes first. Waits no longer than a follow-up while one is due.
     pub fn wait_for_sync_work(&self, timeout: std::time::Duration) {
+        let now = self.now();
+        let following_up = self.sync_schedule.lock().is_ok_and(|schedule| {
+            schedule
+                .acted
+                .values()
+                .any(|acted| schedule::following_up(*acted, now))
+        });
+        let timeout = if following_up {
+            timeout.min(std::time::Duration::from_millis(
+                schedule::FOLLOW_UP.unsigned_abs(),
+            ))
+        } else {
+            timeout
+        };
         self.sync_signal.wait(timeout);
+    }
+
+    /// Follows up on the stream's pull request for a little while after an
+    /// action on it: GitHub queues checks, requests reviewers, and settles
+    /// auto-merge and the merge queue a moment after it answers.
+    /// The action has just refreshed it, so the first follow-up waits.
+    pub(crate) fn follow_up_pull_request(&self, pull_request: &PullRequest) {
+        let now = self.now();
+        if let Ok(mut schedule) = self.sync_schedule.lock() {
+            let _previous = schedule.acted.insert(pull_request.stream_id, now);
+            let _previous = schedule.pull_request_checked.insert(pull_request.id, now);
+        }
+        self.sync_signal.notify();
     }
 
     /// Nests stacked pull requests: a stream whose pull request is based on
@@ -2266,7 +2347,7 @@ impl Core {
             });
         }
         let inputs = load_due_sync_plan_inputs(&*self.lock()?, now)?;
-        let (focused, focus_pending, pr_checked, discovery_checked, repository_listed) = {
+        let (focused, focus_pending, acted, pr_checked, discovery_checked, repository_listed) = {
             let mut schedule = self
                 .sync_schedule
                 .lock()
@@ -2275,6 +2356,7 @@ impl Core {
             (
                 schedule.focused_streams(),
                 focus_pending,
+                schedule.followed_up(now),
                 schedule.pull_request_checked.clone(),
                 schedule.discovery_checked.clone(),
                 schedule.repository_listed.clone(),
@@ -2304,6 +2386,7 @@ impl Core {
             let heat = schedule::Heat {
                 focused: focused.contains(&pull_request.stream_id),
                 last_change: inputs.pr_changes.get(&pull_request.id).copied(),
+                acted: acted.get(&pull_request.stream_id).copied(),
             };
             let interval = schedule::pull_request_interval(
                 pull_request.checks_state,
@@ -2335,6 +2418,7 @@ impl Core {
             let heat = schedule::Heat {
                 focused: focused.contains(&stream_id),
                 last_change: last_session,
+                acted: None,
             };
             let base = schedule::discovery_interval(heat, now);
             let interval = if turn_completed_since { 0 } else { base };
