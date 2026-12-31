@@ -17100,16 +17100,21 @@ button.cc-quote:hover:not(:disabled) {
   cursor: grabbing;
 }
 
-/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. It fades
-   in from the top like the bubbles do. */
+/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. The shade
+   is even across the chat, so its text reads the same everywhere, and feathers out past its edges.
+   The spread matches the blur, so the feather starts at full strength where the solid shade ends.
+   A box-shadow, not a blur filter: WebKit can clip a filter's blur to the box, leaving hard edges.
+   Once the transcript scrolls, its top bubbles fade out, so the solid shade starts as far down as
+   they fade (`--oracle-shade-top`, set by `fadeScrolledTop`). The top then feathers over those
+   faded bubbles instead of leaving a dark slab above them. */
 .oracle-flyout-content::before {
   content: "";
   position: absolute;
-  inset: -8px -16px -4px;
+  inset: var(--oracle-shade-top, 0px) 0 0;
   z-index: -1;
-  border-radius: 48px;
-  background: linear-gradient(to bottom, transparent, var(--oracle-shade) min(120px, 45%));
-  filter: blur(22px);
+  border-radius: 32px;
+  background: var(--oracle-shade);
+  box-shadow: 0 0 36px 36px var(--oracle-shade);
   pointer-events: none;
 }
 

@@ -430,11 +430,18 @@ describe("OracleOverlay", () => {
       });
     };
     const fade = () => scroller.style.getPropertyValue("--oracle-fade");
+    const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+    const shadeTop = () => content?.style.getPropertyValue("--oracle-shade-top");
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
 
     scrollTo(scroller, 40);
     expect(fade()).toBe("40px");
+    // The chat's shade starts where the fade ends.
+    expect(shadeTop()).toBe("40px");
     scrollTo(scroller, 900);
     expect(fade()).toBe("96px");
+    // Like the mask, it takes no more than 35% of a short transcript.
+    expect(shadeTop()).toBe("70px");
     // A code block scrolling inside a bubble leaves the fade alone.
     scrollTo(nested, 10);
     expect(fade()).toBe("96px");
@@ -442,6 +449,66 @@ describe("OracleOverlay", () => {
     // Rubber-banding past the top never goes negative.
     scrollTo(scroller, -20);
     expect(fade()).toBe("0px");
+    expect(shadeTop()).toBe("0px");
+
+    // Leaving the transcript puts the shade back over the whole chat.
+    scrollTo(scroller, 60);
+    expect(shadeTop()).toBe("60px");
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(shadeTop()).toBe("");
+  });
+
+  it("keeps the shade's top with the fade as the transcript shrinks without scrolling", () => {
+    // What each observer watches, so a resize reaches only the transcript's.
+    const watching = new Map<Element, () => void>();
+    const resize = (element: Element) => {
+      act(() => {
+        watching.get(element)?.();
+      });
+    };
+    const disconnected = vi.fn();
+    const original = window.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: () => void) {}
+        observe(element: Element) {
+          watching.set(element, this.callback);
+        }
+        unobserve() {
+          // Nothing to stop watching.
+        }
+        disconnect() {
+          disconnected();
+        }
+      },
+    );
+    try {
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      const scroller = host.querySelector<HTMLElement>(".session-scroll");
+      const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+      if (scroller === null || content === null) throw new Error("Expected the transcript");
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+      act(() => {
+        scroller.scrollTop = 900;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(content.style.getPropertyValue("--oracle-shade-top")).toBe("96px");
+
+      // The composer grows, and the fade's 35% cap with it shrinks.
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 100 });
+      resize(scroller);
+      expect(content.style.getPropertyValue("--oracle-shade-top")).toBe("35px");
+      expect(disconnected).not.toHaveBeenCalled();
+
+      // A transcript that's gone stops being watched.
+      scroller.remove();
+      resize(scroller);
+      expect(disconnected).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal("ResizeObserver", original);
+    }
   });
 
   it("puts past chats in the controls only when there are some", () => {
