@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAppZoom, zoomStepForKey } from "./zoom";
+import { parseAppZoom, titleBarHeight, zoomStepForKey } from "./zoom";
 
 describe("parseAppZoom", () => {
   it("reads the level Rust set before the page ran", () => {
@@ -41,5 +41,21 @@ describe("zoomStepForKey", () => {
     expect(zoomStepForKey(press("+"))).toBeNull();
     expect(zoomStepForKey(press("+", { metaKey: true, ctrlKey: true }))).toBeNull();
     expect(zoomStepForKey(press("+", { metaKey: true, altKey: true }))).toBeNull();
+  });
+});
+
+describe("titleBarHeight", () => {
+  it("is 46px at actual size", () => {
+    expect(titleBarHeight(1)).toBe(46);
+  });
+
+  it("keeps its size on screen when zoomed out, so the window buttons stay centered in it", () => {
+    expect(titleBarHeight(0.75) * 0.75).toBeCloseTo(46);
+    expect(titleBarHeight(0.9) * 0.9).toBeCloseTo(46);
+  });
+
+  it("grows with the page when zoomed in, so its controls still fit", () => {
+    expect(titleBarHeight(1.5)).toBe(46);
+    expect(titleBarHeight(2)).toBe(46);
   });
 });

@@ -18,6 +18,7 @@ import { apiErrorOf } from "../api";
 import {
   useAssistantName,
   useDispatch,
+  useInterfaceZoom,
   useLoadSession,
   useOracleStream,
   useSettings,
@@ -65,6 +66,7 @@ import { withStreamMention, type StreamMention } from "../lib/streamMention";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
+import { titleBarHeight } from "../lib/zoom";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
 import { ErrorNotice } from "./ErrorNotice";
@@ -360,7 +362,8 @@ export function OracleOverlay({
   const dockLimits = { min: MIN_DOCK_WIDTH, max: maxDockWidth(viewport.width, sidebarWidth) };
   const dockWidth = Math.min(chosenDockWidth, dockLimits.max);
   const docked = dockSide !== null && open;
-  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth);
+  const headerHeight = titleBarHeight(useInterfaceZoom());
+  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth, headerHeight);
   /** Where he is while his chat is open, unless it's full screen. */
   const restingPlace = (side: DockSide | null) => (side === null ? fabPos : dockedAt(side).fab);
   /** Full screen and the dock have their own place for them, so nothing there can be dragged. */

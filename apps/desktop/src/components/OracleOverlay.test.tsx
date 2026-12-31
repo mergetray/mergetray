@@ -39,6 +39,7 @@ vi.mock("../api", () => ({
 }));
 
 vi.mock("../api/queries", () => ({
+  useInterfaceZoom: () => 1,
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
   useDispatch: (_onError?: unknown, dispatch?: { errorNotice?: "inline" | "global" }) => {
