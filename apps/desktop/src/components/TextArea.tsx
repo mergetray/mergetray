@@ -1,6 +1,7 @@
 import { Textarea } from "@headlessui/react";
 import { useLayoutEffect, useRef, type RefObject, type TextareaHTMLAttributes } from "react";
 
+import { expandTypedShortcode } from "../lib/emoji";
 import { submitOnEnter } from "../lib/submitShortcut";
 import { useFieldState } from "./Field";
 
@@ -38,6 +39,8 @@ export interface TextAreaProps extends Pick<
   autoFocus?: boolean;
   className?: string;
   inputRef?: RefObject<HTMLTextAreaElement | null>;
+  /** Re-measures an auto-growing field when it changes, for layout the value doesn't show (an indent). */
+  remeasureKey?: string | number;
 }
 
 /** A labeled multiline field with shared appearance and form submission behavior. */
@@ -57,7 +60,9 @@ export function TextArea({
   autoFocus = false,
   className,
   inputRef,
+  remeasureKey,
   onKeyDown,
+  onInput,
   ...inputProps
 }: TextAreaProps) {
   const field = useFieldState();
@@ -67,16 +72,48 @@ export function TextArea({
   useLayoutEffect(() => {
     const field = ref.current;
     if (!autoGrow || field === null) return;
-    field.style.height = "auto";
-    const lineHeight = Number.parseFloat(getComputedStyle(field).lineHeight);
-    field.style.height = `${String(Math.min(field.scrollHeight, maxRows ? lineHeight * maxRows + 16 : Infinity))}px`;
-  }, [autoGrow, maxRows, value, ref]);
+    const grow = () => {
+      // Measuring at its natural height shrinks the field for a moment. Its box keeps its height
+      // meanwhile, so nothing around it moves: a chat at the bottom above a composer would lose
+      // its scroll position each keystroke and jump back.
+      const box = field.parentElement;
+      const heldMinHeight = box?.style.minHeight ?? "";
+      if (box) box.style.minHeight = `${String(box.offsetHeight)}px`;
+      field.style.height = "auto";
+      const style = getComputedStyle(field);
+      const lineHeight = Number.parseFloat(style.lineHeight);
+      // The height includes the border (border-box); `scrollHeight` doesn't.
+      const borders =
+        (Number.parseFloat(style.borderTopWidth) || 0) +
+        (Number.parseFloat(style.borderBottomWidth) || 0);
+      field.style.height = `${String(Math.min(field.scrollHeight + borders, maxRows ? lineHeight * maxRows + 16 : Infinity))}px`;
+      if (box) box.style.minHeight = heldMinHeight;
+    };
+    grow();
+    // Lines rewrap when the field gets narrower or wider.
+    const view = field.ownerDocument.defaultView;
+    if (typeof view?.ResizeObserver === "undefined") return;
+    let width = field.clientWidth;
+    const observer = new view.ResizeObserver(() => {
+      if (field.clientWidth === width) return;
+      width = field.clientWidth;
+      grow();
+    });
+    observer.observe(field);
+    return () => {
+      observer.disconnect();
+    };
+  }, [autoGrow, maxRows, value, remeasureKey, ref]);
 
   return (
     <Textarea
       {...inputProps}
       ref={ref}
       value={value}
+      onInput={(event) => {
+        if (!mono) expandTypedShortcode(event.currentTarget, event.nativeEvent);
+        onInput?.(event);
+      }}
       onChange={(event) => {
         onChange(event.target.value);
       }}

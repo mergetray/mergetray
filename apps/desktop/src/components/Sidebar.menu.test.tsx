@@ -8,6 +8,7 @@ import { backend } from "../api";
 import { actionFeedback } from "../api/actionFeedback";
 import { mockBackend } from "../api/mock";
 import type { StreamSummary } from "../bindings/StreamSummary";
+import { onAskDingus } from "../lib/askDingus";
 import { dateInputValue, localWake } from "../lib/format";
 import { openDialog } from "../lib/keyboardTargets";
 import { Sidebar } from "./Sidebar";
@@ -405,6 +406,46 @@ it("snoozes every picked stream until the custom time", async () => {
         change: { state: "snoozed", until, scope: null },
       });
     }
+  } finally {
+    cleanup();
+  }
+});
+
+it("puts Ask Dingus first in a stream's menu, and asks him about that stream", async () => {
+  const asked = vi.fn();
+  const stop = onAskDingus(asked);
+  const { host, cleanup } = await mountSidebar(await streamsAB());
+  try {
+    press(moreOf(host, "b"));
+    expect(menuItems()[0]).toBe("Ask Dingus");
+    const ask = document.querySelector('[role="menu"] [role="menuitem"]');
+    if (!(ask instanceof HTMLElement)) throw new Error("Expected Ask Dingus");
+    act(() => {
+      ask.click();
+    });
+    expect(asked).toHaveBeenCalledWith({ id: "b", title: "Stream B" });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+  } finally {
+    stop();
+    cleanup();
+  }
+});
+
+it("leaves Ask Dingus out when several streams are picked", async () => {
+  const { host, cleanup } = await mountSidebar(await streamsAB());
+  try {
+    for (const [id, title] of [
+      ["a", "Stream A"],
+      ["b", "Stream B"],
+    ] as const) {
+      act(() => {
+        labelOf(host, id, title).dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
+        );
+      });
+    }
+    press(moreOf(host, "b"));
+    expect(menuItems()).not.toContain("Ask Dingus");
   } finally {
     cleanup();
   }

@@ -6,13 +6,23 @@ import type { SessionProvider } from "../bindings/SessionProvider";
 import type { StreamId } from "../bindings/StreamId";
 import { completionToken, insertCompletion } from "../lib/promptCompletion";
 import { ErrorNotice } from "./ErrorNotice";
+import { CloseIcon } from "./Icons";
 import { TextArea, type TextAreaProps } from "./TextArea";
+
+/** A token before the text, such as a stream the message is about. */
+export interface PromptChip {
+  key: string;
+  label: string;
+}
 
 interface PromptInputProps extends TextAreaProps {
   streamId: StreamId;
   provider: SessionProvider;
   onFile: (path: string) => void;
   suggestion?: { turnId: string; text: string } | undefined;
+  /** Shown inline before the text, where Backspace at the start removes the last. */
+  chips?: readonly PromptChip[];
+  onRemoveChip?: (key: string) => void;
 }
 
 /** Native command catalogs and file references shared by both session composers. */
@@ -21,11 +31,54 @@ export function PromptInput({
   provider,
   onFile,
   suggestion,
+  chips = [],
+  onRemoveChip,
   value,
   onChange,
   ...props
 }: PromptInputProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
+  const chipRow = useRef<HTMLDivElement>(null);
+  // The chips sit on the field's first line, which is indented to make room for them.
+  const chipLayout = chips.map(({ key, label }) => `${key}:${label}`).join("\n");
+  // The field re-measures its height when the indent changes, since its value doesn't.
+  const [indent, setIndent] = useState(0);
+  useLayoutEffect(() => {
+    const input = ref.current;
+    if (input === null) return;
+    const place = () => {
+      const row = chipRow.current;
+      if (row === null) {
+        input.style.textIndent = "";
+        setIndent(0);
+        return;
+      }
+      const style = getComputedStyle(input);
+      const px = (value: string) => Number.parseFloat(value) || 0;
+      const lineHeight = px(style.lineHeight);
+      row.style.left = `${String(input.offsetLeft + px(style.borderLeftWidth) + px(style.paddingLeft))}px`;
+      row.style.top = `${String(input.offsetTop + px(style.borderTopWidth) + px(style.paddingTop) + Math.max(0, (lineHeight - row.offsetHeight) / 2))}px`;
+      // Room is left on the first line for a few words.
+      row.style.maxWidth = `${String(Math.max(0, input.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - 48))}px`;
+      const next = row.offsetWidth + 4;
+      input.style.textIndent = `${String(next)}px`;
+      setIndent(next);
+    };
+    place();
+    // A narrower field leaves the chips less room.
+    const view = input.ownerDocument.defaultView;
+    if (chipRow.current === null || typeof view?.ResizeObserver === "undefined") return;
+    let width = input.clientWidth;
+    const observer = new view.ResizeObserver(() => {
+      if (input.clientWidth === width) return;
+      width = input.clientWidth;
+      place();
+    });
+    observer.observe(input);
+    return () => {
+      observer.disconnect();
+    };
+  }, [chipLayout]);
   const caret = useRef<number | null>(null);
   const selectedOption = useRef<HTMLLIElement>(null);
   const menuId = useId();
@@ -102,12 +155,39 @@ export function PromptInput({
   };
   return (
     <div className="prompt-input">
+      {chips.length > 0 && (
+        <div ref={chipRow} className="composer-mentions">
+          {chips.map((chip) => (
+            <span key={chip.key} className="composer-mention" title={chip.label}>
+              <span className="composer-mention-label">{chip.label}</span>
+              {onRemoveChip !== undefined && (
+                <button
+                  type="button"
+                  className="composer-mention-remove"
+                  aria-label={`Remove ${chip.label}`}
+                  onMouseDown={(event) => {
+                    // Keep the cursor in the text.
+                    event.preventDefault();
+                  }}
+                  onClick={() => {
+                    onRemoveChip(chip.key);
+                    ref.current?.focus();
+                  }}
+                >
+                  <CloseIcon aria-hidden="true" />
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
       <TextArea
         {...props}
         value={value}
         {...(ghost ? { placeholder: ghost.text } : {})}
         aria-describedby={ghost ? `${menuId}-suggestion` : undefined}
         inputRef={ref}
+        remeasureKey={indent}
         onChange={(next) => {
           onChange(next);
           if (suggestion) setDismissedTurn(suggestion.turnId);
@@ -127,6 +207,22 @@ export function PromptInput({
           open && options.length > 0 ? `${menuId}-${String(index)}` : undefined
         }
         onKeyDown={(event) => {
+          const last = chips.at(-1);
+          if (
+            last !== undefined &&
+            onRemoveChip !== undefined &&
+            event.key === "Backspace" &&
+            !event.nativeEvent.isComposing &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            event.currentTarget.selectionStart === 0 &&
+            event.currentTarget.selectionEnd === 0
+          ) {
+            event.preventDefault();
+            onRemoveChip(last.key);
+            return;
+          }
           if (
             ghost &&
             !event.nativeEvent.isComposing &&

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -14,16 +15,25 @@ import {
 } from "react";
 
 import { apiErrorOf } from "../api";
-import { useDispatch, useLoadSession, useOracleStream, useSettings } from "../api/queries";
+import {
+  useAssistantName,
+  useDispatch,
+  useInterfaceZoom,
+  useLoadSession,
+  useOracleStream,
+  useSettings,
+} from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { defaultApproval } from "../lib/approvalPreference";
+import { onAskDingus } from "../lib/askDingus";
 import { isContentEditableTarget, openDialog } from "../lib/keyboardTargets";
 import { bubbleLanding, createChatMotion, handOff, type ChatMotion } from "../lib/chatMotion";
 import { promptText } from "../lib/pendingMessages";
 import { cancelPoof, glideFrom, poofIn, poofOut, settleIn } from "../lib/poof";
+import { windowOf } from "../lib/realms";
 import {
   DEFAULT_DOCK_WIDTH,
   MIN_DOCK_WIDTH,
@@ -53,9 +63,11 @@ import {
   type Size,
 } from "../lib/oraclePosition";
 import { MAX_SIDEBAR_WIDTH } from "../lib/sidebarWidth";
+import { withStreamMention, type StreamMention } from "../lib/streamMention";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
+import { titleBarHeight } from "../lib/zoom";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
 import { ErrorNotice } from "./ErrorNotice";
@@ -85,7 +97,7 @@ import { LiveWords, SessionView } from "./SessionView";
 import { SidebarResizer } from "./SidebarResizer";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
-import { useSessionDraft, type SessionChoice } from "./useSessionDraft";
+import { updateSessionDraft, useSessionDraft, type SessionChoice } from "./useSessionDraft";
 
 const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
@@ -93,6 +105,8 @@ const HIDDEN_KEY = "mergetray.oracleHidden";
 const DRAG_THRESHOLD_PX = 5;
 /** How tall the transcript's top fade grows as it scrolls. */
 const MAX_FADE_PX = 96;
+/** The most of the transcript's height the top fade takes, as in its mask in styles.css. */
+const MAX_FADE_SHARE = 0.35;
 /** The app itself, which full screen covers. */
 const APP_BEHIND = ".app-chrome, .sidebar-slot, .main";
 const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
@@ -197,13 +211,56 @@ function focusFlyout(flyout: HTMLElement) {
 /**
  * Fade the transcript's top edge by as much as it has scrolled, so the first message
  * is never faded once it's fully in view. Read by `.session-scroll`'s mask in styles.css.
+ * The chat's shade starts where that fade ends (`--oracle-shade-top`, capped like the mask),
+ * so it feathers over faded bubbles rather than sitting on them as a dark slab.
  */
 function fadeScrolledTop({ target }: UIEvent<HTMLElement>) {
   // Code blocks and tables inside a bubble scroll too.
   if (!(target instanceof HTMLElement) || !target.classList.contains("session-scroll")) return;
-  const fade = `${String(Math.min(MAX_FADE_PX, Math.max(0, Math.round(target.scrollTop))))}px`;
+  const fade = `${String(scrolledFade(target))}px`;
+  placeShadeTop(target);
+  watchShadeTop(target);
   if (target.style.getPropertyValue("--oracle-fade") === fade) return;
   target.style.setProperty("--oracle-fade", fade);
+}
+
+function scrolledFade(scroller: HTMLElement): number {
+  return Math.min(MAX_FADE_PX, Math.max(0, Math.round(scroller.scrollTop)));
+}
+
+function placeShadeTop(scroller: HTMLElement) {
+  const shadeTop = Math.min(
+    scrolledFade(scroller),
+    Math.round(scroller.clientHeight * MAX_FADE_SHARE),
+  );
+  const content = scroller.closest<HTMLElement>(".oracle-flyout-content");
+  content?.style.setProperty("--oracle-shade-top", `${String(shadeTop)}px`);
+}
+
+/** Transcripts whose size the shade's top follows, once they've scrolled. */
+const shadeWatched = new WeakSet<HTMLElement>();
+
+/**
+ * The mask's 35% follows the transcript's height, which shrinks without a scroll when the
+ * composer grows or the chat is resized, so the shade's top follows it too.
+ */
+function watchShadeTop(scroller: HTMLElement) {
+  const view = windowOf(scroller);
+  if (shadeWatched.has(scroller) || typeof view.ResizeObserver === "undefined") return;
+  shadeWatched.add(scroller);
+  const observer = new view.ResizeObserver(() => {
+    // The transcript went with its conversation, or with the chat.
+    if (!scroller.isConnected) {
+      observer.disconnect();
+      shadeWatched.delete(scroller);
+      return;
+    }
+    const content = scroller.closest<HTMLElement>(".oracle-flyout-content");
+    // Cleared since: this transcript isn't the one showing, or hasn't scrolled again.
+    if (content?.style.getPropertyValue("--oracle-shade-top") === "") return;
+    placeShadeTop(scroller);
+  });
+  observer.observe(scroller);
 }
 
 /** `--oracle-height` lets styles.css fit the footer to the room the chat has. */
@@ -229,6 +286,11 @@ function startsChatDrag({ target, currentTarget, nativeEvent }: MouseEvent<HTMLE
 }
 
 type FlyoutTab = "chat" | "memory";
+/** A stream someone asked Dingus about, numbered so asking again about the same one counts. */
+interface AskedAbout {
+  stream: StreamMention;
+  count: number;
+}
 type OracleFabStatus = "idle" | "working" | "waiting" | "unread";
 
 function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
@@ -263,19 +325,22 @@ function oracleFabStatus(detail: StreamDetail | null): OracleFabStatus {
 export function OracleOverlay({
   sidebarWidth = 0,
   onSidebarLimit,
-  onOpenSettings,
+  onAddVoiceKey,
 }: {
   /** The room the sidebar would like, or 0 while it's hidden. */
   sidebarWidth?: number;
   /** Called with the widest the sidebar can be beside the dock, or at all while there's none. */
   onSidebarLimit?: (max: number) => void;
-  onOpenSettings: () => void;
+  /** Opens Settings at the OpenAI key field, for a mic click with no key. */
+  onAddVoiceKey: () => void;
 }) {
   const settingsQuery = useSettings();
   const settings = settingsQuery.data;
 
   // ⌘D hides Dingus altogether, across restarts.
   const [hidden, setHidden] = useState(() => readStored(HIDDEN_KEY) === "true");
+  /** The last stream someone asked him about, for his chat to put in its composer. */
+  const [asked, setAsked] = useState<AskedAbout | null>(null);
   // Hidden with ⌘D: the next time his chat opens, it's a new one.
   const [startNew, setStartNew] = useState(false);
   const [savedDock] = useState(loadDock);
@@ -324,6 +389,7 @@ export function OracleOverlay({
   } | null>(null);
 
   const oracleQuery = useOracleStream();
+  const name = useAssistantName();
   const ensureOracle = useDispatch(undefined, { quiet: true, optimistic: false });
   const ensuredRef = useRef(false);
   const suppressClickRef = useRef(false);
@@ -342,7 +408,8 @@ export function OracleOverlay({
   const dockLimits = { min: MIN_DOCK_WIDTH, max: maxDockWidth(viewport.width, sidebarWidth) };
   const dockWidth = Math.min(chosenDockWidth, dockLimits.max);
   const docked = dockSide !== null && open;
-  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth);
+  const headerHeight = titleBarHeight(useInterfaceZoom());
+  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth, headerHeight);
   /** Where he is while his chat is open, unless it's full screen. */
   const restingPlace = (side: DockSide | null) => (side === null ? fabPos : dockedAt(side).fab);
   /** Full screen and the dock have their own place for them, so nothing there can be dragged. */
@@ -377,6 +444,8 @@ export function OracleOverlay({
   /** The chat is gone: Dingus floats, back where he was. */
   const finishClose = () => {
     glideFabTo(fabPos);
+    // Done with: opening the chat again doesn't ask again.
+    setAsked(null);
     setOpen(false);
     setExpanded(false);
   };
@@ -509,6 +578,20 @@ export function OracleOverlay({
     openFlyout();
   };
 
+  // "Ask Dingus" about a stream: bring him back if he's hidden, and open or focus his chat.
+  const askAbout = useEffectEvent((stream: StreamMention) => {
+    if (hidden) showDingus();
+    else if (!shown) openFlyout();
+    setAsked((last) => ({ stream, count: (last?.count ?? 0) + 1 }));
+  });
+  useEffect(
+    () =>
+      onAskDingus((stream) => {
+        askAbout(stream);
+      }),
+    [],
+  );
+
   // Poof the button in when ⌘D brings it back, but not when the app starts.
   useLayoutEffect(() => {
     if (hidden || !poofFabInRef.current) return;
@@ -607,7 +690,7 @@ export function OracleOverlay({
   const fabStatus = oracleFabStatus(detail);
   const working = fabStatus === "working";
   const needsYou = fabStatus === "waiting" || fabStatus === "unread";
-  const fabLabelBase = shown ? "Close Dingus the Oracle" : "Open Dingus the Oracle";
+  const fabLabelBase = shown ? `Close ${name} the Oracle` : `Open ${name} the Oracle`;
   const fabAriaLabel =
     fabStatus === "working"
       ? `${fabLabelBase} (working)`
@@ -619,12 +702,12 @@ export function OracleOverlay({
   const dragHint = anchored ? "" : " · drag to move";
   const fabTitle =
     fabStatus === "working"
-      ? `Dingus is working (⌘⇧D${dragHint})`
+      ? `${name} is working (⌘⇧D${dragHint})`
       : fabStatus === "waiting"
-        ? `Dingus is waiting for you (⌘⇧D${dragHint})`
+        ? `${name} is waiting for you (⌘⇧D${dragHint})`
         : fabStatus === "unread"
-          ? `Dingus has a reply for you (⌘⇧D${dragHint})`
-          : `Dingus the Oracle (⌘⇧D${dragHint})`;
+          ? `${name} has a reply for you (⌘⇧D${dragHint})`
+          : `${name} the Oracle (⌘⇧D${dragHint})`;
 
   // Dragging Dingus moves his chat with him.
   const startDrag = (event: PointerEvent<HTMLElement>) => {
@@ -746,7 +829,7 @@ export function OracleOverlay({
             edge={side === "left" ? "right" : "left"}
             limits={dockLimits}
             defaultWidth={Math.min(DEFAULT_DOCK_WIDTH, dockLimits.max)}
-            label="Resize Dingus's panel"
+            label={`Resize ${name}'s panel`}
             onWidth={(width, done) => {
               setDockWidth(width);
               if (done) saveDockWidth(width);
@@ -760,12 +843,7 @@ export function OracleOverlay({
   if (hidden && !leaving && !open) return docks;
 
   return (
-    <OracleVoiceProvider
-      enabled={settings.alphaFeatures.includes("voice_for_dingus")}
-      settings={settings}
-      detail={detail}
-      onOpenSettings={onOpenSettings}
-    >
+    <OracleVoiceProvider settings={settings} detail={detail} onAddKey={onAddVoiceKey}>
       {docks}
       {open && (
         <div
@@ -786,6 +864,7 @@ export function OracleOverlay({
           elementRef={flyoutRef}
           contentRef={contentRef}
           startNew={startNew}
+          asked={asked}
           onStartedNew={() => {
             setStartNew(false);
           }}
@@ -899,10 +978,13 @@ function OracleFlyout({
   chatDrag,
   onClose,
   startNew,
+  asked,
   onStartedNew,
 }: {
   /** Open on a new chat rather than the latest (he was hidden with ⌘D and brought back). */
   startNew: boolean;
+  /** A stream to put in the composer as a chip, once per ask. */
+  asked: AskedAbout | null;
   onStartedNew: () => void;
   elementRef: RefObject<HTMLElement | null>;
   /** The chat, which can be shorter than the flyout's box. */
@@ -933,6 +1015,7 @@ function OracleFlyout({
   >;
   onClose: () => void;
 }) {
+  const name = useAssistantName();
   const setup = useSetupTools();
   const config = settings.oracle ?? defaultOracleConfig(settings, setup.tools);
   const awaitingAgent = awaitingOracleAgent(settings, setup);
@@ -1043,6 +1126,47 @@ function OracleFlyout({
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
           (sent !== undefined ? null : (latestSession?.session ?? null)));
 
+  // Asked about a stream: back to the chat, with the stream as a chip in the composer showing and
+  // the cursor after it.
+  const focusComposer = useRef(false);
+  const askedCount = asked?.count ?? 0;
+  const askedStream = asked?.stream;
+  const [shownAsk, setShownAsk] = useState(askedCount);
+  if (askedCount !== shownAsk) {
+    setShownAsk(askedCount);
+    if (askedCount > 0 && tab !== "chat") showTab("chat");
+  }
+  const putAsked = useEffectEvent((stream: StreamMention) => {
+    updateSessionDraft(activeSession?.id ?? ORACLE_NEW_CHAT_DRAFT_KEY, (current) => ({
+      ...current,
+      draft: withStreamMention(current.draft, stream),
+    }));
+    focusComposer.current = true;
+  });
+  useEffect(() => {
+    if (askedStream !== undefined) putAsked(askedStream);
+  }, [askedCount, askedStream]);
+  // Once the composer is there: the chat may still be starting, or coming back from Memory.
+  const activeSessionKey = activeSession?.id ?? null;
+  useEffect(() => {
+    if (!focusComposer.current || tab !== "chat") return;
+    const field = flyoutRef.current?.querySelector<HTMLTextAreaElement>(
+      ".oracle-flyout-body textarea:not([disabled])",
+    );
+    if (field == null) return;
+    focusComposer.current = false;
+    field.focus();
+    // The chips come before the text, so its start is just after them.
+    field.setSelectionRange(0, 0);
+  }, [askedCount, tab, loading, detail, activeSessionKey, flyoutRef]);
+
+  // The transcript the shade's top followed is gone (another conversation, Memory, or loading),
+  // and what replaced it hasn't scrolled, so the shade covers the whole chat again.
+  const hasDetail = detail !== null;
+  useLayoutEffect(() => {
+    contentRef.current?.style.removeProperty("--oracle-shade-top");
+  }, [contentRef, tab, loading, hasDetail, activeSessionKey]);
+
   // Voice talks in whichever conversation shows, and shows the one it starts.
   const voice = useOracleVoice();
   const setVoiceSession = voice?.setSession;
@@ -1057,7 +1181,7 @@ function OracleFlyout({
     setShownStarted(voiceStarted);
     setSelection({ kind: "session", id: voiceStarted });
   }
-  const voiceOn = voice?.enabled === true && voice.snapshot.phase !== "off";
+  const voiceOn = voice !== null && voice.snapshot.phase !== "off";
   // What they're saying to Dingus, as their bubble in the chat until it's sent.
   const liveWords =
     voiceOn && (voice.snapshot.phase === "hearing" || voice.snapshot.phase === "heard")
@@ -1098,7 +1222,7 @@ function OracleFlyout({
       ref={flyoutRef}
       tabIndex={-1}
       className="oracle-flyout"
-      aria-label="Dingus the Oracle"
+      aria-label={`${name} the Oracle`}
       data-preview-fade=""
       data-placement={box.placement}
       data-align={box.horizontalAlign}
@@ -1122,7 +1246,7 @@ function OracleFlyout({
       <div
         className="oracle-controls"
         role="group"
-        aria-label="Dingus controls"
+        aria-label={`${name} controls`}
         data-preview-fade=""
         data-arriving={arriving ? "" : undefined}
         style={{
@@ -1157,7 +1281,7 @@ function OracleFlyout({
         </IconButton>
         <div className="oracle-dock-menu">
           <Menu
-            label="Dock Dingus"
+            label={`Dock ${name}`}
             title="Dock"
             icon={dockSide === "left" ? <PanelLeftIcon /> : <PanelRightIcon />}
             align="end"
@@ -1219,6 +1343,8 @@ function OracleFlyout({
         ref={contentRef}
         className="oracle-flyout-content"
         data-voice={voiceOn && tab === "chat" ? "" : undefined}
+        // Files dropped anywhere on the chat go to its composer, or to the voice bar in its place.
+        data-file-drop={voiceOn || tab !== "chat" ? undefined : ""}
       >
         <div className="oracle-flyout-body">
           {error !== null && (
@@ -1228,8 +1354,8 @@ function OracleFlyout({
           )}
           {loading || (detail === null && error === null) ? (
             <div className="oracle-loading">
-              <Spinner label="Starting Dingus" />
-              <span>Starting Dingus…</span>
+              <Spinner label={`Starting ${name}`} />
+              <span>Starting {name}…</span>
             </div>
           ) : detail === null ? null : tab === "memory" ? (
             <OracleMemoryPanel detail={detail} />
@@ -1252,7 +1378,7 @@ function OracleFlyout({
                       }
                     : undefined
                 }
-                agentLabel="Dingus"
+                agentLabel={name}
                 chat
                 liveWords={liveWords}
                 sendingWords={sendingWords}
@@ -1260,8 +1386,8 @@ function OracleFlyout({
             </div>
           ) : awaitingAgent ? (
             <div className="oracle-loading">
-              <Spinner label="Starting Dingus" />
-              <span>Starting Dingus…</span>
+              <Spinner label={`Starting ${name}`} />
+              <span>Starting {name}…</span>
             </div>
           ) : (
             <OracleNewConversation
@@ -1351,6 +1477,7 @@ function OracleNewConversation({
   /** Shows the message as sent. Call what it returns with the session, or null if none started. */
   onSend: (message: string) => (sessionId: SessionId | null) => void;
 }) {
+  const name = useAssistantName();
   // Closing Dingus or opening Memory unmounts this view, so a failure shows in the app's notice.
   const start = useDispatch(undefined, { errorNotice: "global" });
   const [draftState, updateDraft] = useSessionDraft(ORACLE_NEW_CHAT_DRAFT_KEY);
@@ -1438,7 +1565,7 @@ function OracleNewConversation({
                         <Prose text={sent} />
                       </div>
                     </div>
-                    <ChatReply text={null} live first agent="Dingus" />
+                    <ChatReply text={null} live first agent={name} />
                   </section>
                 </li>
               </ol>
@@ -1469,8 +1596,8 @@ function OracleNewConversation({
             choice={choice}
             onChoiceChange={() => undefined}
             onSubmit={submit}
-            placeholder="Ask Dingus…"
-            label="Ask Dingus"
+            placeholder={`Ask ${name}…`}
+            label={`Ask ${name}`}
             action="Send"
             disabled={sent !== undefined}
             submitting={sent !== undefined}

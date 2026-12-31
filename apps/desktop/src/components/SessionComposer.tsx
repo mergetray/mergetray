@@ -14,11 +14,12 @@ import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import { useComposerVoice } from "./composerVoice";
-import { MicrophoneIcon, PlusIcon, StopIcon } from "./Icons";
+import { ImageIcon, MicrophoneIcon, PlusIcon, StopIcon } from "./Icons";
 import { SessionOptions } from "./ApprovalPicker";
 import type { SessionChoice } from "./useSessionDraft";
 import { PromptInput } from "./PromptInput";
 import { useAttachments } from "./useAttachments";
+import { joinStreamMentions, splitStreamMentions } from "../lib/streamMention";
 
 interface SessionComposerProps {
   streamId: StreamId;
@@ -82,7 +83,13 @@ export function SessionComposer({
   const formRef = useRef<HTMLFormElement>(null);
   const voice = useComposerVoice();
   const empty = text.trim() === "" && files.length === 0;
-  const dropZone = useCallback(() => formRef.current, []);
+  // Streams named at the start show as chips before what's typed.
+  const { mentions, rest } = splitStreamMentions(text);
+  // Inside a panel that takes files (Dingus's), a drop anywhere on it is the composer's.
+  const dropZone = useCallback(
+    () => formRef.current?.closest("[data-file-drop]") ?? formRef.current,
+    [],
+  );
   const attachments = useAttachments({ streamId, setFiles, dropZone });
   const uploading = attachments.busy;
   const { paste } = attachments;
@@ -114,14 +121,31 @@ export function SessionComposer({
           rows={2}
           autoGrow
           maxRows={8}
-          value={text}
+          chips={mentions.map(({ id, title }) => ({ key: id, label: title }))}
+          onRemoveChip={(key) => {
+            onTextChange(
+              joinStreamMentions(
+                mentions.filter(({ id }) => id !== key),
+                rest,
+              ),
+            );
+          }}
+          value={rest}
           autoFocus={autoFocus}
           placeholder={placeholder}
           label={label}
           variant="ghost"
           onSubmit
-          onChange={onTextChange}
+          onChange={(next) => {
+            onTextChange(joinStreamMentions(mentions, next));
+          }}
         />
+        {attachments.dropTarget && (
+          <div className="composer-dropzone" role="status">
+            <ImageIcon aria-hidden="true" />
+            <span>Drop to attach</span>
+          </div>
+        )}
         {files.length > 0 && (
           <div className="session-files">
             {files.map((file) => (
@@ -196,7 +220,7 @@ export function SessionComposer({
               <Button
                 type="button"
                 className="composer-send composer-mic"
-                title="Talk to Dingus"
+                title={`Talk to ${voice.assistant}`}
                 variant="solid"
                 size="standard"
                 loading={voice.active}
@@ -206,7 +230,7 @@ export function SessionComposer({
                 }}
               >
                 {!voice.active && <MicrophoneIcon aria-hidden="true" />}
-                <span className="sr-only">Talk to Dingus</span>
+                <span className="sr-only">Talk to {voice.assistant}</span>
               </Button>
             ) : (
               <Button

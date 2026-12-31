@@ -110,6 +110,7 @@ async function open(
             onOpenWorkflow={() => undefined}
             onOpenWorkflowRun={() => undefined}
             onMaximizePreview={onMaximizePreview}
+            onDismiss={() => undefined}
             {...(destination === undefined ? {} : { destination })}
           />
         </QueryClientProvider>

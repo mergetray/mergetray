@@ -193,6 +193,12 @@ export const NoteIcon = (props: IconProps) => (
     <path d="M12.5 9h-4v4.5M5.5 5.5h5M5.5 8h2" />
   </Icon>
 );
+/** A pushpin: keep a stream at the top of the sidebar. */
+export const PinIcon = (props: IconProps) => (
+  <Icon {...props}>
+    <path d="M5.5 2.5h5M6.5 2.5v4l-2 2.5h7l-2-2.5v-4M8 9v4.5" />
+  </Icon>
+);
 export const PencilIcon = (props: IconProps) => (
   <Icon {...props}>
     <path d="M10.5 2.5l3 3-8 8H2.5v-3z" />

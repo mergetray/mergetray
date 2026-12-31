@@ -57,6 +57,7 @@ import {
 import { clippedTabIndices, snapTabScrollLeft } from "../lib/dockTabs";
 import { isNode, isPointerEvent, windowOf } from "../lib/realms";
 import { listenForZoomKeys } from "../lib/zoom";
+import { PanelVisible } from "../lib/panelVisibility";
 import { addToolMenuOwner, syncActiveToolMenu, type ToolMenuOwner } from "../lib/toolMenuSync";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
@@ -91,20 +92,25 @@ function HeaderEnd() {
 
 function ToolPanel({ api }: IDockviewPanelProps) {
   const { panels } = useContext(Tools);
-  const [visible, setVisible] = useState(api.isVisible);
+  // Design stays mounted once seen, so `mounted` can outlast `shown`.
+  const [shown, setShown] = useState(api.isVisible);
+  const [mounted, setMounted] = useState(api.isVisible);
   useLayoutEffect(() => {
     const subscription = api.onDidVisibilityChange((event) => {
-      if (api.id !== "design" || event.isVisible) setVisible(event.isVisible);
+      setShown(event.isVisible);
+      if (api.id !== "design" || event.isVisible) setMounted(event.isVisible);
     });
     return () => {
       subscription.dispose();
     };
   }, [api]);
   return (
-    visible && (
-      <div className={api.id === "sessions" ? "stream-sessions" : "stream-tab-scroll"}>
-        {panels[api.id]}
-      </div>
+    mounted && (
+      <PanelVisible.Provider value={shown}>
+        <div className={api.id === "sessions" ? "stream-sessions" : "stream-tab-scroll"}>
+          {panels[api.id]}
+        </div>
+      </PanelVisible.Provider>
     )
   );
 }

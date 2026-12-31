@@ -1,0 +1,122 @@
+[
+  {
+    "name": "a plain skin",
+    "source": "export default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "require in a line comment",
+    "source": "// require a soft shadow under the clip\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "import and require in a block comment",
+    "source": "/* Don't import anything or require( a library ).\n   import x from 'y'; */\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "the words in strings",
+    "source": "const notes = [\"require(\", 'import x from \"y\"', \"importScripts('a.js')\"];\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "the words in a template literal",
+    "source": "const label = `import(${1 + 1}) and require(\"fs\")`;\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "the words in a regular expression",
+    "source": "const loads = /require\\(|import\\(/g;\nexport default function skin(context) { return loads.test('') ? {} : {}; }",
+    "problems": []
+  },
+  {
+    "name": "a regular expression holding a quote",
+    "source": "const quote = /'/;\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "identifiers that contain the words",
+    "source": "const important = 1; const requirement = 2; const reimport = 3;\nexport default function skin(context) { return { important, requirement, reimport }; }",
+    "problems": []
+  },
+  {
+    "name": "properties named like the words",
+    "source": "const options = { import: true, require: false };\nconst rule = options.require;\nexport default function skin(context) { return options.import ? {} : {}; }",
+    "problems": []
+  },
+  {
+    "name": "Array.from and import.meta",
+    "source": "const letters = Array.from(\"abc\");\nconst here = import.meta.url;\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "division after a call",
+    "source": "const half = Math.max(1, 2) / 2; const third = half / 3;\nexport default function skin(context) { return {}; }",
+    "problems": []
+  },
+  {
+    "name": "an import declaration",
+    "source": "import * as THREE from \"https://example.com/three.js\";\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a named import",
+    "source": "import { Mesh } from 'three';\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a side-effect import",
+    "source": "import \"https://example.com/x.js\";\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a dynamic import",
+    "source": "export default async function skin(context) { await import (\"https://example.com\"); return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a dynamic import inside a template expression",
+    "source": "const loaded = `${import(\"https://example.com\")}`;\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a dynamic import read as a regular expression after an object literal",
+    "source": "const x = {} / import(\"./x.js\") / 1;\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "a re-export from elsewhere",
+    "source": "export * from \"https://example.com/x.js\";\nexport default function skin(context) { return {}; }",
+    "problems": ["import"]
+  },
+  {
+    "name": "importScripts",
+    "source": "export default function skin(context) { self.importScripts(\"x.js\"); return {}; }",
+    "problems": ["import_scripts"]
+  },
+  {
+    "name": "require",
+    "source": "const fs = require(\"fs\");\nexport default function skin(context) { return {}; }",
+    "problems": ["require"]
+  },
+  {
+    "name": "require after a comment that mentions it",
+    "source": "// require is not available here\nconst fs = require ('fs');\nexport default function skin(context) { return {}; }",
+    "problems": ["require"]
+  },
+  {
+    "name": "no default export",
+    "source": "function skin(context) { return {}; }",
+    "problems": ["no_default_export"]
+  },
+  {
+    "name": "a default export only in a comment or string",
+    "source": "// export default function skin() {}\nconst text = \"export default\";\nfunction skin(context) { return {}; }",
+    "problems": ["no_default_export"]
+  },
+  {
+    "name": "an empty module",
+    "source": "  \n ",
+    "problems": ["empty"]
+  }
+]

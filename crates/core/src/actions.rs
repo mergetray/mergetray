@@ -233,6 +233,37 @@ pub enum Action {
     },
     /// Puts Dingus back on the bundled persona.
     ResetDingusPersona,
+    /// Saves a skin for Dingus, or replaces a saved one's look (`skin_id`) when refining it.
+    SaveDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+        name: String,
+        #[serde(default)]
+        description: String,
+        source: String,
+        picture: String,
+    },
+    RenameDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        name: String,
+    },
+    /// Edits what a skin was asked to be, without rewriting the skin.
+    DescribeDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        description: String,
+    },
+    DeleteDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// Puts a saved skin on Dingus, or the wizard when `skin_id` is empty.
+    UseDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+    },
+    /// Saves the skin in a shared skin file's `contents` as a new skin.
+    ImportDingusSkin {
+        contents: String,
+    },
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -598,6 +629,11 @@ pub enum Action {
         stream_id: StreamId,
         kind: crate::domain::StreamKind,
     },
+    /// Pin or unpin the stream at the top of the sidebar.
+    SetStreamPinned {
+        stream_id: StreamId,
+        pinned: bool,
+    },
     /// Link another external source to an existing stream, such as a second
     /// issue that will be solved in the same pull request. The first issue a
     /// person links moves a stream that hasn't started work to the issue's
@@ -750,6 +786,16 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         provider: Option<SessionProvider>,
+    },
+    /// Start an agent session that adds the design tokens a person approved
+    /// to the stream's repository's own theme (Tailwind `@theme` or config,
+    /// or CSS variables), light and dark, without changing any usage.
+    AddDesignTokens {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        tokens: Vec<crate::design_tokens::ApprovedToken>,
     },
     /// Save what preview setup found for the stream's repository: the
     /// command that serves it, or why it can't be served.
@@ -1451,6 +1497,27 @@ impl Action {
                 "key": "[redacted]",
             })
             .to_string(),
+            // A skin's module and picture stay out of the action log; their sizes are enough.
+            Self::SaveDingusSkin {
+                skin_id,
+                name,
+                description,
+                source,
+                picture,
+            } => serde_json::json!({
+                "type": "save_dingus_skin",
+                "skinId": skin_id,
+                "name": name,
+                "description": description,
+                "sourceBytes": source.len(),
+                "pictureBytes": picture.len(),
+            })
+            .to_string(),
+            Self::ImportDingusSkin { contents } => serde_json::json!({
+                "type": "import_dingus_skin",
+                "contentsBytes": contents.len(),
+            })
+            .to_string(),
             // Typed text can be a password, so the log keeps only its length.
             Self::SimulatorInput {
                 stream_id,
@@ -1498,6 +1565,10 @@ impl Action {
             | Self::RenameDevice { .. }
             | Self::SetDingusPersona { .. }
             | Self::ResetDingusPersona
+            | Self::RenameDingusSkin { .. }
+            | Self::DescribeDingusSkin { .. }
+            | Self::DeleteDingusSkin { .. }
+            | Self::UseDingusSkin { .. }
             | Self::SetRemoteAccessConfig { .. }
             | Self::CreatePairingCode
             | Self::CancelPairingCode
@@ -1549,6 +1620,7 @@ impl Action {
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
             | Self::SetStreamKind { .. }
+            | Self::SetStreamPinned { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
@@ -1570,6 +1642,7 @@ impl Action {
             | Self::SetUpPreview { .. }
             | Self::DetectDesignSystem { .. }
             | Self::CreateDesignSystem { .. }
+            | Self::AddDesignTokens { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }
@@ -1705,6 +1778,16 @@ pub enum ActionOutcome {
     DingusPersonaSaved {
         persona: crate::sessions::DingusPersona,
     },
+    DingusSkinSaved {
+        skin: crate::dingus_skins::DingusSkin,
+    },
+    DingusSkinDeleted {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// The skin Dingus wears now; none means the wizard.
+    DingusSkinChosen {
+        skin_id: Option<crate::ids::DingusSkinId>,
+    },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
     },
@@ -1791,6 +1874,9 @@ pub enum ActionOutcome {
         stream: Stream,
     },
     StreamKindSet {
+        stream: Stream,
+    },
+    StreamPinnedSet {
         stream: Stream,
     },
     /// The context doc's text or its waiting proposals changed.
@@ -1999,6 +2085,7 @@ impl ActionOutcome {
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
             | Self::StreamKindSet { stream }
+            | Self::StreamPinnedSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -2035,6 +2122,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -2095,6 +2185,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }
@@ -2119,6 +2212,7 @@ impl ActionOutcome {
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
             | Self::StreamKindSet { .. }
+            | Self::StreamPinnedSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }

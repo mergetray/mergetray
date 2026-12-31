@@ -1,6 +1,7 @@
-// "How it works": six beats on a scroll spine. Each figure is the app itself,
-// on its in-memory browser mock (built into /demo/), playing a short scene
-// about the change that made this page.
+// "How it works": eight beats on a scroll spine. Most figures are the app
+// itself, on its in-memory browser mock (built into /demo/), playing a short
+// scene about the change that made this page; Dingus is a video and Privacy
+// shows the ping.
 
 /* ---------- 01 Streams, 02 The planning loop: the app itself ---------- */
 
@@ -219,6 +220,57 @@ function mountWorkflows(figure) {
   });
 }
 
+/* ---------- 07 Dingus ---------- */
+
+// The promo video, with its controls always showing. It plays muted (browsers
+// only autoplay muted video) while it's in view and pauses once it leaves. As
+// soon as the visitor plays, pauses or unmutes it themselves, scrolling stops
+// driving it: it's never re-muted, and never played after they paused it. With
+// reduced motion it doesn't play on its own. If the browser refuses to
+// autoplay, the poster and controls stay.
+function mountDingus(figure) {
+  const video = figure.querySelector("video");
+  if (!video) return;
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let visible = false;
+  let theirs = false;
+  // What this script last asked for, so a play or pause it didn't ask for is
+  // known to be the visitor's.
+  let asked = null;
+  video.addEventListener("play", () => {
+    if (asked !== "play") theirs = true;
+  });
+  video.addEventListener("pause", () => {
+    if (asked !== "pause") theirs = true;
+  });
+  video.addEventListener("volumechange", () => {
+    if (!video.muted) theirs = true;
+  });
+  const update = () => {
+    if (theirs) return;
+    if (visible && !still.matches) {
+      asked = "play";
+      // Refused autoplay (Low Power Mode, data saver) rejects, and so does a
+      // pause() that interrupts play(); the controls are there either way. A
+      // play the visitor starts after a refusal is theirs.
+      video.play().catch(() => {
+        if (asked === "play" && video.paused) asked = null;
+      });
+    } else if (!video.paused) {
+      asked = "pause";
+      video.pause();
+    }
+  };
+  still.addEventListener("change", update);
+  new IntersectionObserver(
+    ([entry]) => {
+      visible = entry.isIntersecting;
+      update();
+    },
+    { threshold: 0.4 },
+  ).observe(figure);
+}
+
 /* ---------- Spine ---------- */
 
 function mountSpine(section) {
@@ -283,6 +335,7 @@ const FIGURES = {
   review: mountReview,
   "pull-request": mountPullRequest,
   workflows: mountWorkflows,
+  dingus: mountDingus,
 };
 
 /* ---------- Glow ---------- */

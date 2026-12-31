@@ -6,7 +6,12 @@ import { SettingsGroup } from "./SettingsGroup";
 import { Button } from "./Button";
 import { Checkbox } from "./Checkbox";
 import { apiErrorOf } from "../api";
-import { useDispatch, useLaunchTelemetryStatus, useSettings } from "../api/queries";
+import {
+  useAssistantName,
+  useDispatch,
+  useLaunchTelemetryStatus,
+  useSettings,
+} from "../api/queries";
 import type { LaunchTelemetryState } from "../api/backend";
 import type { Settings } from "../bindings/Settings";
 import type { SettingsSection } from "../bindings/SettingsSection";
@@ -30,60 +35,62 @@ import { useScrolledHead } from "./useScrolledHead";
 /** Settings sections still shown here; legacy Triggers and Archived streams redirect in App. */
 export type SettingsTab = Exclude<SettingsSection, "triggers" | "completed">;
 
-const shortcuts = {
-  Navigation: [
-    ["New stream", "⌘N or ⌃N"],
-    ["Quick stream", "⌘⇧N or ⌃⇧N"],
-    ["Next stream that needs you", "⌘J"],
-    ["Back / forward", "⌘[ / ⌘]"],
-    ["Show or hide the sidebar", "⌘B"],
-    ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
-    ["Show or hide Dingus the Oracle", "⌘D"],
-    ["Open or close Dingus's chat", "⌘⇧D"],
-    ["Search stream titles and intents", "/"],
-    ["Open the first stream search result", "Return"],
-    ["Find text in the open stream", "⌘F or ⌃F"],
-    ["Next / previous find match", "Return / ⇧Return"],
-    ["Close find", "Esc"],
-    ["Submit the current dialog or form", "⌘↩ or ⌃↩"],
-    ["Show or hide Vimium hints", "⌘;"],
-    ["Correct a hint / dismiss hints", "Backspace / Esc"],
-  ],
-  "Sessions and layout": [
-    ["Previous / next session", "⌘⇧[ / ⌘⇧]"],
-    ["Switch focused tabs", "← / →"],
-    ["First / last focused tab", "Home / End"],
-    ["Send a prompt / insert a line break", "Return / ⇧Return"],
-    ["Choose a command or file in a prompt", "/ or @"],
-    ["Navigate prompt options", "↑ / ↓"],
-    ["Accept a prompt option / close the picker", "Return or Tab / Esc"],
-    ["Accept a suggested prompt / dismiss it", "Tab or → / Esc"],
-    ["Resize the focused sidebar divider", "← / →"],
-    ["Resize the docked terminal from its divider (hold Shift for larger steps)", "↑ / ↓"],
-    ["Post or save a review comment / cancel editing", "⌘↩ or ⌃↩ / Esc"],
-    ["Delete a selected workflow step or connection", "Backspace or Delete"],
-  ],
-  "Rich text editing": [
-    ["Bold / italic / underline", "⌘B / ⌘I / ⌘U"],
-    ["Inline code / highlight selection", "⌘E / ⌘⇧H"],
-    ["Strikethrough", "⌘⇧S or ⌘⇧X"],
-    ["Link selected text", "⌘K"],
-    ["Undo / redo", "⌘Z / ⌘⇧Z or ⌘Y"],
-    ["Select block text, then all blocks", "⌘A, then ⌘A"],
-    ["Duplicate a block or selection", "⌘D"],
-    ["Move blocks up / down", "⌘⇧↑ / ⌘⇧↓"],
-    ["Toggle a task or insert a paragraph after a block", "⌘↩"],
-    ["Change block type", "⌘⌥0–6 or ⌘⌥8"],
-    ["Open the block menu in an empty paragraph", "/"],
-    ["Browse menu / choose / dismiss", "↑ or ↓ / Return or Tab / Esc"],
-    ["Indent / outdent a list item", "Tab / ⇧Tab"],
-    ["Start a new block / line within text", "Return / ⇧Return"],
-    ["Select current block / clear block selection", "Esc / Esc again"],
-    ["Move / extend block selection", "↑ or ↓ / ⇧↑ or ⇧↓"],
-    ["Edit selected text block / delete selected blocks", "Return / Delete or Backspace"],
-    ["Table: next cell / next row (hold Shift to reverse)", "Tab / Return"],
-  ],
-} as const;
+/** The keyboard shortcuts, with the assistant called `name`. */
+const shortcutsFor = (name: string) =>
+  ({
+    Navigation: [
+      ["New stream", "⌘N or ⌃N"],
+      ["Quick stream", "⌘⇧N or ⌃⇧N"],
+      ["Next stream that needs you", "⌘J"],
+      ["Back / forward", "⌘[ / ⌘]"],
+      ["Show or hide the sidebar", "⌘B"],
+      ["Zoom in / out / actual size", "⌘+ or ⌘= / ⌘- / ⌘0"],
+      [`Show or hide ${name} the Oracle`, "⌘D"],
+      [`Open or close ${name}'s chat`, "⌘⇧D"],
+      ["Search stream titles and intents", "/"],
+      ["Open the first stream search result", "Return"],
+      ["Find text in the open stream", "⌘F or ⌃F"],
+      ["Next / previous find match", "Return / ⇧Return"],
+      ["Close find", "Esc"],
+      ["Submit the current dialog or form", "⌘↩ or ⌃↩"],
+      ["Show or hide Vimium hints", "⌘;"],
+      ["Correct a hint / dismiss hints", "Backspace / Esc"],
+    ],
+    "Sessions and layout": [
+      ["Previous / next session", "⌘⇧[ / ⌘⇧]"],
+      ["Switch focused tabs", "← / →"],
+      ["First / last focused tab", "Home / End"],
+      ["Send a prompt / insert a line break", "Return / ⇧Return"],
+      ["Choose a command or file in a prompt", "/ or @"],
+      ["Navigate prompt options", "↑ / ↓"],
+      ["Accept a prompt option / close the picker", "Return or Tab / Esc"],
+      ["Accept a suggested prompt / dismiss it", "Tab or → / Esc"],
+      ["Resize the focused sidebar divider", "← / →"],
+      ["Resize the docked terminal from its divider (hold Shift for larger steps)", "↑ / ↓"],
+      ["Post or save a review comment / cancel editing", "⌘↩ or ⌃↩ / Esc"],
+      ["Delete a selected workflow step or connection", "Backspace or Delete"],
+    ],
+    "Rich text editing": [
+      ["Bold / italic / underline", "⌘B / ⌘I / ⌘U"],
+      ["Inline code / highlight selection", "⌘E / ⌘⇧H"],
+      ["Strikethrough", "⌘⇧S or ⌘⇧X"],
+      ["Link selected text", "⌘K"],
+      ["Undo / redo", "⌘Z / ⌘⇧Z or ⌘Y"],
+      ["Select block text, then all blocks", "⌘A, then ⌘A"],
+      ["Duplicate a block or selection", "⌘D"],
+      ["Move blocks up / down", "⌘⇧↑ / ⌘⇧↓"],
+      ["Toggle a task or insert a paragraph after a block", "⌘↩"],
+      ["Change block type", "⌘⌥0–6 or ⌘⌥8"],
+      ["Open the block menu in an empty paragraph", "/"],
+      ["Browse menu / choose / dismiss", "↑ or ↓ / Return or Tab / Esc"],
+      ["Indent / outdent a list item", "Tab / ⇧Tab"],
+      ["Start a new block / line within text", "Return / ⇧Return"],
+      ["Select current block / clear block selection", "Esc / Esc again"],
+      ["Move / extend block selection", "↑ or ↓ / ⇧↑ or ⇧↓"],
+      ["Edit selected text block / delete selected blocks", "Return / Delete or Backspace"],
+      ["Table: next cell / next row (hold Shift to reverse)", "Tab / Return"],
+    ],
+  }) as const;
 
 const themes: { value: ThemeMode; label: string }[] = [
   { value: "system", label: "System" },
@@ -149,6 +156,7 @@ export function SettingsView({
   onRegisterRepository,
 }: SettingsViewProps) {
   const head = useScrolledHead();
+  const name = useAssistantName();
   return (
     <div className="main-content stream-content">
       {/* Stays at the top; casts a shadow below the tabs once the page scrolls. */}
@@ -168,7 +176,7 @@ export function SettingsView({
           items={[
             { value: "general", label: "General" },
             { value: "agents", label: "Agents" },
-            { value: "dingus", label: "Dingus" },
+            { value: "dingus", label: name },
             { value: "repositories", label: "Repositories" },
             { value: "remote-access", label: "Remote access" },
             { value: "worktrees", label: "Worktrees" },
@@ -202,6 +210,7 @@ export function SettingsView({
 }
 
 function GeneralSettings() {
+  const name = useAssistantName();
   const query = useSettings();
   const save = useDispatch();
   const settings = query.data;
@@ -368,22 +377,6 @@ function GeneralSettings() {
                 Split sidebar streams into Planning and Delivery sections.
               </p>
             </div>
-            <div className="flex flex-col gap-1">
-              <Switch
-                checked={settings.alphaFeatures.includes("voice_for_dingus")}
-                onChange={(on) => {
-                  change({
-                    ...settings,
-                    alphaFeatures: toggled(settings.alphaFeatures, "voice_for_dingus", on),
-                  });
-                }}
-                label="Voice for Dingus"
-                disabled={busy}
-              />
-              <p className="text-[var(--text-muted)]">
-                Talk to Dingus and hear him answer. Set it up in the Dingus tab.
-              </p>
-            </div>
           </SettingsGroup>
         </>
       )}
@@ -393,7 +386,7 @@ function GeneralSettings() {
         description="Keys for moving around and editing."
       >
         <p>⌘ Command · ⌃ Control · ⌥ Option · ⇧ Shift · ↩ Return</p>
-        {Object.entries(shortcuts).map(([group, rows]) => (
+        {Object.entries(shortcutsFor(name)).map(([group, rows]) => (
           <section key={group}>
             <h3>{group}</h3>
             {group === "Rich text editing" && (

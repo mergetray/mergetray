@@ -357,6 +357,7 @@ it("uploads picked, dropped, and pasted Finder files to the remote host for remo
       note: null,
       workType: null,
       kind: "delivery",
+      pinnedAt: null,
       deviceId: "dev-studio",
       createdAt: 0,
       updatedAt: 0,
@@ -424,4 +425,206 @@ it("attaches every file type, archives included: agents inspect them with their 
     expect(host.querySelector('[title="/Users/me/spec.pdf"]')).not.toBeNull();
   });
   expect(host.querySelector('[role="alert"]')).toBeNull();
+});
+
+const STREAM = "0f8e6f8c-3c1e-4a49-9d4b-1c2f3e4d5a6b";
+
+function box(left: number, top: number, width: number, height: number): DOMRect {
+  return new DOMRect(left, top, width, height);
+}
+
+function StatefulComposer({
+  initial = "",
+  onText,
+  control,
+}: {
+  initial?: string;
+  onText?: (text: string) => void;
+  /** Receives a way to change the draft from outside, as "Ask Dingus" does. */
+  control?: (setText: (text: string) => void) => void;
+}) {
+  const [text, setText] = useState(initial);
+  control?.(setText);
+  const [files, setFiles] = useState<string[]>([]);
+  return (
+    <QueryClientProvider client={queryClient}>
+      {/* Dingus's panel: files dropped anywhere on it go to its composer. */}
+      <div className="panel" data-file-drop="">
+        <div className="transcript" />
+        <SessionComposer
+          streamId="stream-1"
+          provider="codex"
+          text={text}
+          onTextChange={(next) => {
+            onText?.(next);
+            setText(next);
+          }}
+          files={files}
+          setFiles={setFiles}
+          choice={{ model: "gpt-6", effort: "medium" }}
+          onChoiceChange={vi.fn()}
+          onSubmit={vi.fn()}
+          placeholder="Ask"
+          label="Prompt"
+          action="Send"
+          disabled={false}
+          allowDefault
+        />
+      </div>
+    </QueryClientProvider>
+  );
+}
+
+it("takes files dropped anywhere on the panel it's in, showing a drop target while they're dragged", async () => {
+  act(() => {
+    root.render(<StatefulComposer />);
+  });
+  await vi.waitFor(() => {
+    expect(dragListeners.length).toBeGreaterThan(0);
+  });
+  const panel = host.querySelector(".panel");
+  const form = host.querySelector("form");
+  if (panel === null || form === null) throw new Error("no panel");
+  vi.spyOn(panel, "getBoundingClientRect").mockReturnValue(box(0, 0, 400, 600));
+  vi.spyOn(form, "getBoundingClientRect").mockReturnValue(box(0, 500, 400, 100));
+
+  // Over the transcript, well above the composer.
+  act(() => {
+    dragListeners.at(-1)?.({ type: "over", x: 200, y: 100 });
+  });
+  expect(form.classList.contains("drop-target")).toBe(true);
+  expect(form.textContent).toContain("Drop to attach");
+  act(() => {
+    dragListeners.at(-1)?.({ type: "over", x: 600, y: 100 });
+  });
+  expect(form.classList.contains("drop-target")).toBe(false);
+
+  act(() => {
+    dragListeners.at(-1)?.({ type: "drop", paths: ["/Users/me/notes.txt"], x: 200, y: 100 });
+  });
+  await vi.waitFor(() => {
+    expect(host.textContent).toContain("notes.txt");
+  });
+  expect(form.classList.contains("drop-target")).toBe(false);
+});
+
+function textarea(): HTMLTextAreaElement {
+  const found = host.querySelector("textarea");
+  if (found === null) throw new Error("no textarea");
+  return found;
+}
+
+function type(value: string) {
+  const field = textarea();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+      field,
+      value,
+    );
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function chips(): string[] {
+  return [...host.querySelectorAll(".composer-mention")].map((chip) => chip.textContent);
+}
+
+it("shows a stream named at the start of the message as a chip before what's typed", () => {
+  const onText = vi.fn();
+  act(() => {
+    root.render(
+      <StatefulComposer initial={`[Fix login](mergetray://stream/${STREAM}) `} onText={onText} />,
+    );
+  });
+  expect(chips()).toEqual(["Fix login"]);
+  expect(textarea().value).toBe("");
+
+  type("what's left?");
+  expect(onText).toHaveBeenLastCalledWith(`[Fix login](mergetray://stream/${STREAM}) what's left?`);
+  expect(textarea().value).toBe("what's left?");
+  expect(chips()).toEqual(["Fix login"]);
+});
+
+it("removes the chip with Backspace at the start of the text, or its own button", () => {
+  const onText = vi.fn();
+  act(() => {
+    root.render(
+      <StatefulComposer
+        initial={`[Fix login](mergetray://stream/${STREAM}) why?`}
+        onText={onText}
+      />,
+    );
+  });
+  const field = textarea();
+  // Backspace inside the text edits the text.
+  field.setSelectionRange(2, 2);
+  const inside = new KeyboardEvent("keydown", {
+    key: "Backspace",
+    bubbles: true,
+    cancelable: true,
+  });
+  act(() => {
+    field.dispatchEvent(inside);
+  });
+  expect(inside.defaultPrevented).toBe(false);
+  expect(chips()).toEqual(["Fix login"]);
+
+  field.setSelectionRange(0, 0);
+  const start = new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true });
+  act(() => {
+    field.dispatchEvent(start);
+  });
+  expect(start.defaultPrevented).toBe(true);
+  expect(onText).toHaveBeenLastCalledWith("why?");
+  expect(chips()).toEqual([]);
+
+  act(() => {
+    root.render(
+      <StatefulComposer
+        key="docs"
+        initial={`[Docs](mergetray://stream/${STREAM}) `}
+        onText={onText}
+      />,
+    );
+  });
+  click("Remove Docs");
+  expect(chips()).toEqual([]);
+});
+
+it("re-measures the field's height when a chip is added to or removed from a typed draft", () => {
+  let setText: ((text: string) => void) | undefined;
+  act(() => {
+    root.render(
+      <StatefulComposer
+        control={(set) => {
+          setText = set;
+        }}
+      />,
+    );
+  });
+  const field = textarea();
+  field.style.lineHeight = "24px";
+  // The indent the chip needs pushes the text onto a second line.
+  Object.defineProperty(field, "scrollHeight", {
+    configurable: true,
+    get: () => (field.style.textIndent === "" ? 24 : 48),
+  });
+  type("why is this taking so long");
+  expect(field.style.height).toBe("24px");
+
+  act(() => {
+    setText?.(`[Fix login](mergetray://stream/${STREAM}) why is this taking so long`);
+  });
+  expect(chips()).toEqual(["Fix login"]);
+  expect(field.value).toBe("why is this taking so long");
+  expect(field.style.height).toBe("48px");
+
+  field.setSelectionRange(0, 0);
+  act(() => {
+    field.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(chips()).toEqual([]);
+  expect(field.style.height).toBe("24px");
 });

@@ -82,7 +82,7 @@ import {
   type DockedTerminal,
   type SessionSelection,
 } from "./SessionsPanel";
-import { ChevronIcon, NoteIcon, PlayIcon, BeakerIcon } from "./Icons";
+import { ChevronIcon, CloseIcon, NoteIcon, PinIcon, PlayIcon, BeakerIcon } from "./Icons";
 import type { DockviewApi } from "dockview-react";
 import {
   StreamToolDock,
@@ -136,6 +136,8 @@ interface StreamViewProps {
   ) => (error: unknown) => void;
   /** Design is showing, so the app hides its sidebar; false puts it back. */
   onMaximizePreview: (maximized: boolean) => void;
+  /** Closes the stream without changing it. */
+  onDismiss: () => void;
 }
 
 const StreamCodeTab = lazy(() =>
@@ -197,6 +199,7 @@ function StreamViewContent({
   onOpenWorkflow,
   onOpenWorkflowRun,
   onMaximizePreview,
+  onDismiss,
 }: StreamViewProps) {
   const deviceId = useStreamDevice(streamId);
   const localDeviceId = useDeviceIdentity().data?.id;
@@ -1213,6 +1216,22 @@ function StreamViewContent({
             />
           </div>
           <div className="stream-utility-actions">
+            <IconButton
+              size="standard"
+              pressed={stream.pinnedAt !== null}
+              label={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              title={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              disabled={dispatch.isPending}
+              onClick={() => {
+                dispatch.mutate({
+                  type: "set_stream_pinned",
+                  streamId: stream.id,
+                  pinned: stream.pinnedAt === null,
+                });
+              }}
+            >
+              <PinIcon />
+            </IconButton>
             {stream.note === null && !editingNote && (
               <IconButton
                 size="standard"
@@ -1274,6 +1293,16 @@ function StreamViewContent({
                 leaveWithAttention(action);
               }}
             />
+            <IconButton
+              className="stream-dismiss"
+              variant="outline"
+              size="standard"
+              label="Close stream"
+              title="Close stream"
+              onClick={onDismiss}
+            >
+              <CloseIcon />
+            </IconButton>
           </div>
         </div>
       </header>

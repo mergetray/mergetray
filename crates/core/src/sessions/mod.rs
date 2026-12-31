@@ -3,6 +3,7 @@
 //! normalized shape so a session can be understood without the provider.
 
 mod actions;
+pub(crate) mod agent_path;
 pub(crate) mod answer;
 pub(crate) mod antigravity;
 pub(crate) mod approval_level;

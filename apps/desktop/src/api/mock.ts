@@ -1,5 +1,9 @@
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import type { DingusPrompt } from "../bindings/DingusPrompt";
+import type { DingusSkin } from "../bindings/DingusSkin";
+import { assistantNameOf, MAX_ASSISTANT_NAME_CHARS } from "../lib/dingus/assistantName";
+import { sourceProblems } from "../lib/dingus/source";
+import { mockLeftOut, mockSkinSource } from "./mockDingusSkin";
 import type { PromptPart } from "../bindings/PromptPart";
 import defaultPersonaText from "../../../../crates/core/src/sessions/oracle/persona.md?raw";
 import limitsText from "../../../../crates/core/src/sessions/oracle/limits.md?raw";
@@ -104,6 +108,7 @@ import type { PullRequestSnapshot } from "../bindings/PullRequestSnapshot";
 import type { PullRequestTimelineItem } from "../bindings/PullRequestTimelineItem";
 import type { Readiness } from "../bindings/Readiness";
 import type { RuleId } from "../bindings/RuleId";
+import type { WaitingOn } from "../bindings/WaitingOn";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
 import type { CallToAction } from "../bindings/CallToAction";
 import type { NextStep } from "../bindings/NextStep";
@@ -152,6 +157,7 @@ import { mockMetrics } from "./mockMetrics";
 import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw";
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
 import { setTask } from "../lib/markdownTasks";
+import { previewSetupProposal } from "../lib/previewSetupProposal";
 import { waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
@@ -195,6 +201,63 @@ let updateStatus: UpdateStatus = {
 };
 /** The person's own persona for Dingus, or null on the bundled default. */
 let dingusPersona: string | null = null;
+/** Dingus's saved skins, newest first, and the one in use (null for the wizard). */
+let dingusSkins: DingusSkin[] = [];
+let activeDingusSkin: string | null = null;
+
+/** The line the core adds when a skin names the assistant. */
+function activeSkinNamePart(): PromptPart[] {
+  const skin = dingusSkins.find((candidate) => candidate.id === activeDingusSkin);
+  return skin === undefined
+    ? []
+    : [
+        {
+          title: "Name",
+          source: "live",
+          text: `The person has named you ${assistantNameOf(skin)}; answer to it.`,
+        },
+      ];
+}
+
+/** Roughly the core's checks (`crates/core/src/dingus_skins.rs`); its tests are the real check. */
+function checkedMockSkin(name: string, source: string, picture: string): string {
+  const trimmed = name.trim();
+  if (trimmed === "") fail({ kind: "invalid", message: "Give the skin a name." });
+  if (/\p{Cc}/u.test(trimmed))
+    fail({ kind: "invalid", message: "A skin's name has to fit on one line." });
+  if (Array.from(trimmed).length > MAX_ASSISTANT_NAME_CHARS)
+    fail({
+      kind: "invalid",
+      message: `A skin's name can be at most ${String(MAX_ASSISTANT_NAME_CHARS)} characters.`,
+    });
+  const problems = sourceProblems(source);
+  if (problems.length > 0) fail({ kind: "invalid", message: problems.join(" ") });
+  if (!picture.startsWith("data:image/png;base64,"))
+    fail({ kind: "invalid", message: "A skin needs a picture, as a PNG data URL." });
+  return trimmed;
+}
+
+function mockSkin(id: string): DingusSkin {
+  const skin = dingusSkins.find((candidate) => candidate.id === id);
+  if (skin === undefined) fail({ kind: "not_found", message: `Dingus skin ${id} does not exist` });
+  return skin;
+}
+
+function addMockSkin(name: string, description: string, source: string, picture: string) {
+  const now = Date.now();
+  const skin: DingusSkin = {
+    id: crypto.randomUUID(),
+    name: checkedMockSkin(name, source, picture),
+    description: description.trim(),
+    source,
+    picture,
+    leftOut: mockLeftOut(source),
+    createdAt: now,
+    updatedAt: now,
+  };
+  dingusSkins = [skin, ...dingusSkins];
+  return skin;
+}
 
 /** Roughly what the core composes; the core's tests are the real check. */
 function mockDingusPrompt(): DingusPrompt {
@@ -210,6 +273,7 @@ function mockDingusPrompt(): DingusPrompt {
       source: dingusPersona === null ? "default" : "customized",
       text: dingusPersona ?? defaultText,
     },
+    ...activeSkinNamePart(),
     { title: "Hard limits", source: "fixed", text: limitsText.trim() },
     {
       title: "How they talk",
@@ -231,7 +295,7 @@ function mockDingusPrompt(): DingusPrompt {
     text: `Open streams at session start (call list_streams for live details):\n${streams
       .filter((s) => s.origin !== "oracle")
       .slice(0, 25)
-      .map((s) => `- "${s.title}"`)
+      .map((s) => `- [${s.title.replace(/[\\[\]]/g, "\\$&")}](mergetray://stream/${s.id})`)
       .join(
         "\n",
       )}\n\nWorkspace: ~/.mergetray/dev/oracle (persistent Oracle scratch folder, no git repository).`,
@@ -691,6 +755,33 @@ const mockRuns = (state: "passing" | "pending") =>
 /** The stream's pull request in any state, if it has one. */
 function streamPull(streamId: StreamId): PullRequest | undefined {
   return mockPulls.find((p) => p.streamId === streamId);
+}
+
+/** As in the core (`status::base_pull_request`): the newest pull request in
+ *  the same repository whose head is this one's base. */
+function basePullOf(pull: PullRequest): PullRequest | undefined {
+  return mockPulls
+    .filter(
+      (base) =>
+        base.id !== pull.id &&
+        base.repo.owner === pull.repo.owner &&
+        base.repo.name === pull.repo.name &&
+        base.snapshot.headBranch === pull.snapshot.baseBranch,
+    )
+    .reduce<PullRequest | undefined>(
+      (newest, base) => (newest === undefined || base.createdAt > newest.createdAt ? base : newest),
+      undefined,
+    );
+}
+
+/** As in the core (`PullRequestSnapshot::pushed_since_changes_requested`). */
+function pushedSinceChangesRequested(snapshot: PullRequestSnapshot): boolean {
+  return (
+    snapshot.headSha !== "" &&
+    snapshot.changesRequestedOn.length > 0 &&
+    snapshot.changesRequestedOn.length === snapshot.changesRequestedBy.length &&
+    snapshot.changesRequestedOn.every((commit) => commit !== snapshot.headSha)
+  );
 }
 
 /** The stream's open pull request, if it has one. */
@@ -1738,6 +1829,23 @@ function runTurn(m: MockSession, text: string) {
       }, 1500);
       return;
     }
+    if (text === "streams") {
+      // Cites streams the way Dingus is told to, so their cards show.
+      const cited = streams.filter((s) => s.origin !== "oracle").slice(0, 3);
+      const link = (s: Stream) => `[${s.title}](mergetray://stream/${s.id})`;
+      const [first] = cited;
+      finishTurn(
+        m,
+        turnId,
+        [
+          first === undefined ? "No streams yet." : `Start with ${link(first)}; it's closest.`,
+          "",
+          ...cited.map((s) => `- ${link(s)}`),
+          `- [An old one](mergetray://stream/${crypto.randomUUID()})`,
+        ].join("\n"),
+      );
+      return;
+    }
     if (streamWorkflows.get(m.session.streamId)?.stage === "planning") {
       finishTurn(
         m,
@@ -2389,9 +2497,30 @@ function mockReadiness(stream: Stream): Readiness {
         "pr_changed_since_your_review",
       );
     }
-    return pr.snapshot.reviewRequestedFromViewer
-      ? make("needs_you", `Review #${pr.snapshot.number}`, target, "pr_review_requested_from_you")
-      : make("quiet", `#${pr.snapshot.number} doesn't need you`, target, "pr_not_yours");
+    if (pr.snapshot.reviewRequestedFromViewer)
+      return make(
+        "needs_you",
+        `Review #${pr.snapshot.number}`,
+        target,
+        "pr_review_requested_from_you",
+      );
+    // As in the core, once you've reviewed it, its author is next.
+    const by = pr.snapshot.author === null ? "" : ` (by ${pr.snapshot.author})`;
+    if (pr.snapshot.viewerReview === "changes_requested")
+      return make(
+        "waiting",
+        `Wait for changes on #${String(pr.snapshot.number)}${by}`,
+        target,
+        "pr_waiting_for_changes",
+      );
+    if (pr.snapshot.viewerReview === "approved")
+      return make(
+        "waiting",
+        `Wait for #${String(pr.snapshot.number)} to merge${by}`,
+        target,
+        "pr_you_approved",
+      );
+    return make("quiet", `#${pr.snapshot.number} doesn't need you`, target, "pr_not_yours");
   }
   const environment = environments.get(stream.id);
   if (
@@ -2413,7 +2542,18 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_push_needed",
     );
-  if (pr?.snapshot.changesRequestedBy.length || pr?.snapshot.reviewDecision === "changes_requested")
+  const changesRequested =
+    pr !== undefined &&
+    (pr.snapshot.changesRequestedBy.length > 0 ||
+      pr.snapshot.reviewDecision === "changes_requested");
+  // As in the core, once fixes are pushed and threads resolved, it's the
+  // reviewers' turn. (The core also counts a reply; the preview doesn't.)
+  const changesPushed =
+    pr !== undefined &&
+    changesRequested &&
+    pushedSinceChangesRequested(pr.snapshot) &&
+    pr.snapshot.unresolvedThreads === 0;
+  if (pr && changesRequested && !changesPushed)
     return make(
       "needs_you",
       `Address requested changes on #${String(pr.snapshot.number)}`,
@@ -2513,7 +2653,8 @@ function mockReadiness(stream: Stream): Readiness {
     pr.snapshot.mergeable === "mergeable" &&
     pr.snapshot.checks.state === "none" &&
     pr.snapshot.mergeState === "blocked" &&
-    pr.snapshot.reviewDecision !== "review_required"
+    pr.snapshot.reviewDecision !== "review_required" &&
+    !changesRequested
   )
     return make(
       "needs_you",
@@ -2527,8 +2668,25 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_checks_not_started",
     );
+  // As in the core, a stacked pull request waits for its base to merge.
+  const base = pr ? basePullOf(pr) : undefined;
+  const baseBlocks = base !== undefined && base.snapshot.state !== "merged";
+  const mergeableNow = pr !== undefined && canMerge(pr.snapshot) && !baseBlocks;
+  if (pr && mergeableNow && pr.snapshot.autoMerge)
+    return make(
+      "waiting",
+      `Wait for auto-merge of #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: true,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_auto_merge",
+    );
   // As in the core, a person still asked to review keeps it waiting.
-  if (pr?.snapshot.approvedBy.length && (pr.snapshot.autoMerge || !awaitingAPerson(pr.snapshot)))
+  if (pr?.snapshot.approvedBy.length && mergeableNow && !awaitingAPerson(pr.snapshot))
     return make(
       "needs_you",
       `Merge #${pr.snapshot.number}`,
@@ -2602,6 +2760,58 @@ function mockReadiness(stream: Stream): Readiness {
         mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
       },
       "pr_checks_pending",
+    );
+  const prTarget = (pull: PullRequest, mergeable: boolean) =>
+    ({
+      kind: "pull_request",
+      number: pull.snapshot.number,
+      url: pull.snapshot.url,
+      canMerge: mergeable,
+      mergeQueueEnabled: pull.snapshot.mergeQueueEnabled,
+    }) as const;
+  if (pr && changesPushed) {
+    const { number, changesRequestedBy: by, botReviewers } = pr.snapshot;
+    const name = (login: string) => (botReviewers.includes(login) ? `${login} (agent)` : login);
+    const [first = "", second] = by;
+    const who =
+      by.length > 2
+        ? `${name(first)} and ${String(by.length - 1)} others`
+        : second === undefined
+          ? name(first)
+          : `${name(first)} and ${name(second)}`;
+    return make(
+      "waiting",
+      `Wait for ${who} to re-review #${String(number)}`,
+      prTarget(pr, false),
+      "pr_awaiting_re_review",
+    );
+  }
+  const approved = pr !== undefined && !changesRequested && pr.snapshot.approvedBy.length > 0;
+  // Asking for review comes first unless it's approved or needs none.
+  if (
+    pr?.snapshot.reviewRequestedFrom.length === 0 &&
+    (approved || canMerge(pr.snapshot)) &&
+    base !== undefined &&
+    baseBlocks
+  ) {
+    const closed = base.snapshot.state === "closed";
+    const baseNumber = String(base.snapshot.number);
+    return make(
+      closed ? "needs_you" : "waiting",
+      closed
+        ? `Resolve base PR #${baseNumber} closed without merge`
+        : `Wait for #${baseNumber} to merge`,
+      prTarget(pr, false),
+      "pr_base_not_merged",
+    );
+  }
+  // As in the core, approved but GitHub won't merge it yet (branch protection).
+  if (pr && approved && !mergeableNow && pr.snapshot.reviewRequestedFrom.length === 0)
+    return make(
+      "waiting",
+      `Wait for merge eligibility on #${String(pr.snapshot.number)}`,
+      prTarget(pr, false),
+      "pr_merge_blocked",
     );
   if (pr) {
     const { number, reviewRequestedFrom: asked, reviewRequestedFromBots: bots } = pr.snapshot;
@@ -2682,7 +2892,12 @@ function mockReadiness(stream: Stream): Readiness {
     return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
   // An Issue whose build is under way waits on that build.
   if (isPlanning(stream.id) && openDeliveryOf(stream.id) !== null)
-    return make("waiting", "Waiting on its build", { kind: "nothing" }, "issue_building");
+    return make(
+      "waiting",
+      "Waiting on its build sub-stream",
+      { kind: "nothing" },
+      "issue_building",
+    );
   if (isPlanning(stream.id))
     return make("needs_you", planningLabel(stream), { kind: "sessions" }, "planning");
   if (sessionsHere.length === 0)
@@ -2727,6 +2942,7 @@ function seedTheirPullRequest(
     note: null,
     workType: null,
     kind: "delivery",
+    pinnedAt: null,
     deviceId: deviceIdentity.id,
     createdAt: now,
     updatedAt: now,
@@ -3175,6 +3391,32 @@ function mockStatus(stream: Stream): StreamStatus {
           ? [{ kind: "open_work" as const, streams: progress.work.total - progress.work.done }]
           : []),
       ];
+  // As in the core, a stacked pull request isn't ready while its base is open.
+  const base = pull ? basePullOf(pull) : undefined;
+  const baseBlocks = base !== undefined && base.snapshot.state !== "merged";
+  // As in the core, unread only makes a stream bold; it never places it.
+  const group: StreamStatus["group"] =
+    involvement === "team"
+      ? null
+      : done
+        ? "idle"
+        : sessions.some(
+              (m) =>
+                m.session.state === "waiting_for_approval" ||
+                m.session.state === "waiting_for_input",
+            ) ||
+            pendingActions.some(
+              (action) =>
+                action.rule === "approval_pending" || action.rule === "session_needs_input",
+            )
+          ? "needs_you"
+          : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
+            ? "working"
+            : pendingActions.some((action) => action.category === "needs_you")
+              ? "needs_you"
+              : own.category === "waiting"
+                ? "waiting"
+                : "idle";
   return {
     snooze,
     planning: isPlanning(stream.id),
@@ -3194,29 +3436,8 @@ function mockStatus(stream: Stream): StreamStatus {
       done && stream.closure !== null && stream.closure.closedAt > Date.now() - 7 * 86400000,
     involvement,
     involvementOverride,
-    // As in the core, unread only makes a stream bold; it never places it.
-    group:
-      involvement === "team"
-        ? null
-        : done
-          ? "idle"
-          : sessions.some(
-                (m) =>
-                  m.session.state === "waiting_for_approval" ||
-                  m.session.state === "waiting_for_input",
-              ) ||
-              pendingActions.some(
-                (action) =>
-                  action.rule === "approval_pending" || action.rule === "session_needs_input",
-              )
-            ? "needs_you"
-            : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
-              ? "working"
-              : pendingActions.some((action) => action.category === "needs_you")
-                ? "needs_you"
-                : own.category === "waiting"
-                  ? "waiting"
-                  : "idle",
+    group,
+    waitingOn: group === "waiting" ? mockWaitingOn(own.rule) : null,
     execution: sessions.map(({ session }) => ({
       sessionId: session.id,
       provider: session.provider,
@@ -3235,7 +3456,7 @@ function mockStatus(stream: Stream): StreamStatus {
           ? "closed_without_merge"
           : pr.isDraft
             ? "draft"
-            : canMerge(pr) && !awaitingAPerson(pr)
+            : canMerge(pr) && !awaitingAPerson(pr) && !baseBlocks
               ? "ready_to_merge"
               : "in_review"
       : sessions.some((m) => sessionSummary(m).changedFiles.length > 0)
@@ -3266,8 +3487,8 @@ function mockStatus(stream: Stream): StreamStatus {
             additions: pr.additions,
             deletions: pr.deletions,
             fetchedAt: pull.fetchedAt,
-            basePullRequest: null,
-            basePullRequestState: null,
+            basePullRequest: base?.snapshot.number ?? null,
+            basePullRequestState: base?.snapshot.state ?? null,
           }
         : null,
     descendants: {
@@ -3962,6 +4183,70 @@ function execute(action: Action, notify = true): ActionOutcome {
         dingusPersona = text === defaultPersonaText.trim() ? null : text;
         return { type: "dingus_persona_saved", persona: mockDingusPrompt().persona };
       }
+      case "save_dingus_skin": {
+        if (action.skinId === null) {
+          return {
+            type: "dingus_skin_saved",
+            skin: addMockSkin(action.name, action.description, action.source, action.picture),
+          };
+        }
+        const saved: DingusSkin = {
+          ...mockSkin(action.skinId),
+          name: checkedMockSkin(action.name, action.source, action.picture),
+          description: action.description.trim(),
+          source: action.source,
+          picture: action.picture,
+          leftOut: mockLeftOut(action.source),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === saved.id ? saved : skin));
+        return { type: "dingus_skin_saved", skin: saved };
+      }
+      case "rename_dingus_skin": {
+        const current = mockSkin(action.skinId);
+        const renamed: DingusSkin = {
+          ...current,
+          name: checkedMockSkin(action.name, current.source, current.picture),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === renamed.id ? renamed : skin));
+        return { type: "dingus_skin_saved", skin: renamed };
+      }
+      case "describe_dingus_skin": {
+        const current = mockSkin(action.skinId);
+        if (Array.from(action.description.trim()).length > 10_000)
+          fail({ kind: "invalid", message: "A description can be at most 10000 characters." });
+        const described: DingusSkin = {
+          ...current,
+          description: action.description.trim(),
+          updatedAt: Date.now(),
+        };
+        dingusSkins = dingusSkins.map((skin) => (skin.id === described.id ? described : skin));
+        return { type: "dingus_skin_saved", skin: described };
+      }
+      case "delete_dingus_skin":
+        mockSkin(action.skinId);
+        dingusSkins = dingusSkins.filter((skin) => skin.id !== action.skinId);
+        if (activeDingusSkin === action.skinId) activeDingusSkin = null;
+        return { type: "dingus_skin_deleted", skinId: action.skinId };
+      case "use_dingus_skin":
+        if (action.skinId !== null) mockSkin(action.skinId);
+        activeDingusSkin = action.skinId;
+        return { type: "dingus_skin_chosen", skinId: action.skinId };
+      case "import_dingus_skin": {
+        const file: unknown = JSON.parse(action.contents);
+        const field = (name: string): string => {
+          const value: unknown =
+            typeof file === "object" && file !== null ? Reflect.get(file, name) : undefined;
+          return typeof value === "string" ? value : "";
+        };
+        if (field("format") !== "mergetray-dingus-skin")
+          fail({ kind: "invalid", message: "That file isn't a Dingus skin." });
+        return {
+          type: "dingus_skin_saved",
+          skin: addMockSkin(field("name"), field("description"), field("source"), field("picture")),
+        };
+      }
       case "reset_dingus_persona":
         dingusPersona = null;
         return { type: "dingus_persona_saved", persona: mockDingusPrompt().persona };
@@ -4296,6 +4581,7 @@ function execute(action: Action, notify = true): ActionOutcome {
             (action.parentId !== null && findStream(action.parentId).kind === "issue")
               ? "delivery"
               : "issue"),
+          pinnedAt: null,
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -4355,6 +4641,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           note: null,
           workType: null,
           kind: "delivery",
+          pinnedAt: null,
           deviceId: deviceIdentity.id,
           createdAt: now,
           updatedAt: now,
@@ -4708,6 +4995,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           (streamWorkflows.get(stream.id)?.stage ?? "planning") !== "planning" ||
           stream.intent.trim() !== "" ||
           stream.note !== null ||
+          stream.pinnedAt !== null ||
           links.some((l) => l.streamId === stream.id) ||
           streams.some((s) => s.parentId === stream.id);
         if (touched)
@@ -4766,6 +5054,16 @@ function execute(action: Action, notify = true): ActionOutcome {
         stream.updatedAt = now;
         emit(actionId, stream, { type: "stream_kind_changed", from, to: action.kind }, now);
         return { type: "stream_kind_set", stream: { ...stream } };
+      }
+      case "set_stream_pinned": {
+        const stream = findStream(action.streamId);
+        if ((stream.pinnedAt !== null) === action.pinned) {
+          return { type: "stream_pinned_set", stream: { ...stream } };
+        }
+        stream.pinnedAt = action.pinned ? now : null;
+        stream.updatedAt = now;
+        emit(actionId, stream, { type: "stream_pinned_changed", pinned: action.pinned }, now);
+        return { type: "stream_pinned_set", stream: { ...stream } };
       }
       case "link_source": {
         const stream = findStream(action.streamId);
@@ -5233,6 +5531,23 @@ function execute(action: Action, notify = true): ActionOutcome {
           effort: null,
         });
       }
+      case "add_design_tokens": {
+        const stream = findStream(action.streamId);
+        const repository = repositoryOf(stream.id);
+        if (!repository)
+          fail({ kind: "invalid", message: "Adding design tokens needs a repository." });
+        if (!action.tokens.length) fail({ kind: "invalid", message: "No tokens to add." });
+        return execute({
+          type: "start_session",
+          executionPolicy: { kind: "ordinary" },
+          provider: action.provider ?? settings.defaultAgent ?? "codex",
+          streamId: stream.id,
+          prompt: `Add design tokens to ${repositoryLabel(repository)}`,
+          files: [],
+          model: null,
+          effort: null,
+        });
+      }
       case "set_up_preview": {
         const stream = findStream(action.streamId);
         const repository = repositoryOf(stream.id);
@@ -5255,32 +5570,52 @@ function execute(action: Action, notify = true): ActionOutcome {
         });
         if (outcome.type !== "session_started") return outcome;
         previewSetups.set(repository.id, { sessionId: outcome.session.id, working: true });
-        // Plays the agent: it finds two servers and saves them.
+        // Plays the agent: it finds three servers and asks to save them.
         setTimeout(() => {
-          previewSetups.set(repository.id, { sessionId: outcome.session.id, working: false });
-          execute({
-            type: "save_preview_setup",
-            streamId: stream.id,
-            setup: {
-              kind: "servers",
-              servers: [
-                {
-                  name: "Web app",
-                  command: "pnpm install && pnpm dev:web",
-                  teardownCommand: "",
-                  url: "",
-                },
-                { name: "Docs", command: "pnpm dev:docs", teardownCommand: "", url: "" },
-                {
-                  name: "iOS app",
-                  command:
-                    'xcodebuild -scheme App -destination id="$UDID" -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID" build && xcrun simctl launch "$UDID" com.example.app && echo "MERGETRAY_PREVIEW_SIMULATOR=$UDID"',
-                  teardownCommand: 'xcrun simctl delete "MergeTray $MERGETRAY_STREAM_ID"',
-                  url: "",
-                },
-              ],
+          const m = mockSessions.find((item) => item.session.id === outcome.session.id);
+          if (!m) return;
+          const servers = [
+            {
+              name: "Web app",
+              command:
+                '([ -d node_modules ] || pnpm install) && PORT=$(python3 -c \'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()\') && echo "MERGETRAY_PREVIEW_URL=http://localhost:$PORT" && exec pnpm dev:web --port "$PORT"',
+              teardownCommand: "",
             },
+            { name: "Docs", command: "pnpm dev:docs", teardownCommand: "" },
+            {
+              name: "iOS app",
+              command:
+                'xcodebuild -scheme App -destination id="$UDID" -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID" build && xcrun simctl launch "$UDID" com.example.app && echo "MERGETRAY_PREVIEW_SIMULATOR=$UDID"',
+              teardownCommand: 'xcrun simctl delete "MergeTray $MERGETRAY_STREAM_ID"',
+            },
+          ];
+          m.approvals.push({
+            id: crypto.randomUUID(),
+            sessionId: m.session.id,
+            turnId: m.session.currentTurnId ?? m.turns.at(-1)?.turnId ?? "turn",
+            kind: "workflow_change",
+            status: "pending",
+            decision: null,
+            request: {
+              itemId: "preview-setup",
+              command: servers.map((server) => `${server.name}:\n${server.command}`).join("\n\n"),
+              cwd: null,
+              reason: `Save ${String(servers.length)} preview servers for ${repositoryLabel(repository)}?`,
+              permissions: null,
+              configuration: {
+                repository: repositoryLabel(repository),
+                servers,
+                previousServers: [],
+              },
+              path: null,
+              copiedPath: null,
+              questions: [],
+            },
+            createdAt: Date.now(),
+            resolvedAt: null,
           });
+          m.session.state = "waiting_for_approval";
+          changed(m);
         }, 2500);
         return outcome;
       }
@@ -5998,6 +6333,30 @@ function execute(action: Action, notify = true): ActionOutcome {
         approval.resolvedAt = now;
         m.session.state = "working";
         changed(m);
+        const proposal = previewSetupProposal(approval.request.configuration);
+        if (approval.kind === "workflow_change" && proposal) {
+          for (const [id, setup] of previewSetups)
+            if (setup.sessionId === m.session.id)
+              previewSetups.set(id, { sessionId: m.session.id, working: false });
+          if (accepted)
+            execute({
+              type: "save_preview_setup",
+              streamId: m.session.streamId,
+              setup:
+                proposal.kind === "servers"
+                  ? {
+                      kind: "servers",
+                      servers: proposal.servers.map((server) => ({ ...server, url: "" })),
+                    }
+                  : { kind: "unavailable", reason: proposal.reason },
+            });
+          finishTurn(m, approval.turnId, accepted ? "Saved the servers." : "Not saved.");
+          return {
+            type: "session_updated",
+            stream: { ...findStream(m.session.streamId) },
+            session: { ...m.session },
+          };
+        }
         addItem(m, approval.turnId, {
           type: "command",
           command: approval.request.command ?? "",
@@ -8555,6 +8914,152 @@ function seedActivity(
       runs: runs(["passing", "passing", "pending", "failing", "passing"]),
     },
   });
+  seedWaiting(pull, runs, create, findStream(checkout).repositoryId);
+}
+
+/**
+ * At least one stream for every Waiting folder in the Inbox, each placed by
+ * the readiness rule that real state like it produces.
+ */
+function seedWaiting(
+  pull: (streamId: string, number: number, snapshot: Partial<PullRequestSnapshot>) => void,
+  runs: (states: ("passing" | "pending" | "failing")[]) => PullRequestSnapshot["checks"]["runs"],
+  create: (title: string, intent: string, parentId: string | null) => string,
+  repositoryId: string | null,
+) {
+  const passing = (): PullRequestSnapshot["checks"] => ({
+    state: "passing",
+    passed: 5,
+    failed: 0,
+    pending: 0,
+    failing: [],
+    runs: runs(["passing", "passing", "passing", "passing", "passing"]),
+  });
+  const approved = (): Partial<PullRequestSnapshot> => ({
+    reviewDecision: "approved",
+    approvedBy: ["ana"],
+    mergeState: "clean",
+    checks: passing(),
+  });
+  const twoHoursAgo = new Date(Date.now() - 2 * HOUR).toISOString();
+
+  // Waiting for review: a first review, and a re-review of pushed fixes.
+  pull(
+    create("Show instructor ratings", "Show each instructor's rating on their profile.", null),
+    104,
+    {
+      reviewRequestedFrom: ["ana"],
+      checks: passing(),
+    },
+  );
+  pull(
+    create("Fix double-booked lesson slots", "Stop two students booking the same slot.", null),
+    105,
+    {
+      reviewDecision: "changes_requested",
+      changesRequestedBy: ["bo"],
+      // Requested on an earlier head; the fixes are pushed since.
+      changesRequestedOn: ["4f1c2e9"],
+      changesRequestedAt: [twoHoursAgo],
+      checks: passing(),
+    },
+  );
+
+  // CI running: two pull requests with checks still going.
+  pull(create("Cache lesson search results", "Make repeat searches instant.", null), 106, {
+    checks: {
+      state: "pending",
+      passed: 2,
+      failed: 0,
+      pending: 3,
+      failing: [],
+      runs: runs(["passing", "passing", "pending", "pending", "pending"]),
+    },
+  });
+  pull(
+    create("Send booking reminders by SMS", "Text students the day before a lesson.", null),
+    107,
+    {
+      reviewRequestedFrom: ["bo"],
+      checks: {
+        state: "pending",
+        passed: 4,
+        failed: 0,
+        pending: 1,
+        failing: [],
+        runs: runs(["passing", "passing", "passing", "passing", "pending"]),
+      },
+    },
+  );
+
+  // Merging: "Update the receipt footer" (#103) is in the merge queue; this
+  // one merges on its own.
+  pull(create("Tidy the booking confirmation email", "", null), 108, {
+    ...approved(),
+    autoMerge: true,
+  });
+
+  // Waiting on the PR below: a stacked pull request whose base is still in review.
+  const api = create("Add a lesson calendar API", "Serve open slots for a calendar view.", null);
+  pull(api, 109, {
+    headBranch: "mergetray/lesson-calendar-api",
+    reviewRequestedFrom: ["ana"],
+    checks: passing(),
+  });
+  pull(create("Show the lesson calendar", "Pick a lesson from a month view.", null), 110, {
+    ...approved(),
+    baseBranch: "mergetray/lesson-calendar-api",
+  });
+
+  // Being built: an Issue whose BUILD stream is open.
+  const issue = execute({
+    type: "create_stream",
+    title: "Instructor payouts",
+    intent: "Pay instructors weekly for the lessons they taught, minus refunds.",
+    repositoryId,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (issue.type === "stream_created")
+    execute({
+      type: "start_delivery",
+      streamId: issue.stream.id,
+      provider: "codex",
+      model: null,
+      effort: null,
+    });
+
+  // Waiting on the author: teammates' pull requests you've reviewed.
+  if (repositoryId !== null) {
+    seedTheirPullRequest(repositoryId, 111, "Add waitlists to full lessons", "bo", false);
+    seedTheirPullRequest(repositoryId, 112, "Translate checkout into Spanish", "ana", false);
+  }
+  for (const pr of mockPulls) {
+    const { snapshot } = pr;
+    if (snapshot.number === 111) {
+      snapshot.viewerReview = "changes_requested";
+      snapshot.viewerReviewedCommit = snapshot.headSha;
+      snapshot.reviewDecision = "changes_requested";
+      snapshot.changesRequestedBy = ["demo"];
+      snapshot.changesRequestedOn = [snapshot.headSha];
+      snapshot.changesRequestedAt = [twoHoursAgo];
+    } else if (snapshot.number === 112) {
+      snapshot.viewerReview = "approved";
+      snapshot.viewerReviewedCommit = snapshot.headSha;
+      snapshot.reviewDecision = "approved";
+      snapshot.approvedBy = ["demo"];
+      snapshot.checks = passing();
+      snapshot.mergeState = "blocked";
+    }
+  }
+
+  // Blocked on GitHub: approved and green, but branch protection still blocks it.
+  pull(create("Require a phone number at signup", "", null), 113, {
+    ...approved(),
+    mergeState: "blocked",
+  });
 }
 
 /** A timeline item, with only what the caller says filled in. */
@@ -8828,6 +9333,57 @@ export const mockBackend: Backend = {
       isMockRemote(deviceId) ? [] : streams.filter((s) => s.origin !== "oracle").map(summarize),
     ),
   dingusPrompt: () => delay(mockDingusPrompt),
+  dingusSkins: () => delay(() => ({ skins: dingusSkins, active: activeDingusSkin })),
+  // No agent here: the preview writes a demo orb, after a moment's "thought".
+  generateDingusSkin: async (description, previous, feedback) => {
+    if (description.trim() === "" && previous === null)
+      fail({ kind: "invalid", message: "Describe the skin you want." });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const source = mockSkinSource(description, feedback);
+    return { source, problems: sourceProblems(source), leftOut: mockLeftOut(source) };
+  },
+  saveDingusSkinFile: (skinId) => {
+    const skin = mockSkin(skinId);
+    const contents = JSON.stringify(
+      {
+        format: "mergetray-dingus-skin",
+        version: 1,
+        name: skin.name,
+        description: skin.description,
+        source: skin.source,
+        picture: skin.picture,
+      },
+      null,
+      2,
+    );
+    const url = URL.createObjectURL(new Blob([contents], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${skin.name}.dingus-skin.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return Promise.resolve(true);
+  },
+  pickDingusSkinFile: () =>
+    new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".json,application/json";
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        void file.text().then(resolve, () => {
+          resolve(null);
+        });
+      };
+      input.oncancel = () => {
+        resolve(null);
+      };
+      input.click();
+    }),
   oracleStream: () => {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);
@@ -9334,9 +9890,6 @@ export const mockBackend: Backend = {
   },
   voiceStatus: () => delay(() => mockVoiceStatus()),
   // The browser preview has no speech service: it hears a fixed question and says nothing.
-  voiceWarm: () => delay(() => undefined),
-  voicePrepareAck: () => delay(() => undefined),
-  voiceCancelAck: () => delay(() => undefined),
   voiceListen: (onEvent) =>
     delay(() => {
       if (!mockVoiceKey) fail({ kind: "invalid", message: MOCK_NO_VOICE_KEY });
@@ -9782,4 +10335,22 @@ function isActiveSession(session: Session): boolean {
     state === "waiting_for_approval" ||
     state === "waiting_for_input"
   );
+}
+
+/** The core's `RuleId::waiting_on`, approximated for the preview. */
+const MOCK_WAITING_ON: Partial<Record<RuleId, WaitingOn>> = {
+  pr_awaiting_review: "review",
+  pr_awaiting_re_review: "review",
+  pr_checks_pending: "checks",
+  pr_merge_queued: "merge",
+  pr_auto_merge: "merge",
+  pr_base_not_merged: "base_pull_request",
+  issue_building: "sub_streams",
+  pr_waiting_for_changes: "author",
+  pr_you_approved: "author",
+  pr_merge_blocked: "github",
+};
+
+function mockWaitingOn(rule: RuleId): WaitingOn | null {
+  return MOCK_WAITING_ON[rule] ?? null;
 }

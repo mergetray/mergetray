@@ -145,11 +145,19 @@ describe("dockedGeometry", () => {
     ["left", 0],
     ["right", 880],
   ] as const)("fills the %s edge, with the button below the chat", (side, left) => {
-    const { box, fab } = dockedGeometry(viewport, side, 400);
+    const { box, fab } = dockedGeometry(viewport, side, 400, 46);
     expect(box).toMatchObject({ left, width: 400, placement: "above", horizontalAlign: "left" });
     expect(fab.x).toBe(left + 10);
     expect(fab.y).toBeGreaterThan(box.top + box.height);
     expect(fab.y + FAB_SIZE).toBeLessThan(viewport.height);
+  });
+
+  it("starts the chat below the title row, at its height", () => {
+    const actual = dockedGeometry(viewport, "left", 400, 46);
+    expect(actual.box.top).toBe(46);
+    const zoomedOut = dockedGeometry(viewport, "left", 400, 61);
+    expect(zoomedOut.box.top).toBe(61);
+    expect(zoomedOut.box.top + zoomedOut.box.height).toBe(actual.box.top + actual.box.height);
   });
 });
 

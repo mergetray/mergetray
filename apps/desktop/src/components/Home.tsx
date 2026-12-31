@@ -9,7 +9,15 @@ import {
   type StreamGroup,
 } from "../lib/tree";
 import { useMutation } from "@tanstack/react-query";
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { repositoryName, repositoryWeaveKey } from "../lib/repository";
 import { offlineDeviceName, remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import type { DeviceId } from "../bindings/DeviceId";
@@ -34,6 +42,9 @@ import {
   activePopoverFilters,
   popoverFilterKeys,
   resetPopoverFilters,
+  storeCollapsedWaiting,
+  storedCollapsedWaiting,
+  waitingSections,
   type OverviewFilterKey,
   type OverviewMode,
 } from "../lib/overview";
@@ -43,7 +54,7 @@ import { Chip } from "./Chip";
 import { NewStreamButton } from "./NewStreamButton";
 import { Welcome } from "./Welcome";
 import { useScrolledHead } from "./useScrolledHead";
-import { CloseIcon, FilterIcon, NoteIcon } from "./Icons";
+import { ChevronIcon, CloseIcon, FilterIcon, NoteIcon } from "./Icons";
 import { Tabs } from "./Tabs";
 import { Select, type SelectOption } from "./Select";
 import { TextInput } from "./TextInput";
@@ -599,7 +610,11 @@ export function Home({
               ) : (
                 <OverviewTable
                   mode={mode}
-                  rows={group.rows}
+                  sections={
+                    mode === "inbox" && group.value === "attention-waiting"
+                      ? waitingSections(group.rows)
+                      : [{ key: "all", label: null, rows: group.rows }]
+                  }
                   streams={streams}
                   repositories={repositories}
                   localDeviceId={localDeviceId}
@@ -693,7 +708,7 @@ function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
 /** Shared row anatomy for attention and delivery phase groups. */
 function OverviewTable({
   mode,
-  rows,
+  sections,
   streams,
   repositories,
   localDeviceId,
@@ -705,7 +720,8 @@ function OverviewTable({
   onRead,
 }: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
   mode: Mode;
-  rows: StreamSummary[];
+  /** Row groups sharing one header and column layout; a labelled group gets a heading row. */
+  sections: readonly { key: string; label: string | null; rows: readonly StreamSummary[] }[];
   /** The stream marked on Happening now, and where row hovers report to it. */
   linkedId?: string | null;
   onLink?: ((id: string | null) => void) | undefined;
@@ -715,6 +731,19 @@ function OverviewTable({
 }) {
   const dispatch = useDispatch();
   const settings = useSettings();
+  // Waiting sections folded from their heading, remembered across visits.
+  const [folded, setFolded] = useState(storedCollapsedWaiting);
+  useEffect(() => {
+    storeCollapsedWaiting(folded);
+  }, [folded]);
+  const toggleFolded = (key: string) => {
+    setFolded((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
   const streamsById = useMemo(
     () => new Map(streams.map((summary) => [summary.stream.id, summary])),
     [streams],
@@ -769,232 +798,268 @@ function OverviewTable({
               </th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((summary) => {
-              const { stream, status } = summary;
-              const deviceLabel = streamDeviceLabel(summary, localDeviceId, remoteConnections);
-              const offlineDevice = offlineDeviceName(summary, localDeviceId, remoteConnections);
-              const offline = offlineDevice !== null;
-              const offlineLabel = offline ? `${offlineDevice} is offline` : null;
-              const unread = !offline && status.unreadSources.length > 0;
-              const snooze = status.snooze.effective;
-              const parent =
-                stream.parentId === null ? undefined : streamsById.get(stream.parentId);
-              const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
-              const next = offline ? null : nextMoveOf(summary);
-              const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
-              const working = offline
-                ? ""
-                : status.execution
-                    .filter((s) => s.state === "working" || s.state === "starting")
-                    .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
-                    .join(", ");
-              const timestamp =
-                mode === "done"
-                  ? status.lifecycle.changedAt
-                  : mode === "snoozed"
-                    ? (snooze?.snoozedAt ?? null)
-                    : summary.lastActivityAt;
-              return (
-                <tr
-                  key={stream.id}
-                  onMouseEnter={
-                    onLink &&
-                    (() => {
-                      onLink(stream.id);
-                    })
-                  }
-                  onMouseLeave={
-                    onLink &&
-                    (() => {
-                      onLink(null);
-                    })
-                  }
-                  className={[
-                    unread ? "overview-unread" : "overview-read",
-                    offline && "overview-offline",
-                    linkedId === stream.id && "overview-linked",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  <td>
-                    <div className="overview-title">
-                      <span className="overview-marker">
-                        {!offline && mode === "inbox" && status.group === "needs_you" ? (
-                          <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
-                        ) : (
-                          unread && <span className="overview-unread-dot" aria-hidden="true" />
-                        )}
-                        {/* Spoken on every unread row, including Needs you, where the warning dot takes the marker. */}
-                        {unread && <span className="sr-only">Unread</span>}
-                      </span>
+          {sections.map((section) => {
+            const isFolded = section.label !== null && folded.has(section.key);
+            return (
+              <tbody key={section.key}>
+                {section.label !== null && (
+                  <tr className="overview-subsection">
+                    <th colSpan={5} scope="rowgroup">
                       <button
                         type="button"
-                        title={
-                          stream.note === null
-                            ? stream.title
-                            : `${stream.title}\n${stream.note.text}`
-                        }
+                        className="overview-subsection-toggle"
+                        aria-expanded={!isFolded}
                         onClick={() => {
-                          onSelectStream(stream.id);
+                          toggleFolded(section.key);
                         }}
                       >
-                        <span className="overview-line">{stream.title}</span>
+                        <ChevronIcon
+                          className={
+                            isFolded
+                              ? "stream-group-chevron"
+                              : "stream-group-chevron stream-group-chevron-open"
+                          }
+                        />
+                        {/* Set like the group's own title above it. */}
+                        <span className="detail-section-title">
+                          {section.label} · {section.rows.length}
+                        </span>
                       </button>
-                      {deviceLabel !== null && (
-                        <Chip
-                          className="overview-device"
-                          title={offlineLabel ?? `On ${deviceLabel}`}
-                        >
-                          {deviceLabel}
-                        </Chip>
-                      )}
-                      {stream.note !== null && <NoteIcon />}
-                      {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
-                      {mode === "pr" && status.lifecycle.state === "open" && snooze !== null && (
-                        <Badge>Snoozed</Badge>
-                      )}
-                    </div>
-                    <div className="overview-context overview-line" title={place}>
-                      {place}
-                    </div>
-                  </td>
-                  <td>
-                    {offlineLabel !== null ? (
-                      <div
-                        className="overview-context overview-line overview-next-content overview-offline-note"
-                        title={offlineLabel}
+                    </th>
+                  </tr>
+                )}
+                {(isFolded ? [] : section.rows).map((summary) => {
+                  const { stream, status } = summary;
+                  const deviceLabel = streamDeviceLabel(summary, localDeviceId, remoteConnections);
+                  const offlineDevice = offlineDeviceName(
+                    summary,
+                    localDeviceId,
+                    remoteConnections,
+                  );
+                  const offline = offlineDevice !== null;
+                  const offlineLabel = offline ? `${offlineDevice} is offline` : null;
+                  const unread = !offline && status.unreadSources.length > 0;
+                  const snooze = status.snooze.effective;
+                  const parent =
+                    stream.parentId === null ? undefined : streamsById.get(stream.parentId);
+                  const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
+                  const next = offline ? null : nextMoveOf(summary);
+                  const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
+                  const working = offline
+                    ? ""
+                    : status.execution
+                        .filter((s) => s.state === "working" || s.state === "starting")
+                        .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+                        .join(", ");
+                  const timestamp =
+                    mode === "done"
+                      ? status.lifecycle.changedAt
+                      : mode === "snoozed"
+                        ? (snooze?.snoozedAt ?? null)
+                        : summary.lastActivityAt;
+                  return (
+                    <tr
+                      key={stream.id}
+                      onMouseEnter={
+                        onLink &&
+                        (() => {
+                          onLink(stream.id);
+                        })
+                      }
+                      onMouseLeave={
+                        onLink &&
+                        (() => {
+                          onLink(null);
+                        })
+                      }
+                      className={[
+                        unread ? "overview-unread" : "overview-read",
+                        offline && "overview-offline",
+                        linkedId === stream.id && "overview-linked",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                    >
+                      <td>
+                        <div className="overview-title">
+                          <span className="overview-marker">
+                            {!offline && mode === "inbox" && status.group === "needs_you" ? (
+                              <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
+                            ) : (
+                              unread && <span className="overview-unread-dot" aria-hidden="true" />
+                            )}
+                            {/* Spoken on every unread row, including Needs you, where the warning dot takes the marker. */}
+                            {unread && <span className="sr-only">Unread</span>}
+                          </span>
+                          <button
+                            type="button"
+                            title={
+                              stream.note === null
+                                ? stream.title
+                                : `${stream.title}\n${stream.note.text}`
+                            }
+                            onClick={() => {
+                              onSelectStream(stream.id);
+                            }}
+                          >
+                            <span className="overview-line">{stream.title}</span>
+                          </button>
+                          {deviceLabel !== null && (
+                            <Chip
+                              className="overview-device"
+                              title={offlineLabel ?? `On ${deviceLabel}`}
+                            >
+                              {deviceLabel}
+                            </Chip>
+                          )}
+                          {stream.note !== null && <NoteIcon />}
+                          {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
+                          {mode === "pr" &&
+                            status.lifecycle.state === "open" &&
+                            snooze !== null && <Badge>Snoozed</Badge>}
+                        </div>
+                        <div className="overview-context overview-line" title={place}>
+                          {place}
+                        </div>
+                      </td>
+                      <td>
+                        {offlineLabel !== null ? (
+                          <div
+                            className="overview-context overview-line overview-next-content overview-offline-note"
+                            title={offlineLabel}
+                          >
+                            {offlineLabel}
+                          </div>
+                        ) : mode === "snoozed" ? (
+                          <div className="overview-line overview-next-content" title={wakes}>
+                            {wakes}
+                          </div>
+                        ) : mode === "done" ? (
+                          <Button
+                            variant="link"
+                            className="overview-next-content"
+                            onClick={() => {
+                              changeAttention(stream.id);
+                            }}
+                          >
+                            Reactivate
+                          </Button>
+                        ) : next !== null ? (
+                          <Button
+                            variant="link"
+                            title={next}
+                            onClick={() => {
+                              onOpenSource(summary);
+                            }}
+                          >
+                            <span className="overview-line overview-next-content">{next}</span>
+                          </Button>
+                        ) : working !== "" ? (
+                          <div
+                            className="overview-context overview-line overview-next-content"
+                            title={working}
+                          >
+                            {working}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td>
+                        <OverviewDelivery summary={summary} />
+                      </td>
+                      <td
+                        className="overview-context overview-updated"
+                        title={timestamp === null ? "Time not recorded" : absoluteDate(timestamp)}
                       >
-                        {offlineLabel}
-                      </div>
-                    ) : mode === "snoozed" ? (
-                      <div className="overview-line overview-next-content" title={wakes}>
-                        {wakes}
-                      </div>
-                    ) : mode === "done" ? (
-                      <Button
-                        variant="link"
-                        className="overview-next-content"
-                        onClick={() => {
-                          changeAttention(stream.id);
-                        }}
-                      >
-                        Reactivate
-                      </Button>
-                    ) : next !== null ? (
-                      <Button
-                        variant="link"
-                        title={next}
-                        onClick={() => {
-                          onOpenSource(summary);
-                        }}
-                      >
-                        <span className="overview-line overview-next-content">{next}</span>
-                      </Button>
-                    ) : working !== "" ? (
-                      <div
-                        className="overview-context overview-line overview-next-content"
-                        title={working}
-                      >
-                        {working}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td>
-                    <OverviewDelivery summary={summary} />
-                  </td>
-                  <td
-                    className="overview-context overview-updated"
-                    title={timestamp === null ? "Time not recorded" : absoluteDate(timestamp)}
-                  >
-                    {timestamp === null ? "Unknown" : relativeTime(timestamp)}
-                  </td>
-                  <td>
-                    <Menu
-                      label={`Actions for ${stream.title}`}
-                      icon={<span>…</span>}
-                      variant="ghost"
-                      align="end"
-                      disabled={dispatch.isPending || markRead.isPending}
-                      loading={markRead.isPending && markRead.variables.stream.id === stream.id}
-                      items={[
-                        ...(snooze === null
-                          ? []
-                          : [
-                              {
-                                label:
-                                  snooze.source.id === stream.id
-                                    ? "Wake now"
-                                    : `Wake ${snooze.source.title}`,
-                                onSelect: () => {
-                                  changeAttention(snooze.source.id);
-                                },
+                        {timestamp === null ? "Unknown" : relativeTime(timestamp)}
+                      </td>
+                      <td>
+                        <Menu
+                          label={`Actions for ${stream.title}`}
+                          icon={<span>…</span>}
+                          variant="ghost"
+                          align="end"
+                          disabled={dispatch.isPending || markRead.isPending}
+                          loading={markRead.isPending && markRead.variables.stream.id === stream.id}
+                          items={[
+                            ...(snooze === null
+                              ? []
+                              : [
+                                  {
+                                    label:
+                                      snooze.source.id === stream.id
+                                        ? "Wake now"
+                                        : `Wake ${snooze.source.title}`,
+                                    onSelect: () => {
+                                      changeAttention(snooze.source.id);
+                                    },
+                                  },
+                                ]),
+                            ...(unread
+                              ? [
+                                  {
+                                    label: "Open unread output",
+                                    onSelect: () => {
+                                      onOpenSource(summary, true);
+                                    },
+                                  },
+                                ]
+                              : []),
+                            {
+                              label: unread ? "Mark read" : "Mark unread",
+                              onSelect: () => {
+                                markRead.mutate(summary);
                               },
-                            ]),
-                        ...(unread
-                          ? [
-                              {
-                                label: "Open unread output",
-                                onSelect: () => {
-                                  onOpenSource(summary, true);
-                                },
+                            },
+                            {
+                              label:
+                                status.involvement === "team" ? "Move to Inbox" : "Move to Team",
+                              onSelect: () => {
+                                dispatch.mutate({
+                                  type: "set_involvement",
+                                  streamId: stream.id,
+                                  involvement: status.involvement === "team" ? "yours" : "team",
+                                });
                               },
-                            ]
-                          : []),
-                        {
-                          label: unread ? "Mark read" : "Mark unread",
-                          onSelect: () => {
-                            markRead.mutate(summary);
-                          },
-                        },
-                        {
-                          label: status.involvement === "team" ? "Move to Inbox" : "Move to Team",
-                          onSelect: () => {
-                            dispatch.mutate({
-                              type: "set_involvement",
-                              streamId: stream.id,
-                              involvement: status.involvement === "team" ? "yours" : "team",
-                            });
-                          },
-                        },
-                        ...(status.involvementOverride === null
-                          ? []
-                          : [
-                              {
-                                label: "Use automatic involvement",
-                                onSelect: () => {
-                                  dispatch.mutate({
-                                    type: "set_involvement",
-                                    streamId: stream.id,
-                                    involvement: null,
-                                  });
-                                },
-                              },
-                            ]),
-                        ...(status.lifecycle.state === "open"
-                          ? [
-                              { type: "heading" as const, label: "Snooze" },
-                              ...snoozeItems(
-                                settings.data?.snoozeMorningHour ?? 8,
-                                (until) => {
-                                  dispatch.mutate({
-                                    type: "set_attention",
-                                    streamId: stream.id,
-                                    change: { state: "snoozed", until, scope: null },
-                                  });
-                                },
-                                "Until new activity",
-                              ),
-                            ]
-                          : []),
-                      ]}
-                    />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
+                            },
+                            ...(status.involvementOverride === null
+                              ? []
+                              : [
+                                  {
+                                    label: "Use automatic involvement",
+                                    onSelect: () => {
+                                      dispatch.mutate({
+                                        type: "set_involvement",
+                                        streamId: stream.id,
+                                        involvement: null,
+                                      });
+                                    },
+                                  },
+                                ]),
+                            ...(status.lifecycle.state === "open"
+                              ? [
+                                  { type: "heading" as const, label: "Snooze" },
+                                  ...snoozeItems(
+                                    settings.data?.snoozeMorningHour ?? 8,
+                                    (until) => {
+                                      dispatch.mutate({
+                                        type: "set_attention",
+                                        streamId: stream.id,
+                                        change: { state: "snoozed", until, scope: null },
+                                      });
+                                    },
+                                    "Until new activity",
+                                  ),
+                                ]
+                              : []),
+                          ]}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            );
+          })}
         </table>
       </div>
     </>

@@ -49,19 +49,12 @@ pub(crate) fn session_sources(
     stream_id: StreamId,
     session_id: SessionId,
 ) -> Result<(Vec<ReadSource>, Vec<ReadSource>), CoreError> {
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT t.turn_id,
-                EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
-                    AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id))
-         FROM session_turns t
-         JOIN sessions s ON s.id = t.session_id
-         WHERE t.session_id = ?1 AND s.stream_id = ?2 AND t.status != 'in_progress'
-           AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
-               AND json_extract(i.item_json, '$.type') = 'agent_message'
-               AND json_extract(i.item_json, '$.finalAnswer') = 1
-               AND NOT {WORKFLOW_OWNED_TURN_SQL})
-         ORDER BY t.completed_at, t.rowid"
-    ))?;
+    let mut statement = conn.prepare_cached(
+        "SELECT turn_id, is_read
+         FROM session_output_read_sources
+         WHERE session_id = ?1 AND stream_id = ?2 AND workflow_owned = 0
+         ORDER BY completed_at, turn_rowid",
+    )?;
     let mut all = Vec::new();
     let mut unread = Vec::new();
     for row in statement.query_map(params![session_id, stream_id], |row| {
@@ -84,6 +77,10 @@ pub(crate) fn session_sources(
 /// non-succeeded, awaiting/dismissed workflow-result review, or on a Done
 /// stream). A succeeded routine that left its stream open without requesting
 /// workflow-result review hands its session output back to normal reading.
+///
+/// Maintained in `session_output_read_sources.workflow_owned`; kept in tests
+/// to cross-check the projection against base tables.
+#[cfg(test)]
 pub(crate) const WORKFLOW_OWNED_TURN_SQL: &str = "EXISTS (SELECT 1 FROM workflow_run_session_steps step INDEXED BY workflow_run_session_steps_lookup
     CROSS JOIN workflow_runs wr ON wr.id = step.run_id
     CROSS JOIN streams st ON st.id = s.stream_id
@@ -102,24 +99,36 @@ pub(crate) fn sources_by_stream(
     unread_only: bool,
 ) -> Result<HashMap<StreamId, Vec<ReadSource>>, CoreError> {
     let scope = streams.map(serde_json::to_string).transpose()?;
-    let only = |column: &str| {
-        scope.as_ref().map_or_else(String::new, |_scope| {
-            format!("AND {column} IN (SELECT value FROM json_each(?1))")
-        })
+    // Literal `is_read = 0 AND workflow_owned = 0` allows SQLite to serve the
+    // hot unscoped unread pass directly from the partial covering index
+    // `session_output_read_sources_unread` in history order without sorting.
+    let session_sql = match (scope.is_some(), unread_only) {
+        (false, true) => {
+            "SELECT stream_id, session_id, turn_id FROM session_output_read_sources
+             WHERE is_read = 0 AND workflow_owned = 0
+             ORDER BY completed_at, turn_rowid"
+        }
+        (false, false) => {
+            "SELECT stream_id, session_id, turn_id FROM session_output_read_sources
+             WHERE workflow_owned = 0
+             ORDER BY completed_at, turn_rowid"
+        }
+        (true, true) => {
+            "SELECT stream_id, session_id, turn_id FROM session_output_read_sources
+             WHERE stream_id IN (SELECT value FROM json_each(?1))
+               AND is_read = 0 AND workflow_owned = 0
+             ORDER BY completed_at, turn_rowid"
+        }
+        (true, false) => {
+            "SELECT stream_id, session_id, turn_id FROM session_output_read_sources
+             WHERE stream_id IN (SELECT value FROM json_each(?1))
+               AND workflow_owned = 0
+             ORDER BY completed_at, turn_rowid"
+        }
     };
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT s.stream_id, t.session_id, t.turn_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
-         WHERE t.status != 'in_progress' {}
-         AND (?2 = 0 OR NOT EXISTS (SELECT 1 FROM read_marks m WHERE m.stream_id = s.stream_id
-           AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)))
-         AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
-           AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
-           AND NOT {WORKFLOW_OWNED_TURN_SQL})
-         ORDER BY t.completed_at, t.rowid",
-        only("s.stream_id")
-    ))?;
+    let mut statement = conn.prepare_cached(session_sql)?;
     let mut sources: HashMap<StreamId, Vec<ReadSource>> = HashMap::new();
-    for row in statement.query_map(params![scope, unread_only], |row| {
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
         Ok((
             row.get::<_, StreamId>(0)?,
             ReadSource::SessionOutput {

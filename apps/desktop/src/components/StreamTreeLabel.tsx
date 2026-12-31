@@ -1,12 +1,13 @@
 import type { MouseEventHandler, ReactNode } from "react";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { isAwaitingInput, nextMoveOf } from "../lib/tree";
-import { MergeIcon, NoteIcon } from "./Icons";
+import { MergeIcon, NoteIcon, PinIcon } from "./Icons";
 import { StatusDot, StatusSpinner } from "./StatusDot";
 
 export function StreamTreeLabel({
   summary,
   showNextAction,
+  showPin = true,
   trainUp = false,
   trainDown = false,
   deviceLabel = null,
@@ -17,6 +18,8 @@ export function StreamTreeLabel({
 }: {
   summary: StreamSummary;
   showNextAction: boolean;
+  /** Show a pin marker on pinned rows; suppressed inside the Pinned group. */
+  showPin?: boolean;
   trainUp?: boolean;
   trainDown?: boolean;
   /** Small device tag for non-local streams; null for local streams. */
@@ -43,7 +46,7 @@ export function StreamTreeLabel({
     <button
       type="button"
       className="tree-label"
-      aria-label={`${stream.title}${deviceLabel !== null ? `, on ${deviceLabel}` : ""}${unread ? ", unread" : ""}${needsYou ? ", needs you" : ""}${working ? ", agent working" : ""}. ${detailText}`}
+      aria-label={`${stream.title}${stream.pinnedAt !== null ? ", pinned" : ""}${deviceLabel !== null ? `, on ${deviceLabel}` : ""}${unread ? ", unread" : ""}${needsYou ? ", needs you" : ""}${working ? ", agent working" : ""}. ${detailText}`}
       title={`${deviceLabel !== null ? `${deviceLabel} · ` : ""}${unread ? "Unread · " : ""}${needsYou ? "Needs you · " : ""}${working ? "Agent working · " : ""}${detailText}`}
       onClick={onClick}
       onContextMenu={onContextMenu}
@@ -86,6 +89,11 @@ export function StreamTreeLabel({
       {deviceLabel !== null && (
         <span className="tree-device" title={offlineLabel ?? `On ${deviceLabel}`}>
           {deviceLabel}
+        </span>
+      )}
+      {showPin && stream.pinnedAt !== null && (
+        <span className="tree-pin" title="Pinned">
+          <PinIcon />
         </span>
       )}
       {stream.note !== null && (

@@ -171,6 +171,7 @@ const stream: Stream = {
   note: null,
   workType: null,
   kind: "delivery",
+  pinnedAt: null,
   deviceId: "mock-device",
   createdAt: 0,
   updatedAt: 0,

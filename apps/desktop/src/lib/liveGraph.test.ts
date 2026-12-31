@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { InboxGroup } from "../bindings/InboxGroup";
 import type { SessionActivity } from "../bindings/SessionActivity";
 import type { StreamSummary } from "../bindings/StreamSummary";
-import { angleOf, layoutLiveGraph, RING_RADIUS } from "./liveGraph";
+import { angleOf, layoutLiveGraph } from "./liveGraph";
 import { stream } from "./streamFixture.test-support";
 
 function summary(
@@ -46,20 +46,17 @@ describe("layoutLiveGraph", () => {
       expect(node(second, id).angle).toBeCloseTo(node(first, id).angle, 10);
   });
 
-  it("puts readiness on its ring, closest for Needs you", () => {
+  it("puts readiness on its ring", () => {
     const graph = layoutLiveGraph([
       summary("n", "needs_you"),
       summary("w", "working"),
       summary("t", "waiting"),
       summary("i", "idle"),
     ]);
-    expect(node(graph, "n").radius).toBe(RING_RADIUS.needs_you);
-    expect(node(graph, "w").radius).toBe(RING_RADIUS.working);
-    expect(node(graph, "t").radius).toBe(RING_RADIUS.waiting);
-    expect(node(graph, "i").radius).toBe(RING_RADIUS.idle);
-    expect(RING_RADIUS.needs_you).toBeLessThan(RING_RADIUS.working);
-    expect(RING_RADIUS.working).toBeLessThan(RING_RADIUS.waiting);
-    expect(RING_RADIUS.waiting).toBeLessThan(RING_RADIUS.idle);
+    expect(node(graph, "n").ring).toBe("needs_you");
+    expect(node(graph, "w").ring).toBe("working");
+    expect(node(graph, "t").ring).toBe("waiting");
+    expect(node(graph, "i").ring).toBe("idle");
   });
 
   it("moves a stream straight along its line when readiness changes", () => {
@@ -67,7 +64,7 @@ describe("layoutLiveGraph", () => {
     const before = layoutLiveGraph([summary("s", "working"), ...others]);
     const after = layoutLiveGraph([summary("s", "needs_you"), ...others]);
     expect(node(after, "s").angle).toBeCloseTo(node(before, "s").angle, 10);
-    expect(node(after, "s").radius).toBeLessThan(node(before, "s").radius);
+    expect(node(after, "s").ring).toBe("needs_you");
   });
 
   it("spreads streams that hash close together", () => {
@@ -98,7 +95,7 @@ describe("layoutLiveGraph", () => {
     const child = node(graph, "child");
     expect(child.tether).toBeNull();
     expect(child.parentId).toBe("issue");
-    expect(child.radius).toBe(RING_RADIUS.needs_you);
+    expect(child.ring).toBe("needs_you");
     // It glides inward along roughly its Issue's line.
     const gap = Math.abs(child.angle - node(graph, "issue").angle);
     expect(Math.min(gap, 2 * Math.PI - gap)).toBeLessThan(0.6);

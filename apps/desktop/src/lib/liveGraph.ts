@@ -11,16 +11,9 @@ import type { StreamSummary } from "../bindings/StreamSummary";
  * Readiness picks the ring (Needs you closest), and a hash of the stream's id
  * picks its angle, so a refetch or a reorder never moves anything. A change
  * in readiness moves a stream straight in or out along its own line. This is
- * the pure half: targets only. `liveMotion` glides toward them.
+ * the pure half: targets only. `liveRings` sizes the rings to the card, and
+ * `liveMotion` glides toward them.
  */
-
-/** Distance from you, as a fraction of the graph's half-size. */
-export const RING_RADIUS: Record<InboxGroup, number> = {
-  needs_you: 0.3,
-  working: 0.56,
-  waiting: 0.78,
-  idle: 0.95,
-};
 
 /** Closest first: a lower number is more urgent. */
 const RING_ORDER: Record<InboxGroup, number> = { needs_you: 0, working: 1, waiting: 2, idle: 3 };
@@ -55,8 +48,6 @@ export interface LiveNode {
   kind: StreamKind;
   /** Radians, 0 pointing right, growing clockwise on screen. */
   angle: number;
-  /** A fraction of the half-size (see `RING_RADIUS`); unused while tethered. */
-  radius: number;
   /** Relative node size: Issues are larger, idle dust smaller. */
   size: number;
   /** The Issue this Delivery sub-stream orbits on a short tether, if any. */
@@ -243,7 +234,6 @@ export function layoutLiveGraph(streams: readonly StreamSummary[]): LiveGraph {
       ring,
       kind: s.stream.kind,
       angle: angles.get(id) ?? 0,
-      radius: RING_RADIUS[ring],
       size:
         (s.stream.kind === "issue" ? 1.5 : tether === null ? 1 : 0.8) * (ring === "idle" ? 0.5 : 1),
       tether,

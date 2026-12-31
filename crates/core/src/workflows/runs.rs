@@ -1725,6 +1725,7 @@ impl Core {
             note: None,
             work_type: None,
             kind: crate::domain::StreamKind::Delivery,
+            pinned_at: None,
             device_id: Some(self.device_id),
             created_at: now,
             updated_at: now,

@@ -6,6 +6,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
 
+import { openDialog } from "../lib/keyboardTargets";
 import { VoiceConversation, type VoiceDependencies } from "../lib/voice/conversation";
 import { OracleVoiceBar, OracleVoiceContext, type OracleVoice } from "./OracleVoice";
 
@@ -67,9 +68,6 @@ const deps: VoiceDependencies = {
   dispatch: unused,
   startSession: unused,
   hasKey: unused,
-  warm: unused,
-  prepareAck: unused,
-  cancelAck: unused,
   primeChimes: () => undefined,
   chime: () => Promise.resolve(),
 };
@@ -93,13 +91,12 @@ function Listening({
   });
   const [files, setFiles] = useState<string[]>(initial);
   const value: OracleVoice = {
-    enabled: true,
+    assistant: "Dingus",
     snapshot: {
       phase: "listening",
       problem: null,
       words: "",
       sending: null,
-      notice: null,
       files,
       muted,
       focused,
@@ -110,7 +107,7 @@ function Listening({
     fromHeight: null,
     setSession: () => undefined,
     started: null,
-    onOpenSettings: () => undefined,
+    onAddKey: () => undefined,
     streamId: "dingus",
     setFiles,
     attaching: (work) => {
@@ -500,4 +497,81 @@ it("rings the focused bar with the app's own focus ring, not one of its own", ()
     expect(rule(selector)).toContain("outline-offset: var(--focus-ring-offset);");
   }
   expect(css).not.toContain("oracle-voice-bar[data-focused]");
+});
+
+/** The bar after a mic click found no OpenAI key. */
+function NoKey({ onAddKey }: { onAddKey: () => void }) {
+  const [conversation] = useState(() => {
+    const created = new VoiceConversation(deps);
+    vi.spyOn(created, "dismiss").mockImplementation(dismiss);
+    return created;
+  });
+  const value: OracleVoice = {
+    assistant: "Dingus",
+    snapshot: {
+      phase: "off",
+      problem: { kind: "no_key" },
+      words: "",
+      sending: null,
+      files: [],
+      muted: false,
+      focused: false,
+    },
+    conversation,
+    start: () => undefined,
+    end,
+    fromHeight: null,
+    setSession: () => undefined,
+    started: null,
+    onAddKey,
+    streamId: "dingus",
+    setFiles: () => undefined,
+    attaching: (work) => work,
+  };
+  return (
+    <QueryClientProvider client={queryClient}>
+      <OracleVoiceContext.Provider value={value}>
+        <OracleVoiceBar />
+      </OracleVoiceContext.Provider>
+    </QueryClientProvider>
+  );
+}
+
+const dismiss = vi.fn<() => void>();
+
+function dialogButton(text: string): HTMLButtonElement {
+  const found = [...(openDialog()?.querySelectorAll("button") ?? [])].find(
+    (candidate) => candidate.textContent.trim() === text,
+  );
+  if (found === undefined) throw new Error(`No ${text} button in the dialog`);
+  return found;
+}
+
+it("asks for an OpenAI key in a dialog, and OK takes you to it", () => {
+  const onAddKey = vi.fn<() => void>();
+  act(() => {
+    root.render(<NoKey onAddKey={onAddKey} />);
+  });
+  const dialog = openDialog();
+  expect(dialog?.textContent).toContain("OpenAI");
+  expect(dialog?.textContent).toContain("hearing and speaking");
+  const ok = dialogButton("OK");
+  expect(ok.classList.contains("button-primary")).toBe(true);
+  act(() => {
+    ok.click();
+  });
+  expect(dismiss).toHaveBeenCalled();
+  expect(onAddKey).toHaveBeenCalledTimes(1);
+});
+
+it("closes the key dialog on Cancel without going anywhere", () => {
+  const onAddKey = vi.fn<() => void>();
+  act(() => {
+    root.render(<NoKey onAddKey={onAddKey} />);
+  });
+  act(() => {
+    dialogButton("Cancel").click();
+  });
+  expect(dismiss).toHaveBeenCalled();
+  expect(onAddKey).not.toHaveBeenCalled();
 });

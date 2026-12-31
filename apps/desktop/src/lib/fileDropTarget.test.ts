@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from "vitest";
 
-import { fileDropOn } from "./fileDropTarget";
+import { fileDropOn, onTopAt } from "./fileDropTarget";
 
 /** A doc 1000px tall inside a scroll area showing 100–400 of the window. */
 function scrolledDoc() {
@@ -59,4 +59,24 @@ it("ignores a drop where something else covers the doc, such as Dingus's panel",
   expect(fileDropOn(doc, 50, 150)).toBe(true);
   top.mockReturnValue(document.body);
   expect(fileDropOn(doc, 50, 150)).toBe(true);
+});
+
+it("ignores an element with no box, such as a hidden composer", () => {
+  const doc = document.body.appendChild(document.createElement("div"));
+  doc.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+  expect(fileDropOn(doc, 0, 0)).toBe(false);
+});
+
+it("tells whether an element is on top at a point, whatever its own box", () => {
+  const terminal = document.body.appendChild(document.createElement("div"));
+  const canvas = terminal.appendChild(document.createElement("canvas"));
+  const panel = document.body.appendChild(document.createElement("div"));
+  const top = vi.spyOn(document, "elementFromPoint");
+  top.mockReturnValue(panel);
+  expect(onTopAt(terminal, 50, 150)).toBe(false);
+  top.mockReturnValue(canvas);
+  expect(onTopAt(terminal, 50, 150)).toBe(true);
+  // In an undocked panel window, this window's points say nothing about it.
+  const other = document.implementation.createHTMLDocument("Panel");
+  expect(onTopAt(other.body.appendChild(other.createElement("div")), 50, 150)).toBe(true);
 });

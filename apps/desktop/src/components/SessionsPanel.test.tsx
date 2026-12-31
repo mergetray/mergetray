@@ -77,6 +77,7 @@ async function openAt(streamId: string, session: Session) {
           onOpenWorkflow={() => undefined}
           onOpenWorkflowRun={() => undefined}
           onMaximizePreview={() => undefined}
+          onDismiss={() => undefined}
           destination={{
             type: "session_output",
             sessionId: session.id,
@@ -262,6 +263,7 @@ it("collapses the Issue and Delivery cards once the stream has context", async (
           onOpenWorkflow={() => undefined}
           onOpenWorkflowRun={() => undefined}
           onMaximizePreview={() => undefined}
+          onDismiss={() => undefined}
         />
       </QueryClientProvider>,
     );
@@ -340,6 +342,7 @@ it("holds the first message until a new Type has saved", async () => {
           onOpenWorkflow={() => undefined}
           onOpenWorkflowRun={() => undefined}
           onMaximizePreview={() => undefined}
+          onDismiss={() => undefined}
         />
       </QueryClientProvider>,
     );

@@ -153,7 +153,7 @@ describe("the design system filling in while an agent writes it", () => {
   };
   const view = (progress, library = [], sniffed = sniff) =>
     globalThis.designProgressView({ progress, library, sniff: sniffed });
-  const working = (more) => ({ sessionId: "s1", creating: false, state: "working", line: "Reading button.tsx", error: null, landed: [], ...more });
+  const working = (more) => ({ sessionId: "s1", kind: "describe", state: "working", line: "Reading button.tsx", error: null, landed: [], ...more });
   const shownRows = (shown) => shown.rows.map((row) => `${row.folder}/${row.name}:${row.state}`);
 
   it("counts what's landed against what MergeTray found", () => {
@@ -223,11 +223,11 @@ describe("the design system filling in while an agent writes it", () => {
   });
 
   it("says how many it's written for a starter set, with one place held while it works", () => {
-    const shown = view(working({ creating: true, landed: [landed("Button")] }), [], { stack: "Next.js", count: 0, names: [], components: [] });
+    const shown = view(working({ kind: "create", landed: [landed("Button")] }), [], { stack: "Next.js", count: 0, names: [], components: [] });
     expect(shown.counter).toBe("1 written");
     expect(shown.total).toBe(null);
     expect(shown.rows.filter((row) => row.state === "placeholder")).toEqual([{ name: "", folder: "", state: "placeholder" }]);
-    expect(view(working({ creating: true })).counter).toBe("");
+    expect(view(working({ kind: "create" })).counter).toBe("");
   });
 
   it("works until the session is done and every landed one is live", () => {
@@ -286,12 +286,12 @@ describe("the design system filling in while an agent writes it", () => {
     expect(view(working({ landed: [landed("A")] }), [], { ...sniff, count: 4 }).lit).toBe(1);
     expect(view(working({ landed: ["A", "B", "C"].map((name) => landed(name)) }), [], { ...sniff, count: 12 }).lit).toBe(1);
     expect(view(working({ state: "done", landed: [landed("A")] }), [live("A")], { ...sniff, count: 1 }).lit).toBe(4);
-    expect(view(working({ creating: true, landed: ["A", "B", "C", "D", "E"].map((name) => landed(name)) })).lit).toBe(4);
+    expect(view(working({ kind: "create", landed: ["A", "B", "C", "D", "E"].map((name) => landed(name)) })).lit).toBe(4);
   });
 
   it("names the work and the line, with a line before the agent has said anything", () => {
     expect(view(working({})).title).toBe("Building component library");
-    expect(view(working({ creating: true })).title).toBe("Creating your design system");
+    expect(view(working({ kind: "create" })).title).toBe("Creating your design system");
     expect(view(working({ line: null })).line).toBe("Starting the agent");
     expect(view(null).line).toBe("Starting the agent");
   });

@@ -829,7 +829,7 @@ fn an_issue_with_an_open_delivery_offers_to_open_it_not_another() {
         readiness.category,
         mergetray_core::readiness::ReadinessCategory::Waiting
     );
-    assert_eq!(readiness.next_action, "Waiting on its build");
+    assert_eq!(readiness.next_action, "Waiting on its build sub-stream");
     assert_eq!(
         detail.summary.status.group,
         Some(mergetray_core::status::InboxGroup::Waiting)

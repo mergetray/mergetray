@@ -1,3 +1,11 @@
+/* Registered so it computes to pixels, for script that reads it
+   (`panelWindowTitleBarHeight` in StreamToolDock.tsx). */
+@property --titlebar-height {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 46px;
+}
+
 /* Design tokens. Light by default, dark when selected or requested by macOS. */
 :root {
   /* The focus ring, wherever focus shows: buttons, fields, and the voice bar. */
@@ -62,10 +70,14 @@
   --radius: 8px;
   --radius-large: 12px;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
-  --titlebar-height: 46px;
   --sidebar-width: 264px;
   /* The app's page zoom (View → Zoom In and Zoom Out), set from Rust. */
   --app-zoom: 1;
+  /* The window's top row. The macOS window buttons (`trafficLightPosition` in
+     tauri.conf.json) don't scale with the zoom and sit centered in a 46pt row,
+     so zoomed out the row keeps that size on screen. Zoomed in it grows with
+     the page so its controls still fit. `titleBarHeight` in lib/zoom.ts. */
+  --titlebar-height: max(46px, calc(46px / var(--app-zoom)));
 
   --syntax-comment: #616168;
   --syntax-keyword: #8250df;
@@ -1217,6 +1229,12 @@
   color: var(--text);
 }
 
+/* Waiting's folders sit one tree level in, under the group's name. */
+.stream-subgroup-header {
+  min-height: 28px;
+  padding-left: 26px;
+}
+
 /* A 16px box, like the nav icons, around a 13px chevron. */
 .stream-group-header .stream-group-chevron {
   width: 16px;
@@ -1661,12 +1679,14 @@
   padding-left: 0;
 }
 
+.tree-pin,
 .tree-note {
   display: grid;
   flex: none;
   color: var(--text-faint);
 }
 
+.tree-pin svg,
 .tree-note svg {
   width: 12px;
   height: 12px;
@@ -1830,13 +1850,21 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
+  /* Same as within the utility icons, so the Git menu sits like the pin beside it. */
+  gap: 2px;
 }
 
 .stream-utility-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+/* Icon-only header menus (Git, Snooze) match the 28px square icon buttons. */
+.stream-actions button[aria-haspopup]:has(> .sr-only) {
+  justify-content: center;
+  width: 28px;
+  padding: 0;
 }
 
 /* The stream's note to yourself: a sticky note under the header. */
@@ -2048,6 +2076,85 @@
 
 .prose-link:hover {
   text-decoration-color: var(--link);
+}
+
+/* A stream an agent cited with a mergetray:// link. It sits in a line of text,
+   so it keeps the line's height and wraps as one piece. */
+.entity-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95em;
+  line-height: 1.45;
+  vertical-align: bottom;
+  white-space: nowrap;
+  text-align: left;
+}
+
+button.entity-card {
+  cursor: pointer;
+}
+
+button.entity-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.entity-card-title {
+  /* The whole title shows while the card fits; only a title wider than the
+     line truncates, after the next step has given way. It shrinks so it
+     stays inside the card beside the marker and the gaps. */
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+}
+
+.entity-card-detail,
+.entity-card-pull {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.entity-card-detail {
+  /* Gives way well before the title does. */
+  flex-shrink: 1000;
+}
+
+.entity-card-detail::before {
+  content: "·";
+  margin-right: 5px;
+  color: var(--text-faint);
+}
+
+.entity-card-pull {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.entity-card-archived .entity-card-title,
+.entity-card-gone .entity-card-title {
+  color: var(--text-muted);
+}
+
+.entity-card-gone {
+  border-style: dashed;
+  background: transparent;
+}
+
+.entity-card-gone .entity-card-title {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-faint);
 }
 
 .row-note {
@@ -2728,14 +2835,36 @@
   gap: 2px;
 }
 
-/* Separate the bordered Archive button from preceding bare utility icon buttons. */
+/* Space the bordered Archive button from preceding bare utility icon buttons. */
 .stream-utility-actions > button + .attention-controls > .attention-archive,
 .attention-controls > button + .attention-archive {
   display: inline-flex;
   align-items: center;
   margin-left: 6px;
-  padding-left: 10px;
+}
+
+/* A pipe between Archive and the stream's close button, with equal space on each side. */
+.stream-utility-actions > .attention-controls:has(> .attention-archive) + .stream-dismiss {
+  position: relative;
+  /* With the row's 2px gap, 15px between Archive and X. */
+  margin-left: 13px;
+  overflow: visible;
+}
+
+.stream-utility-actions > .attention-controls:has(> .attention-archive) + .stream-dismiss::before {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  /* 7px from X: its 1px border plus 7px, measured from the padding box. */
+  left: -9px;
   border-left: 1px solid var(--border);
+  content: "";
+  pointer-events: none;
+}
+
+/* The X's strokes read low at the box's center; lift it to the Archive label's midline. */
+.stream-dismiss svg {
+  translate: 0 -0.5px;
 }
 
 /* ---- Action log ------------------------------------------------------------ */
@@ -3349,8 +3478,112 @@ button.action-summary:hover .action-chevron {
 /* ---- Session window: the session picker over a fixed-height window ------------- */
 
 .composer.drop-target {
+  position: relative;
   outline: 2px dashed var(--accent);
   outline-offset: -4px;
+}
+
+/* While files are dragged over, the composer says where they go. */
+.composer-dropzone {
+  position: absolute;
+  inset: 4px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.composer-dropzone svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+/* A panel that takes files for its composer (Dingus's) shows the whole of it as the target. */
+[data-file-drop]:has(.composer.drop-target) {
+  outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
+  border-radius: 24px;
+}
+
+/* A stream named in a message, as it was a chip in the composer. */
+.prose-stream {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--active-bg);
+  color: var(--active);
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+/* Streams the message is about, inline before the first line of text. */
+.composer-mentions {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  height: 20px;
+  padding: 0 2px 0 7px;
+  border-radius: 999px;
+  background: var(--active-bg);
+  color: var(--active);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.composer-mention-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-mention-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.composer-mention-remove:hover,
+.composer-mention-remove:focus-visible {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  opacity: 1;
+}
+
+.composer-mention-remove svg {
+  width: 10px;
+  height: 10px;
 }
 
 .session-files {
@@ -5422,7 +5655,6 @@ button.action-summary:hover .action-chevron {
 
   .stream-toolbar .stream-actions {
     margin-left: 10px;
-    gap: 6px;
   }
 
   .stream-toolbar .next-move {
@@ -7930,6 +8162,44 @@ button.action-summary:hover .action-chevron {
 .overview-table tr:last-child td {
   border-bottom: 0;
 }
+/* Waiting splits by what it waits on: Waiting for review, CI running, and so
+   on. One full-width heading row per tbody; the whole row is the button that
+   folds the section. Its text takes .detail-section-title, the group header's
+   type, and lines up with the titles below, the chevron in the marker column. */
+.overview-table .overview-subsection th {
+  width: auto;
+  padding: 0;
+  border-bottom: 1px solid var(--border);
+}
+.overview-subsection-toggle {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  padding: 12px 14px 10px calc(var(--overview-cell-start) - 3px);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* A 16px box around a 13px chevron, like the sidebar's groups. */
+.overview-subsection-toggle .stream-group-chevron {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 1.5px;
+  color: var(--text-muted);
+}
+/* One line closes each section, like the rule between rows; the last
+   section ends at the card's own edge, folded or not. */
+.overview-table tbody:not(:last-child) tr:last-child td {
+  border-bottom: 1px solid var(--border);
+}
+.overview-table tbody:last-child tr.overview-subsection:last-child th {
+  border-bottom: 0;
+}
 .overview-updated {
   padding-inline: 10px;
   white-space: nowrap;
@@ -8047,9 +8317,22 @@ button.action-summary:hover .action-chevron {
 .live-graph-chevron-down svg {
   transform: rotate(90deg);
 }
+/* The band's height steps with what it shows (see stageSize), and eases between steps. */
 .live-graph-stage {
   position: relative;
   height: clamp(260px, 36vh, 400px);
+  transition: height 300ms ease;
+}
+.live-graph-stage-compact {
+  height: 200px;
+}
+.live-graph-stage-regular {
+  height: clamp(240px, 30vh, 320px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-graph-stage {
+    transition: none;
+  }
 }
 .live-graph-canvas {
   display: block;
@@ -16128,7 +16411,8 @@ button.cc-quote:hover:not(:disabled) {
   display: inline-flex;
 }
 
-.dingus-canvas {
+.dingus-canvas,
+.dingus-picture {
   position: absolute;
   top: 50%;
   left: 50%;
@@ -16639,11 +16923,6 @@ button.cc-quote:hover:not(:disabled) {
   caret-color: var(--text-muted);
 }
 
-/* A failed acknowledgement, in OpenAI's words, for a few seconds; voice goes on. */
-.oracle-voice-warning {
-  color: var(--needs-you);
-}
-
 .oracle-voice-bar[data-phase="thinking"] .oracle-voice-level,
 .oracle-voice-bar[data-phase="speaking"] .oracle-voice-level {
   color: var(--text-muted);
@@ -16666,15 +16945,6 @@ button.cc-quote:hover:not(:disabled) {
 
 .oracle-voice-bar[data-muted] .oracle-voice-meter {
   border-color: var(--danger);
-}
-
-.oracle-voice-label {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -16830,16 +17100,21 @@ button.cc-quote:hover:not(:disabled) {
   cursor: grabbing;
 }
 
-/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. It fades
-   in from the top like the bubbles do. */
+/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. The shade
+   is even across the chat, so its text reads the same everywhere, and feathers out past its edges.
+   The spread matches the blur, so the feather starts at full strength where the solid shade ends.
+   A box-shadow, not a blur filter: WebKit can clip a filter's blur to the box, leaving hard edges.
+   Once the transcript scrolls, its top bubbles fade out, so the solid shade starts as far down as
+   they fade (`--oracle-shade-top`, set by `fadeScrolledTop`). The top then feathers over those
+   faded bubbles instead of leaving a dark slab above them. */
 .oracle-flyout-content::before {
   content: "";
   position: absolute;
-  inset: -8px -16px -4px;
+  inset: var(--oracle-shade-top, 0px) 0 0;
   z-index: -1;
-  border-radius: 48px;
-  background: linear-gradient(to bottom, transparent, var(--oracle-shade) min(120px, 45%));
-  filter: blur(22px);
+  border-radius: 32px;
+  background: var(--oracle-shade);
+  box-shadow: 0 0 36px 36px var(--oracle-shade);
   pointer-events: none;
 }
 
@@ -17123,22 +17398,6 @@ button.cc-quote:hover:not(:disabled) {
    sign of the same thing. */
 .oracle-flyout-content[data-voice] .chat-reply[data-waiting] {
   display: none;
-}
-
-/* Dingus's quick spoken reaction: a small bubble of his, before the work. */
-.message-acknowledgement {
-  color: var(--text-muted);
-}
-
-.oracle-session-host .conversation-turn > .message-acknowledgement {
-  align-self: flex-start;
-  box-sizing: border-box;
-  max-width: 100%;
-  padding: 7px 14px;
-  border: 1px solid var(--oracle-edge);
-  border-radius: 20px 20px 20px 6px;
-  background: var(--oracle-bubble);
-  box-shadow: var(--oracle-shadow);
 }
 
 /* Keeps the copy button at the bubble's right edge. */
@@ -17535,6 +17794,71 @@ button.cc-quote:hover:not(:disabled) {
   min-height: 0;
   max-height: 60%;
   padding: 12px;
+}
+
+/* The setup agent's proposed servers, in a dialog. */
+.preview-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.preview-setup-note {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.preview-setup-servers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preview-setup-block {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--diff-bg);
+}
+
+.preview-setup-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px 3px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.preview-setup-block .prose-code + .preview-setup-block-head {
+  border-top: 1px solid var(--border);
+}
+
+/* The whole command stays visible, wrapped, rather than scrolling sideways. */
+.preview-setup-block .prose-code {
+  max-height: 220px;
+  padding: 10px 12px;
+  overflow-y: auto;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.preview-setup-reason {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text);
+  white-space: pre-wrap;
 }
 
 .server-table {

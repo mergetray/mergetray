@@ -50,6 +50,7 @@ fn oracle_settings_persist_and_validate() {
             model: Some("gpt-realtime".to_owned()),
             voice: Some("alloy".to_owned()),
             speed_percent: 125,
+            volume_percent: 80,
             pause: OracleVoicePause::Patient,
         }),
     };
@@ -97,24 +98,29 @@ fn oracle_settings_persist_and_validate() {
             .is_err()
         );
 
-        let mut legacy: OracleVoiceConfig =
-            serde_json::from_value(json!({"voice": "nova"})).unwrap();
+        let legacy: OracleVoiceConfig = serde_json::from_value(json!({"voice": "nova"})).unwrap();
         assert_eq!(legacy.speed_percent, 100);
+        assert_eq!(legacy.volume_percent, 50);
         assert_eq!(legacy.pause, OracleVoicePause::Balanced);
-        legacy.speed_percent = 151;
-        settings.oracle = Some(OracleConfig {
-            voice: Some(legacy),
-            ..oracle.clone()
-        });
-        assert!(
-            core.dispatch(
-                Actor::Human,
-                Action::SetSettings {
-                    settings: settings.clone()
-                }
-            )
-            .is_err()
-        );
+        for (speed_percent, volume_percent) in [(151, 50), (100, 101)] {
+            settings.oracle = Some(OracleConfig {
+                voice: Some(OracleVoiceConfig {
+                    speed_percent,
+                    volume_percent,
+                    ..legacy.clone()
+                }),
+                ..oracle.clone()
+            });
+            assert!(
+                core.dispatch(
+                    Actor::Human,
+                    Action::SetSettings {
+                        settings: settings.clone()
+                    }
+                )
+                .is_err()
+            );
+        }
 
         // Valid config saves cleanly.
         settings.oracle = Some(oracle.clone());
@@ -1170,4 +1176,65 @@ fn dingus_persona_override_reaches_new_conversations_and_only_a_person_can_set_i
         .filter(|entry| entry.kind == "reset_dingus_persona")
         .collect();
     assert_eq!(reset.len(), 5, "{reset:?}");
+}
+
+#[test]
+fn oracle_context_image_requests_are_listed_under_their_target_stream() {
+    let h = harness();
+    let target = h.create("Component library", None, None);
+    let oracle_id = match h.dispatch(Action::EnsureOracleStream).unwrap() {
+        ActionOutcome::OracleStreamReady { stream, .. } => stream.id,
+        other => panic!("expected OracleStreamReady, got {other:?}"),
+    };
+    let (oracle, _) = h.start_session(oracle_id, "hang").unwrap();
+    let _working = h.wait_for_state(oracle.id, SessionState::Working);
+    let token = read_thread_token(&sessions::thread_start_params(&oracle));
+    let socket = h.worktrees.path().join("oracle-image.control.sock");
+    let _server = ControlServer::start(Arc::clone(&h.core), socket.clone()).unwrap();
+
+    let desktop = tempfile::tempdir().unwrap();
+    let shot = desktop.path().join("shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let requested = body(&tool(
+        &socket,
+        &token,
+        "add_context_image",
+        &json!({"streamId": target, "path": shot.to_str().unwrap()}),
+    ));
+    assert_eq!(requested["status"], "approval_required", "{requested}");
+
+    for filter in [json!({}), json!({"streamId": target})] {
+        let pending = body(&tool(&socket, &token, "list_pending_approvals", &filter));
+        let listed = pending["sessionApprovals"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{pending}");
+        assert_eq!(listed[0]["approvalId"], requested["approvalId"]);
+        assert_eq!(listed[0]["streamId"], target.to_string());
+        assert_eq!(listed[0]["streamTitle"], "Component library");
+        assert_eq!(listed[0]["kind"], "context_image");
+    }
+}
+
+#[test]
+fn dingus_prompt_gives_each_open_stream_a_link_and_says_to_use_it() {
+    let h = harness();
+    let stream_id = h.create("Payments", None, None);
+    let text = h
+        .core
+        .dingus_prompt()
+        .unwrap()
+        .parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // The snapshot carries the link, so he can cite a stream without a tool call.
+    assert!(
+        text.contains(&format!("- [Payments](mergetray://stream/{stream_id}) (")),
+        "{text}"
+    );
+    // And a fixed rule, which no persona override drops, says to use it.
+    assert!(
+        text.contains("[Payments](mergetray://stream/<stream id>)"),
+        "{text}"
+    );
 }

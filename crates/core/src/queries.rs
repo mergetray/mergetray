@@ -1482,6 +1482,54 @@ impl StreamRuleContext {
         })
     }
 
+    /// Loads rule contexts for every stream in `stream_ids` in one batched summary pass
+    /// across the union of their whole trees, instead of running `tree_summaries` per stream.
+    pub(crate) fn load_batch(
+        conn: &Connection,
+        stream_ids: &[StreamId],
+        now: Timestamp,
+        pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+    ) -> Result<HashMap<StreamId, Self>, CoreError> {
+        if stream_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (scope, snoozes) = crate::snooze::load_trees(conn, now, stream_ids)?;
+        if scope.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (summaries, mut pulls, _) =
+            summaries_with_pulls(conn, now, Some(&scope), &snoozes, None)?;
+        let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
+        let mut contexts = HashMap::with_capacity(wanted.len());
+        for summary in summaries {
+            let id = summary.stream.id;
+            if !wanted.contains(&id) {
+                continue;
+            }
+            let pull = pulls.remove(&id).and_then(|mut list| list.drain(..).next());
+            let waiting_for_checks =
+                pushes
+                    .get(&id)
+                    .zip(pull.as_ref())
+                    .is_some_and(|(push, pull)| {
+                        push.awaiting_checks(&pull.snapshot.head_sha, &pull.snapshot.checks, now)
+                    });
+            let _previous = contexts.insert(
+                id,
+                Self {
+                    summary,
+                    pull,
+                    waiting_for_checks,
+                },
+            );
+        }
+        Ok(contexts)
+    }
+
+    pub(crate) const fn summary(&self) -> &StreamSummary {
+        &self.summary
+    }
+
     pub(crate) const fn pull(&self) -> Option<&PullRequest> {
         self.pull.as_ref()
     }
@@ -1989,7 +2037,7 @@ fn base_summaries(
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
         "SELECT {},
-            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
+            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed' AND e.kind != 'stream_pinned_changed'), updated_at) AS last_activity_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
                 AND s.state IN {SESSION_WORKING_STATES}) AS working_sessions,
             COALESCE(pending.count, 0) AS pending_approvals,
@@ -2472,16 +2520,13 @@ fn sessions_by_stream(
     } else {
         ""
     };
-    let workflow_owned_turn = crate::reading::WORKFLOW_OWNED_TURN_SQL;
     let mut statement = conn.prepare_cached(
         &format!("SELECT s.id, s.stream_id, s.state, s.provider,
             EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'),
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending'),
-            NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'
-                AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
-                    AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
-                    AND NOT {workflow_owned_turn})
-                AND t.rowid > COALESCE((SELECT r.rowid FROM session_turns r
+            NOT EXISTS (SELECT 1 FROM session_output_read_sources src
+                WHERE src.session_id = s.id AND src.stream_id = s.stream_id AND src.workflow_owned = 0
+                AND src.turn_rowid > COALESCE((SELECT r.rowid FROM session_turns r
                     WHERE r.session_id = s.id AND r.turn_id = s.reviewed_turn_id), 0)),
             EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
                 AND json_extract(i.item_json, '$.type') = 'file_change'),
@@ -4342,6 +4387,194 @@ mod tests {
         assert!(
             total_steps < 100,
             "all_summaries took {total_steps}k VM steps over 400 streams and 12,000 PR events"
+        );
+    }
+
+    fn seed_session_turn_history(conn: &Connection) {
+        conn.execute_batch(
+            r#"
+            -- 400 streams: 1..=40 active, 41..=400 done.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+            INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+            SELECT printf('00000000-0000-7000-8000-%012d', i),
+                   'Stream ' || i, 'ship it', 'user',
+                   CASE WHEN i <= 40 THEN 'active' ELSE 'done' END,
+                   i * 100, i * 100
+            FROM n;
+
+            -- 1,600 sessions (4 per stream): session 1..=40 are open on active streams; rest ended.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1600)
+            INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                                  title, brief, state, created_at, updated_at, ended_at)
+            SELECT printf('00000000-0000-7000-a000-%012d', i),
+                   printf('00000000-0000-7000-8000-%012d', (i - 1) % 400 + 1),
+                   '00000000-0000-7000-b000-000000000001',
+                   'codex', 'thread-' || i,
+                   'Session ' || i, '', 'idle',
+                   i * 10, i * 10,
+                   CASE WHEN i <= 40 THEN NULL ELSE i * 10 + 5 END
+            FROM n;
+
+            -- 10,000 turns distributed across the 1,600 sessions:
+            --   1..=9000   : completed, final answer, marked read
+            --   9001..=9400: completed, final answer, workflow-owned (unread, hidden by workflow ownership)
+            --   9401..=9500: completed, final answer, succeeded workflow on active stream (50 read, 50 unread)
+            --   9501..=9900: completed, non-final / command only (never read sources)
+            --   9901..=9960: in_progress with final answer (never read sources)
+            --   9961..=10000: completed, final answer, normal unread (40 unread)
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+            INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+            SELECT CASE
+                     WHEN i BETWEEN 9401 AND 9500 THEN printf('00000000-0000-7000-a000-%012d', (i - 9401) % 40 + 1)
+                     WHEN i BETWEEN 9961 AND 10000 THEN printf('00000000-0000-7000-a000-%012d', i - 9960)
+                     ELSE printf('00000000-0000-7000-a000-%012d', (i - 1) % 1600 + 1)
+                   END,
+                   'turn-' || i,
+                   CASE WHEN i BETWEEN 9901 AND 9960 THEN 'in_progress' ELSE 'completed' END,
+                   i * 10,
+                   CASE WHEN i BETWEEN 9901 AND 9960 THEN NULL ELSE i * 10 + 5 END
+            FROM n;
+
+            -- Items for all 10,000 turns.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+            INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+            SELECT t.session_id,
+                   'item-' || i,
+                   'turn-' || i,
+                   i,
+                   CASE
+                     WHEN i BETWEEN 9501 AND 9700 THEN '{"type":"agent_message","text":"working","finalAnswer":false}'
+                     WHEN i BETWEEN 9701 AND 9900 THEN '{"type":"command","command":"cargo test","output":"ok","exitCode":0}'
+                     ELSE '{"type":"agent_message","text":"done","finalAnswer":true}'
+                   END,
+                   i * 10 + 4
+            FROM n
+            JOIN session_turns t ON t.turn_id = 'turn-' || i;
+
+            -- Mark 1..=9000 and 9401..=9450 read.
+            INSERT INTO read_marks (stream_id, source)
+            SELECT s.stream_id,
+                   json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)
+            FROM session_turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE CAST(substr(t.turn_id, 6) AS INTEGER) <= 9000
+               OR CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9401 AND 9450;
+
+            -- Workflow runs owning turns 9001..=9400 (failed / needsAttention / reviewed / done-stream)
+            -- and succeeded unreviewed runs on active streams for 9401..=9500 (handed back to reading).
+            INSERT INTO workflow_runs (id, workflow_id, status, stream_id, queued_at, run_json)
+            SELECT printf('00000000-0000-7000-d000-%012d', CAST(substr(t.turn_id, 6) AS INTEGER)),
+                   '00000000-0000-7000-e000-000000000001',
+                   CASE
+                     WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9001 AND 9100 THEN 'failed'
+                     ELSE 'succeeded'
+                   END,
+                   s.stream_id,
+                   1000,
+                   json_object(
+                     'definition', json_object('name', 'Routine'),
+                     'needsAttention', CASE WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9101 AND 9200 THEN json('true') ELSE json('false') END,
+                     'reviewedAt', CASE WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9201 AND 9300 THEN 2000 ELSE NULL END,
+                     'steps', json_array(json_object('sessionId', t.session_id, 'turnId', t.turn_id))
+                   )
+            FROM session_turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9001 AND 9500;
+            -- Ensure turns 9301..=9400 belong to done streams for `st.attention = 'done'`.
+            UPDATE streams SET attention = 'done'
+            WHERE id IN (
+                SELECT s.stream_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9301 AND 9400
+            ) AND id NOT IN (
+                SELECT s.stream_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9401 AND 9500
+                   OR CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9961 AND 10000
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn all_summaries_avoids_scanning_session_turn_history() {
+        let mut conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        seed_session_turn_history(&conn);
+
+        let now = Timestamp::from_millis(500_000);
+        // Reference query: exact definition of unread SessionOutput sources directly from base tables.
+        let reference_unread: Vec<(StreamId, SessionId, String)> = conn
+            .prepare(&format!(
+                "SELECT s.stream_id, t.session_id, t.turn_id
+                 FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                 WHERE t.status != 'in_progress'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM read_marks m
+                       WHERE m.stream_id = s.stream_id
+                         AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM session_items i
+                       WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
+                         AND json_extract(i.item_json, '$.type') = 'agent_message'
+                         AND json_extract(i.item_json, '$.finalAnswer') = 1
+                         AND NOT {}
+                   )
+                 ORDER BY t.completed_at, t.rowid",
+                crate::reading::WORKFLOW_OWNED_TURN_SQL
+            ))
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        let (unread, reading_steps) = thousands_of_steps(&mut conn, |conn| {
+            crate::reading::sources_by_stream(conn, None, true).unwrap()
+        });
+        let (all, total_steps) =
+            thousands_of_steps(&mut conn, |conn| all_summaries(conn, now).unwrap());
+
+        assert_eq!(all.len(), 400);
+        let mut expected_by_stream: HashMap<StreamId, Vec<ReadSource>> = HashMap::new();
+        for (sid, sess_id, turn_id) in reference_unread {
+            expected_by_stream
+                .entry(sid)
+                .or_default()
+                .push(ReadSource::SessionOutput {
+                    session_id: sess_id,
+                    turn_id,
+                });
+        }
+        assert_eq!(unread, expected_by_stream);
+        // At least 90 unread turns: 50 from 9451..=9500 + 40 from 9961..=10000.
+        let total_unread: usize = unread.values().map(Vec::len).sum();
+        assert!(
+            total_unread >= 90,
+            "expected >= 90 unread turns, got {total_unread}"
+        );
+
+        for check_stream in [1_u32, 10, 40, 100, 350] {
+            let sid = stream_id(check_stream);
+            let from_all = all.iter().find(|s| s.stream.id == sid).unwrap();
+            let from_tree = tree_summaries(&conn, now, sid)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.stream.id == sid)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(from_all).unwrap(),
+                serde_json::to_value(from_tree).unwrap(),
+                "all_summaries diverged from tree_summaries for stream {check_stream}"
+            );
+        }
+        assert!(
+            reading_steps < 5,
+            "reading::sources_by_stream took {reading_steps}k VM steps over 10,000 session turns"
+        );
+        assert!(
+            total_steps < 100,
+            "all_summaries took {total_steps}k VM steps over 400 streams and 10,000 session turns"
         );
     }
 }

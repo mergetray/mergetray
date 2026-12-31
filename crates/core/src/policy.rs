@@ -137,6 +137,12 @@ impl Action {
             | Action::ClearOpenAiKey
             | Action::SetDingusPersona { .. }
             | Action::ResetDingusPersona
+            | Action::SaveDingusSkin { .. }
+            | Action::RenameDingusSkin { .. }
+            | Action::DescribeDingusSkin { .. }
+            | Action::DeleteDingusSkin { .. }
+            | Action::UseDingusSkin { .. }
+            | Action::ImportDingusSkin { .. }
             | Action::SetRemoteAccessConfig { .. }
             | Action::CreatePairingCode
             | Action::CancelPairingCode
@@ -226,6 +232,7 @@ impl Action {
             | Action::SetUpPreview { stream_id, .. }
             | Action::DetectDesignSystem { stream_id, .. }
             | Action::CreateDesignSystem { stream_id, .. }
+            | Action::AddDesignTokens { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
@@ -369,6 +376,11 @@ impl Action {
             Action::SetStreamWorkflow { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 denial: "Only a person can change a stream's workflow.",
+                ..HUMAN
+            },
+            Action::SetStreamPinned { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can pin or unpin a stream.",
                 ..HUMAN
             },
             Action::SetAttention { stream_id, .. } => Policy {

@@ -23,7 +23,7 @@ use crate::sessions::SessionProvider;
 use crate::stream_workflow::{StreamWorkflowStage, Tracking, WorkflowStage};
 use crate::time::Timestamp;
 
-const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
+pub(super) const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
 
 /// How a run that its stream's closing ended says so.
 const CLOSED: &str = "The stream was closed.";

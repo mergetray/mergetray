@@ -603,3 +603,70 @@ it("weaves matching GitHub repositories, labels remote streams, and dims offline
     view.cleanup();
   }
 });
+
+it("folds and unfolds each Waiting section from its heading, and remembers it", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+  const waiting = (id: string, on: "review" | "checks") => {
+    const summary = stream(id, { repository: repoId });
+    summary.stream.title = id;
+    summary.status.group = "waiting";
+    summary.status.waitingOn = on;
+    return summary;
+  };
+  const streams = [
+    waiting("review-a", "review"),
+    waiting("ci-a", "checks"),
+    waiting("ci-b", "checks"),
+  ];
+  const headings = (host: HTMLElement) => [
+    ...host.querySelectorAll<HTMLButtonElement>(".overview-subsection button"),
+  ];
+  const ci = (host: HTMLElement) => {
+    const button = headings(host).find((b) => b.textContent.includes("CI running"));
+    if (!button) throw new Error("Expected a CI running heading");
+    return button;
+  };
+  const shown = (host: HTMLElement, title: string) =>
+    [
+      ...host.querySelectorAll(".overview-table tbody tr:not(.overview-subsection) td:first-child"),
+    ].some((cell) => cell.textContent.includes(title));
+
+  const view = mountHome(streams, repositories);
+  await settle();
+  try {
+    // Sections start open; each heading is a button that says so.
+    expect(headings(view.host).map((b) => b.getAttribute("aria-expanded"))).toEqual([
+      "true",
+      "true",
+    ]);
+    expect(view.host.querySelector(".overview-subsection .stream-group-chevron")).not.toBeNull();
+    act(() => {
+      ci(view.host).click();
+    });
+    await settle(0);
+    expect(ci(view.host).getAttribute("aria-expanded")).toBe("false");
+    // Its rows go; its count stays.
+    expect(ci(view.host).textContent).toContain("CI running · 2");
+    expect(shown(view.host, "ci-a")).toBe(false);
+    expect(shown(view.host, "review-a")).toBe(true);
+  } finally {
+    view.cleanup();
+  }
+
+  // Opening Overview again keeps it folded, until it's opened.
+  const again = mountHome(streams, repositories);
+  await settle();
+  try {
+    expect(ci(again.host).getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      ci(again.host).click();
+    });
+    await settle(0);
+    expect(ci(again.host).getAttribute("aria-expanded")).toBe("true");
+    expect(shown(again.host, "ci-b")).toBe(true);
+  } finally {
+    again.cleanup();
+  }
+});

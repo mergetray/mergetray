@@ -9,6 +9,8 @@ import type { Approval } from "../bindings/Approval";
 import type { ServerState } from "../bindings/ServerState";
 import type { SessionDetail } from "../bindings/SessionDetail";
 import type { StreamPreviews } from "../bindings/StreamPreviews";
+import { openDialog } from "../lib/keyboardTargets";
+import { PanelVisible } from "../lib/panelVisibility";
 import { canvasAddress } from "../lib/previewCanvas";
 import { BuildPreviewTab } from "./BuildPreviewTab";
 
@@ -56,6 +58,120 @@ afterEach(() => {
     target: { kind: "url", url: `${origin}/` },
   });
   setupSession = undefined;
+});
+
+it("asks to save the servers the setup agent found in a dialog", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const stream = (await mockBackend.listStreams())[0];
+  if (!stream) throw new Error("Expected a preview stream");
+  const detail = await mockBackend.streamDetail(stream.stream.id);
+  const session = (
+    await Promise.all(
+      (await mockBackend.listStreams()).map((each) => mockBackend.streamDetail(each.stream.id)),
+    )
+  ).flatMap((each) => each.sessions)[0];
+  if (!session) throw new Error("Expected a session");
+  const base = await mockBackend.sessionDetail(session.session.id);
+  const approvalId = crypto.randomUUID();
+  setupSession = {
+    ...base,
+    approvals: [
+      {
+        id: approvalId,
+        sessionId: session.session.id,
+        turnId: "turn",
+        kind: "workflow_change",
+        status: "pending",
+        decision: null,
+        request: {
+          itemId: "preview-setup",
+          command: 'Web app:\nexec pnpm dev --port "$PORT"',
+          cwd: null,
+          reason: "Save the preview server for acme/web?",
+          permissions: null,
+          configuration: {
+            repository: "acme/web",
+            servers: [
+              { name: "Web app", command: 'exec pnpm dev --port "$PORT"', teardownCommand: "" },
+            ],
+            previousServers: [],
+          },
+          path: null,
+          copiedPath: null,
+          questions: [],
+        },
+        createdAt: 0,
+        resolvedAt: null,
+      },
+    ],
+  };
+  preview = previews(
+    { state: "stopped", terminalId: null },
+    { state: "setting_up", streamId: stream.stream.id, sessionId: session.session.id },
+  );
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const dialog = openDialog;
+  const button = (scope: ParentNode, name: string) =>
+    [...scope.querySelectorAll("button")].find(
+      (each) => each.textContent === name || each.getAttribute("aria-label") === name,
+    );
+  const render = (visible: boolean) => {
+    act(() => {
+      root.render(
+        <PanelVisible.Provider value={visible}>
+          <BuildPreviewTab detail={detail} onShowOutput={vi.fn()} onOpenSession={vi.fn()} />
+        </PanelVisible.Provider>,
+      );
+    });
+  };
+  try {
+    // Behind another tab, it waits rather than opening over that tab.
+    render(false);
+    expect(dialog()).toBeNull();
+    expect(button(host, "Review")).toBeDefined();
+    render(true);
+    const open = dialog();
+    if (!open) throw new Error("Expected the dialog");
+    expect(open.textContent).toContain("Save the preview server");
+    expect(open.textContent).toContain("acme/web");
+    expect(open.textContent).toContain("Web app");
+    // The command is highlighted as shell.
+    expect(open.querySelector(".preview-setup-command .hljs-string")).not.toBeNull();
+    expect(open.querySelector(".preview-setup-command")?.textContent).toBe(
+      'exec pnpm dev --port "$PORT"',
+    );
+    // No inline card behind it.
+    expect(host.querySelector(".preview-approvals .approval")).toBeNull();
+
+    // Closing it leaves a way back.
+    act(() => {
+      button(open, "Close")?.click();
+    });
+    expect(dialog()).toBeNull();
+    const review = button(host, "Review");
+    if (!review) throw new Error("Expected a way back to the dialog");
+    act(() => {
+      review.click();
+    });
+    const reopened = dialog();
+    if (!reopened) throw new Error("Expected the dialog again");
+
+    act(() => {
+      button(reopened, "Save server")?.click();
+    });
+    expect(mutate).toHaveBeenCalledWith({
+      type: "resolve_approval",
+      approvalId,
+      decision: "accept",
+    });
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
 });
 
 it("shows the setup agent's pending approval while the preview is being set up", async () => {

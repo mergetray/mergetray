@@ -13,7 +13,7 @@ import { isTypingTarget } from "../keyboardTargets";
 import { ATTACHED_FILES_PROMPT, promptText } from "../pendingMessages";
 import type { Chime } from "./chimes";
 import { decide } from "./interruption";
-import { VoicePlayer } from "./player";
+import { DEFAULT_VOICE_VOLUME, VoicePlayer } from "./player";
 import {
   DEFAULT_VOICE_PAUSE,
   TurnDetector,
@@ -52,8 +52,6 @@ export interface VoiceSnapshot {
   words: string;
   /** Their last words, on their way to Dingus: shown as their message until the chat has it. */
   sending: string | null;
-  /** Something optional that failed, in the service's words (the quick acknowledgement). */
-  notice: string | null;
   /** Files attached since the last turn, sent with the next one. */
   files: readonly string[];
   /** The mic is muted: nothing is captured, heard, or sent until it's live again. */
@@ -81,24 +79,18 @@ export interface VoiceDependencies extends HearingDependencies {
   startSession(text: string, files: string[], onStarted: (id: SessionId) => void): Promise<void>;
   /** Whether an OpenAI key is saved. */
   hasKey(): Promise<boolean>;
-  /** Opens the connection to the speech service ahead of the first reply. */
-  warm(): Promise<void>;
-  /** They paused at the end of a turn: start the quick reaction on their live words. */
-  prepareAck(sessionId: SessionId, words: string): Promise<void>;
-  /** They went on talking: drop the early reaction. */
-  cancelAck(): Promise<void>;
   /** Readies the chimes; called from the click that starts voice. */
   primeChimes(): void;
-  /** Plays the mic's "on" or "off" chime, resolving once it has finished (or was skipped). */
+  /** Plays a chime ("on", "off", or "got it"), resolving once it has finished (or was skipped). */
   chime(which: Chime): Promise<void>;
 }
 
 /** No speech for this long ends the conversation, not counting while he works or talks. */
 export const IDLE_LIMIT_MS = 120_000;
-/** Listening waits this long past the end of the "on" chime, for output and mic latency
- *  and the encoder's padding, so none of it is heard as speech. */
+/** Listening waits this long past the end of a chime, for output and mic latency and the
+ *  encoder's padding, so none of it is heard as speech. */
 export const CHIME_TAIL_MS = 250;
-/** Listening starts by this long after the mic opens, even if the chime never says it ended. */
+/** Listening starts by this long after a chime starts, even if it never says it ended. */
 export const CHIME_LIMIT_MS = 3000;
 /** Typing pauses listening for this long after each key press. */
 const TYPING_PAUSE_MS = 1500;
@@ -113,12 +105,6 @@ const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "F
 const TURN_SHOWS_MS = 2000;
 /** Audio kept from just before speech starts, so its first sound isn't clipped. */
 const PREROLL_FRAMES = 25;
-/** How long a notice (a failed acknowledgement) stays in the voice bar. */
-const NOTICE_MS = 8000;
-/** How far before a turn ends to start the quick reaction, so its latency overlaps the pause. */
-const EARLY_ACK_LEAD_MS = 700;
-/** Minimum quiet time before starting an early reaction, so brief breaths don't trigger one. */
-const EARLY_ACK_MIN_QUIET_MS = 300;
 /** Audio kept going out after a turn ends, so its last word isn't clipped. */
 const TAIL_MS = 300;
 const WORKLET_URL = "/voice-capture-worklet.js";
@@ -176,20 +162,16 @@ export class VoiceConversation {
     problem: null,
     words: "",
     sending: null,
-    notice: null,
     files: [],
     muted: false,
     focused: false,
   };
   /** Picks and uploads under way: no turn starts meanwhile, and a turn waits for them. */
   private readonly attachments = new Set<Promise<unknown>>();
-  /** Whether the quick reaction was started early in this pause. */
-  private ackStarted = false;
   /** A turn that ended, still sending its last moment of audio before it's committed. */
   private ending: { turn: TurnStream; until: number; durationMs: number } | null = null;
   /** Committed turns still waiting to be transcribed and decided. */
   private pendingDecisions = 0;
-  private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private session: VoiceSessionView | null = null;
   private level = 0;
 
@@ -199,6 +181,7 @@ export class VoiceConversation {
   private analyser: AnalyserNode | null = null;
   private spectrum = new Uint8Array(0);
   private player: VoicePlayer | null = null;
+  private volumePercent = DEFAULT_VOICE_VOLUME;
   private pause: OracleVoicePause = DEFAULT_VOICE_PAUSE;
   private detector = new TurnDetector();
   private preroll: Float32Array[] = [];
@@ -214,7 +197,7 @@ export class VoiceConversation {
   private lastLine = -1;
   private mutedThrough = -1;
   private pausedUntil = 0;
-  /** Listening waits for the "on" chime until then; kept apart so typing can't shorten it. */
+  /** Listening waits for a chime until then; kept apart so typing can't shorten it. */
   private chimeUntil = 0;
   private lastSpeech = 0;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
@@ -272,7 +255,6 @@ export class VoiceConversation {
       next.problem === this.snapshot.problem &&
       next.words === this.snapshot.words &&
       next.sending === this.snapshot.sending &&
-      next.notice === this.snapshot.notice &&
       next.files === this.snapshot.files &&
       next.muted === this.snapshot.muted &&
       next.focused === this.snapshot.focused
@@ -361,13 +343,17 @@ export class VoiceConversation {
     this.preroll = [];
     const hearing = this.turn !== null;
     if (this.detector.drop() || hearing) {
-      this.dropAck();
       this.turn?.drop();
       this.turn = null;
       this.resumeOrKeepHearing({ muted, words: "" });
       return;
     }
     this.set({ muted });
+  }
+
+  setVolume(percent: number): void {
+    this.volumePercent = percent;
+    this.player?.setVolume(percent);
   }
 
   /** Sets how long silence waits before ending a spoken turn. Applies immediately. */
@@ -428,7 +414,7 @@ export class VoiceConversation {
     this.deps.primeChimes();
     // The player first, before anything waits, while this is still the click: WebKit only
     // lets audio start from one.
-    const player = new VoicePlayer();
+    const player = new VoicePlayer(this.volumePercent);
     this.player = player;
     const resumed = player.resume();
     // Awaited below; this only keeps an early return from leaving it unhandled.
@@ -444,8 +430,6 @@ export class VoiceConversation {
         if (run === this.run) this.stop({ kind: "no_key" });
         return;
       }
-      // So the first acknowledgement isn't spent connecting.
-      void this.deps.warm().catch(() => undefined);
     } catch (error) {
       if (run === this.run) this.stop({ kind: "service", message: messageOf(error) });
       return;
@@ -521,12 +505,7 @@ export class VoiceConversation {
     // The mic is live now. Echo cancellation should take the chime out, but it isn't
     // relied on: listening starts after it has played out, however late it started.
     this.chimedOn = true;
-    const opened = performance.now();
-    this.chimeUntil = opened + CHIME_LIMIT_MS;
-    void this.deps.chime("on").finally(() => {
-      if (run !== this.run) return;
-      this.chimeUntil = Math.min(performance.now() + CHIME_TAIL_MS, opened + CHIME_LIMIT_MS);
-    });
+    this.chimeHeld("on", run);
     this.set({ phase: this.session?.working === true ? "thinking" : "listening" });
     await this.attach(this.session?.id ?? null);
   }
@@ -562,19 +541,15 @@ export class VoiceConversation {
       void this.deps.detachVoice(attached.sessionId, attached.token).catch(() => undefined);
     }
     this.level = 0;
-    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
-    this.noticeTimer = null;
     this.ending?.turn.drop();
     this.ending = null;
     this.pendingDecisions = 0;
-    this.dropAck();
     this.attachments.clear();
     this.set({
       phase: "off",
       problem,
       words: "",
       sending: null,
-      notice: null,
       files: [],
       muted: false,
       focused: false,
@@ -585,7 +560,6 @@ export class VoiceConversation {
   private async attach(sessionId: SessionId | null): Promise<void> {
     if (this.attachedTo === sessionId) return;
     this.attachedTo = sessionId;
-    this.dropAck();
     const attempt = ++this.attachment;
     const previous = this.voiceToken;
     this.voiceToken = null;
@@ -634,21 +608,33 @@ export class VoiceConversation {
         // His reply still appears in the chat; only listening stops.
         this.stop({ kind: "service", message: event.detail });
         return;
-      case "warning":
-        // Something optional failed: say so for a moment, and keep going.
-        this.showNotice(event.detail);
-        return;
     }
   }
 
-  private showNotice(notice: string) {
-    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
-    this.set({ notice });
-    const run = this.run;
-    this.noticeTimer = setTimeout(() => {
-      this.noticeTimer = null;
-      if (run === this.run) this.set({ notice: null });
-    }, NOTICE_MS);
+  /**
+   * Plays a chime with listening held until it has played out, however late it started (or
+   * for at most `CHIME_LIMIT_MS`). Echo cancellation should take it out, but isn't relied on.
+   */
+  private chimeHeld(which: Chime, run: number) {
+    const started = performance.now();
+    this.chimeUntil = Math.max(this.chimeUntil, started + CHIME_LIMIT_MS);
+    void this.deps.chime(which).finally(() => {
+      if (run !== this.run) return;
+      this.chimeUntil = Math.min(performance.now() + CHIME_TAIL_MS, started + CHIME_LIMIT_MS);
+    });
+  }
+
+  /**
+   * What they said was heard and goes to him: a soft "got it", once for the turn, so they
+   * know while he thinks. Listening waits it out unless they've already started talking again.
+   */
+  private gotIt(run: number) {
+    if (run !== this.run) return;
+    if (this.turn !== null || this.ending !== null) {
+      void this.deps.chime("gotIt");
+      return;
+    }
+    this.chimeHeld("gotIt", run);
   }
 
   private onKey = (event: KeyboardEvent) => {
@@ -669,7 +655,6 @@ export class VoiceConversation {
     // Typing, not talking: drop what's being heard and pause for a moment.
     this.pausedUntil = performance.now() + TYPING_PAUSE_MS;
     if (this.detector.drop()) {
-      this.dropAck();
       this.turn?.drop();
       this.turn = null;
       this.resumeOrKeepHearing({ words: "" });
@@ -717,7 +702,6 @@ export class VoiceConversation {
       this.onDetected(event, now);
       return;
     }
-    this.earlyAck(now);
     // A shorter pause after a finished sentence ends the turn; trailing off waits longer.
     const { finishedPauseMs } = VOICE_PAUSE_TIMINGS[this.pause];
     if (
@@ -728,29 +712,6 @@ export class VoiceConversation {
       const ended = this.detector.end(now);
       if (ended !== null) this.onDetected(ended, now);
     }
-  }
-
-  /** Starts the quick reaction shortly before a pause would end the turn; drops it if they go on talking. */
-  private earlyAck(now: number) {
-    const quiet = this.turn !== null ? this.detector.quietMs(now) : 0;
-    if (!this.ackStarted && this.turn !== null && quiet >= EARLY_ACK_MIN_QUIET_MS) {
-      if (this.session === null) return;
-      const words = this.turn.words.trim();
-      if (words === "") return;
-      const { finishedPauseMs, endSilenceMs } = VOICE_PAUSE_TIMINGS[this.pause];
-      const targetPauseMs = looksFinished(words) ? finishedPauseMs : endSilenceMs;
-      if (quiet < Math.max(EARLY_ACK_MIN_QUIET_MS, targetPauseMs - EARLY_ACK_LEAD_MS)) return;
-      this.ackStarted = true;
-      void this.deps.prepareAck(this.session.id, words).catch(() => undefined);
-    } else if (this.ackStarted && this.turn !== null && quiet === 0) {
-      this.dropAck();
-    }
-  }
-
-  private dropAck() {
-    if (!this.ackStarted) return;
-    this.ackStarted = false;
-    void this.deps.cancelAck().catch(() => undefined);
   }
 
   private onDetected(event: DetectorEvent, now: number) {
@@ -771,7 +732,6 @@ export class VoiceConversation {
         return;
       }
       case "dropped":
-        this.dropAck();
         this.turn?.drop();
         this.turn = null;
         this.resumeOrKeepHearing({ words: "" });
@@ -781,8 +741,6 @@ export class VoiceConversation {
         this.turn = null;
         if (turn === null) return;
         this.lastSpeech = now;
-        // The early reaction (if any) is the core's now, waiting for this turn.
-        this.ackStarted = false;
         this.set({ phase: "heard" });
         // A moment more of audio first (see onFrame), then it's committed.
         if (this.ending !== null) this.commit(this.ending.turn, this.ending.durationMs);
@@ -822,7 +780,6 @@ export class VoiceConversation {
     });
     const session = this.session;
     if (isPhantom(words, durationMs)) {
-      void this.deps.cancelAck().catch(() => undefined);
       this.resumeOrKeepHearing({ sending: null });
       return;
     }
@@ -831,10 +788,6 @@ export class VoiceConversation {
       speaking: this.speaking(),
       provider: session?.provider ?? "codex",
     });
-    // Only a spoken follow-up or steer reacts; anything else drops an early reaction.
-    if (decision.kind !== "follow_up" && decision.kind !== "steer") {
-      void this.deps.cancelAck().catch(() => undefined);
-    }
     const hush = () => {
       this.hush(session);
     };
@@ -867,6 +820,7 @@ export class VoiceConversation {
           // Queued, it shows in the queue rather than the chat.
           if (decision.kind === "queue") this.set({ sending: null });
           if (session === null) return;
+          this.gotIt(run);
           const files = take(decision.kind === "steer");
           // The core queues a spoken steer he can't take for his next turn, which then
           // answers aloud.
@@ -883,6 +837,7 @@ export class VoiceConversation {
         }
         case "follow_up": {
           hush();
+          this.gotIt(run);
           const files = take(true);
           await this.send(run, () =>
             session === null
@@ -941,7 +896,6 @@ export class VoiceConversation {
     if (files.length === 0) return;
     const session = this.session;
     const text = ATTACHED_FILES_PROMPT;
-    void this.deps.cancelAck().catch(() => undefined);
     this.hush(session);
     this.set({ sending: promptText(text, files) });
     try {

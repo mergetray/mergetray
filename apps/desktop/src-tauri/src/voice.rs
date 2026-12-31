@@ -1,6 +1,6 @@
 //! OpenAI behind Dingus's voice: checking the key, hearing the person live
-//! (`hearing.rs`), the quick acknowledgement, and speech. All OpenAI traffic runs
-//! here, never in the web view.
+//! (`hearing.rs`), and speech. All OpenAI traffic runs here, never in the web
+//! view.
 
 use std::time::{Duration, Instant};
 
@@ -14,10 +14,6 @@ use crate::hearing::{Socket, connect, read, send};
 const API: &str = "https://api.openai.com/v1";
 /// Text to speech, streamed as raw 24 kHz PCM.
 const SPEECH: &str = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini";
-/// The small, fast text model that writes the acknowledgement: OpenAI's smallest
-/// current one, checked against the models list (Dec 2026). Fastest measured
-/// alongside `gpt-6-luna` with reasoning off, about 0.7 to 1.0 s.
-const ACK_MODEL: &str = "gpt-5.4-nano";
 
 #[derive(Debug)]
 pub(crate) struct OpenAi {
@@ -46,19 +42,11 @@ impl OpenAi {
         let client = reqwest::Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(10))
-            // One client for every request, keeping its connection open between turns,
-            // so a quick acknowledgement isn't spent on a fresh TLS handshake.
-            .pool_idle_timeout(Duration::from_secs(120))
-            .tcp_keepalive(Duration::from_secs(30))
             .timeout(Duration::from_secs(90))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("MergeTray/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self { client })
-    }
-
-    fn post(&self, path: &str, key: &str) -> reqwest::RequestBuilder {
-        self.client.post(format!("{API}{path}")).bearer_auth(key)
     }
 }
 
@@ -96,30 +84,7 @@ async fn ok(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Strin
     }
 }
 
-async fn json_of(request: reqwest::RequestBuilder) -> Result<Value, String> {
-    ok(request)
-        .await?
-        .json::<Value>()
-        .await
-        .map_err(|error| network(&error))
-}
-
 impl VoiceProvider for OpenAi {
-    fn warm(&self, key: &str) {
-        // A free request opens the HTTPS connection, which the client keeps alive
-        // (one client, pooled) for the acknowledgement that follows.
-        let started = Instant::now();
-        let warmed = tauri::async_runtime::block_on(ok(self
-            .client
-            .get(format!("{API}/models"))
-            .bearer_auth(key)));
-        tracing::debug!(
-            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            ok = warmed.is_ok(),
-            "warmed the connection to OpenAI"
-        );
-    }
-
     fn check_key(&self, key: &str) -> Result<(), String> {
         tauri::async_runtime::block_on(async {
             let _models = ok(self.client.get(format!("{API}/models")).bearer_auth(key)).await?;
@@ -133,38 +98,6 @@ impl VoiceProvider for OpenAi {
         heard: Box<dyn FnMut(Heard) + Send>,
     ) -> Result<Box<dyn Hearing>, String> {
         crate::hearing::listen(key, heard)
-    }
-
-    fn respond(
-        &self,
-        key: &str,
-        instructions: &str,
-        input: &str,
-        schema: &Value,
-    ) -> Result<String, String> {
-        tauri::async_runtime::block_on(async {
-            let reply = json_of(self.post("/chat/completions", key).json(&json!({
-                "model": ACK_MODEL,
-                "messages": [
-                    { "role": "system", "content": instructions },
-                    { "role": "user", "content": input },
-                ],
-                "max_completion_tokens": 60,
-                // One call sorts what was said and gives the line to say.
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": { "name": "acknowledgement", "strict": true, "schema": schema },
-                },
-                // A reasoning model can spend the whole budget thinking and say nothing.
-                "reasoning_effort": "none",
-            })))
-            .await?;
-            Ok(reply
-                .pointer("/choices/0/message/content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned())
-        })
     }
 
     fn speak(
