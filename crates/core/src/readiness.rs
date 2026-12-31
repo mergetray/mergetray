@@ -3531,6 +3531,7 @@ mod tests {
             "changedFiles": 1,
             "files": { "nodes": [] },
             "latestReviews": latest_reviews,
+            "latestOpinionatedReviews": latest_reviews,
             "reviewRequests": { "nodes": [] },
             "headCommit": head_commit,
             "reviewThreads": review_threads,
