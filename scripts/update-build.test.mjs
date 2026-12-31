@@ -6,54 +6,89 @@ import {
   findUpdateBuild,
 } from "./update-build.mjs";
 
-test("select only a successful manual main build and its exact unexpired update artifact; previews never fetch artifacts", async (t) => {
-  const run = { id: 123, head_sha: "a".repeat(40), run_number: 42 };
-  let runs = [run];
+test("select the latest successful promoted release and parse its promoted version and commit from the artifact name", async (t) => {
+  const promotedCommit = "a".repeat(40);
+  const mainHeadAtPromote = "f".repeat(40);
+  const promoteRun = {
+    id: 456,
+    head_sha: mainHeadAtPromote,
+    run_number: 3,
+    updated_at: "2026-12-31T12:00:00Z",
+  };
+  let promoteRuns = [promoteRun];
+  let legacyRuns = [];
   let artifacts = [
-    { name: `MergeTray-update-${run.head_sha}`, expired: false },
+    { name: `MergeTray-update-0.3.16-${promotedCommit}`, expired: false },
   ];
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url) => {
     requests.push(url);
-    return Response.json(
-      url.includes("/artifacts") ? { artifacts } : { workflow_runs: runs },
-    );
+    if (url.includes("/artifacts")) return Response.json({ artifacts });
+    if (url.includes("promote-release.yml/runs"))
+      return Response.json({ workflow_runs: promoteRuns });
+    if (url.includes("build-macos.yml/runs"))
+      return Response.json({ workflow_runs: legacyRuns });
+    throw new Error(`Unexpected URL: ${url}`);
   });
+
+  // Preview mode returns metadata (with the promoted preview commit, not the promote run's head_sha) without downloading.
   const preview = await findUpdateBuild("owner/repo", "fixture", false);
-  assert.equal(preview.run.id, 123);
+  assert.equal(preview.run.id, 456);
   assert.equal(preview.artifactName, null);
-  assert.equal(requests.length, 1);
+  assert.equal(preview.version, "0.3.16");
+  assert.equal(preview.commit, promotedCommit);
   const query = new URL(requests[0]).searchParams;
   assert.equal(query.get("branch"), "main");
   assert.equal(query.get("event"), "workflow_dispatch");
   assert.equal(query.get("status"), "success");
+
+  // Publish mode requires an unexpired promoted artifact.
   const release = await findUpdateBuild("owner/repo", "fixture", true);
-  assert.equal(release.artifactName, `MergeTray-update-${run.head_sha}`);
   assert.equal(
-    requests.at(-1),
-    "https://api.github.com/repos/owner/repo/actions/runs/123/artifacts",
+    release.artifactName,
+    `MergeTray-update-0.3.16-${promotedCommit}`,
   );
+  assert.equal(release.version, "0.3.16");
+  assert.equal(release.commit, promotedCommit);
+
+  // Expired artifact fails publish, while metadata-only preview still resolves commit/version.
   artifacts[0].expired = true;
-  await assert.rejects(
-    findUpdateBuild("owner/repo", "fixture", true),
-    /signed update package/,
-  );
-  artifacts = [{ name: "MergeTray-update-another-commit", expired: false }];
+  const expiredPreview = await findUpdateBuild("owner/repo", "fixture", false);
+  assert.equal(expiredPreview.commit, promotedCommit);
+  assert.equal(expiredPreview.artifactName, null);
   await assert.rejects(
     findUpdateBuild("owner/repo", "fixture", true),
     /signed update package/,
   );
 
-  // Fresh repo with no build-macos.yml runs yet: allowed unless a build is required.
-  runs = [];
+  // Missing or malformed artifact name fails publish.
+  artifacts = [{ name: "MergeTray-update-invalid", expired: false }];
+  await assert.rejects(
+    findUpdateBuild("owner/repo", "fixture", true),
+    /signed update package/,
+  );
+
+  // Transition fallback: before any promote-release.yml run succeeds, falls back to latest legacy build-macos.yml run.
+  promoteRuns = [];
+  const legacyRun = { id: 123, head_sha: "b".repeat(40), run_number: 13 };
+  legacyRuns = [legacyRun];
+  artifacts = [{ name: `MergeTray-update-${legacyRun.head_sha}`, expired: false }];
+  const fallback = await findUpdateBuild("owner/repo", "fixture", true);
+  assert.equal(fallback.run.id, 123);
+  assert.equal(fallback.version, "0.3.13");
+  assert.equal(fallback.commit, legacyRun.head_sha);
+  assert.equal(fallback.artifactName, `MergeTray-update-${legacyRun.head_sha}`);
+
+  // Fresh repo with neither promote nor legacy runs: allowed unless a build is required.
+  legacyRuns = [];
   assert.equal(await findUpdateBuild("owner/repo", "fixture", false), null);
   assert.equal(await findUpdateBuild("owner/repo", "fixture", true), null);
   await assert.rejects(
     findUpdateBuild("owner/repo", "fixture", true, { requireBuild: true }),
-    /successful main build/,
+    /promoted release|successful main build/i,
   );
 
-  // Fresh repo where GitHub has not indexed build-macos.yml yet (404 on runs endpoint).
+  // Fresh repo where GitHub has not indexed either workflow yet (404 on runs endpoint).
   t.mock.method(
     globalThis,
     "fetch",
@@ -63,13 +98,15 @@ test("select only a successful manual main build and its exact unexpired update 
   assert.equal(await findUpdateBuild("owner/repo", "fixture", true), null);
   await assert.rejects(
     findUpdateBuild("owner/repo", "fixture", true, { requireBuild: true }),
-    /successful main build/,
+    /promoted release|successful main build/i,
   );
 
   // 404 on the artifacts endpoint for an existing run is still an error.
   t.mock.method(globalThis, "fetch", async (url) => {
     if (url.includes("/artifacts")) return new Response("", { status: 404 });
-    return Response.json({ workflow_runs: [run] });
+    if (url.includes("promote-release.yml/runs"))
+      return Response.json({ workflow_runs: [promoteRun] });
+    return Response.json({ workflow_runs: [] });
   });
   await assert.rejects(findUpdateBuild("owner/repo", "fixture", true), /404/);
 

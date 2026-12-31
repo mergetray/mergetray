@@ -1,0 +1,104 @@
+name: Promote preview to production
+
+# Promotes a previously built and signed preview build to a Stable GitHub
+# Release and triggers website.yml to publish it on mergetray.com. Never
+# compiles or re-signs binaries: production always ships the exact artifact
+# tested on the Preview channel.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Preview version to promote (leave blank for latest preview)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.repository == 'mergetray/mergetray' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Select preview build
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ inputs.version }}
+        run: node scripts/promote-release.mjs select >> "$GITHUB_OUTPUT"
+
+      - name: Download preview artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_RUN_ID: ${{ steps.select.outputs.preview_run_id }}
+          ARTIFACT_NAME: ${{ steps.select.outputs.artifact_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/preview"
+          gh run download "$PREVIEW_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT_NAME" \
+            --dir "$RUNNER_TEMP/preview"
+
+      - name: Verify signature and prepare release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.select.outputs.version }}
+          COMMIT: ${{ steps.select.outputs.commit }}
+          PREVIEW_RUN_ID: ${{ steps.select.outputs.preview_run_id }}
+          STABLE_TAG: ${{ steps.select.outputs.stable_tag }}
+        run: |
+          node scripts/promote-release.mjs prepare \
+            "$RUNNER_TEMP/preview" \
+            "$RUNNER_TEMP/update" \
+            "$RUNNER_TEMP/release-notes.md"
+
+      - name: Upload signed update artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MergeTray-update-${{ steps.select.outputs.version }}-${{ steps.select.outputs.commit }}
+          path: ${{ runner.temp }}/update/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        env:
+          # GitHub blocks GITHUB_TOKEN from creating a release tag on a commit
+          # whose .github/workflows/ files differ from main. Configure an
+          # optional RELEASE_TOKEN secret (Contents: write, Workflows: write)
+          # to allow promoting previews across workflow changes.
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          VERSION: ${{ steps.select.outputs.version }}
+          COMMIT: ${{ steps.select.outputs.commit }}
+        run: |
+          tag="v${VERSION}"
+          if ! gh release create "$tag" \
+            "$RUNNER_TEMP/update/MergeTray.app.tar.gz" \
+            "$RUNNER_TEMP/update/MergeTray.app.tar.gz.sig" \
+            "$RUNNER_TEMP/update/release.json" \
+            --target "$COMMIT" \
+            --title "MergeTray ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"; then
+            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+              echo "Hint: GitHub blocks GITHUB_TOKEN from creating a release tag on a commit whose .github/workflows/ files differ from main. Configure a RELEASE_TOKEN secret (Contents: write, Workflows: write) or build a fresh preview from main." >&2
+            fi
+            exit 1
+          fi

@@ -35,7 +35,7 @@ on:
       - pnpm-lock.yaml
       - .github/workflows/website.yml
   workflow_run:
-    workflows: [Build macOS app]
+    workflows: [Promote preview to production]
     types: [completed]
     branches: [main]
   workflow_dispatch:

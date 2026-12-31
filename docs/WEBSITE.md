@@ -57,17 +57,18 @@ Local builds emit `latest: null` in the build feed.
 ## GitHub Pages
 
 `Publish website` builds on website and docs pull requests without deploying. On
-`mergetray/mergetray`, manual runs, successful manual `Build macOS app`
+`mergetray/mergetray`, manual runs, successful manual `Promote preview to production`
 completions on `main`, or a merge to `main` that changes website, docs, or
-website build/publish files publish the current site and latest successful build
+website build/publish files publish the current site and latest promoted build
 metadata. Pages deployment and update publication are guarded to
 `mergetray/mergetray` so forks can run build checks without failing Pages
-deployment or colliding on `CNAME`. Before a repository has any successful
-manual `Build macOS app` run on `main`, website/docs merges and manual website
-deploys still succeed with `latest: null` in `edge.json`. Once a build exists, a
-website or docs merge republishes that live app update, as a manual run does,
-and fails without changing the site if that build's artifact has expired.
-Failed app builds leave the feed unchanged. The website does not rebuild the app.
+deployment or colliding on `CNAME`. Before a repository has any promoted release
+on `main` (or legacy `Build macOS app` run), website/docs merges and manual
+website deploys still succeed with `latest: null` in `edge.json`. Once a release
+exists, a website or docs merge republishes that live app update, as a manual
+run does, and fails without changing the site if that release's artifact has
+expired. Failed promotions leave the feed unchanged. The website does not
+rebuild the app.
 
 One-time repository setup:
 
