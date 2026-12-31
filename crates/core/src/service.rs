@@ -215,6 +215,10 @@ pub struct Core {
     pub(crate) review_comment_sync: Mutex<()>,
     /// One style write at a time for each stream; the next one waits its turn.
     pub(crate) style_writes: Mutex<HashMap<StreamId, Arc<Mutex<()>>>>,
+    /// One sketch write at a time, across the canvas, save-back and retiring.
+    pub(crate) sketch_writes: Mutex<()>,
+    /// Each sketch's undo and redo for this run.
+    pub(crate) sketch_steps: Mutex<crate::drafts::SketchSteps>,
     pub(crate) syncing_replies:
         Mutex<HashMap<crate::ids::ReviewReplyId, crate::ids::ReviewCommentId>>,
     /// Which pull request observation is newest, so overlapping refreshes
@@ -470,6 +474,8 @@ impl Core {
             sync_schedule: Mutex::new(crate::pulls::SyncSchedule::default()),
             review_comment_sync: Mutex::new(()),
             style_writes: Mutex::default(),
+            sketch_writes: Mutex::default(),
+            sketch_steps: Mutex::default(),
             syncing_replies: Mutex::default(),
             pull_observations: crate::pulls::ObservationOrder::default(),
             local_git: Mutex::new(HashMap::new()),
@@ -1265,6 +1271,46 @@ impl Core {
                 stream_id,
                 provider,
             } => self.create_design_system(id, stream_id, provider),
+            Action::CreateSketch { stream_id, name } => self.create_sketch(id, stream_id, &name),
+            Action::RenameSketch {
+                stream_id,
+                sketch_id,
+                name,
+            } => self.rename_sketch(id, stream_id, sketch_id, &name),
+            Action::ReorderSketches {
+                stream_id,
+                sketch_ids,
+            } => self.reorder_sketches(id, stream_id, &sketch_ids),
+            Action::DeleteSketch {
+                stream_id,
+                sketch_id,
+            } => self.delete_sketch(id, stream_id, sketch_id),
+            Action::OpenSketch {
+                stream_id,
+                sketch_id,
+            } => self.open_sketch(id, stream_id, sketch_id),
+            Action::EditDraft {
+                stream_id,
+                sketch_id,
+                ops,
+            } => self.edit_draft(id, stream_id, sketch_id, &ops),
+            Action::UndoDraft {
+                stream_id,
+                sketch_id,
+                redo,
+            } => self.undo_draft(id, stream_id, sketch_id, redo),
+            Action::StampDraftIds {
+                stream_id,
+                sketch_id,
+            } => self.stamp_draft_ids(id, stream_id, sketch_id),
+            Action::ConvertDraft {
+                stream_id,
+                sketch_id,
+                node,
+                name,
+                folder,
+                props,
+            } => self.convert_draft(id, stream_id, sketch_id, &node, &name, &folder, &props),
             Action::AddDesignTokens {
                 stream_id,
                 provider,

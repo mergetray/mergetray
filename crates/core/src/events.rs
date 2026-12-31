@@ -404,6 +404,27 @@ pub enum EventPayload {
         number: u32,
         changes: Vec<PullRequestChange>,
     },
+    /// A person made a sketch: a free design board of the repository's.
+    SketchCreated {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    SketchRenamed {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    SketchesReordered {
+        sketch_ids: Vec<crate::ids::SketchId>,
+    },
+    SketchDeleted {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    /// A person opened a sketch in this stream, from the one that had it open.
+    SketchOpened {
+        sketch_id: crate::ids::SketchId,
+        from_stream_id: Option<StreamId>,
+    },
     /// A person added or changed a trigger.
     TriggerSaved {
         trigger_id: TriggerId,
@@ -557,6 +578,11 @@ impl EventPayload {
             Self::SessionNeedsYou { .. } => "session_needs_you",
             Self::PullRequestAttached { .. } => "pull_request_attached",
             Self::PullRequestChanged { .. } => "pull_request_changed",
+            Self::SketchCreated { .. } => "sketch_created",
+            Self::SketchRenamed { .. } => "sketch_renamed",
+            Self::SketchesReordered { .. } => "sketches_reordered",
+            Self::SketchDeleted { .. } => "sketch_deleted",
+            Self::SketchOpened { .. } => "sketch_opened",
             Self::TriggerSaved { .. } => "trigger_saved",
             Self::TriggerDeleted { .. } => "trigger_deleted",
             Self::TriggerSourceChanged { .. } => "trigger_source_changed",

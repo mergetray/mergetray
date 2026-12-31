@@ -45,9 +45,10 @@ globalThis.createEdits = () => {
   let made = 0;
   return {
     /** The number for a message to the page, if it's an edit. */
-    ask(message) {
+    /** `nodes`: on a sketch's board, the layers selected, which alone it may change. */
+    ask(message, { nodes = null } = {}) {
       if (!EDITS.has(message.type)) return undefined;
-      waiting.set(++made, { message: structuredClone(message), stepped: false });
+      waiting.set(++made, { message: structuredClone(message), stepped: false, nodes: nodes && [...nodes] });
       return made;
     },
     /** What to write for an edit, or `null` if it isn't waiting (already
@@ -68,7 +69,7 @@ globalThis.createEdits = () => {
       if (!one || one.stepped) return [];
       one.stepped = true;
       return changes
-        .filter(({ name, after, home }) => fits(one.message, { name, value: after, home }))
+        .filter(({ node, name, after, home }) => (!one.nodes || one.nodes.includes(node)) && fits(one.message, { name, value: after, home }))
         .map((each) => {
           const before = placeOf(each.home) && !each.home.why ? known(each.home, each.name) : undefined;
           return before === undefined ? each : { ...each, before };

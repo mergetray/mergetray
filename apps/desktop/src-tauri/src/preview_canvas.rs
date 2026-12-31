@@ -20,9 +20,11 @@ use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, Actor};
 use mergetray_core::design_tokens::ApprovedToken;
 use mergetray_core::error::{ApiError, ApiErrorKind};
+use mergetray_core::ids::SketchId;
 use mergetray_core::ids::{SessionId, StreamId};
 use mergetray_core::links::{OpenTarget, StreamTab};
 use mergetray_core::page_styles::{StyleChange, StyleEdit, StyleRule, WrittenStyles};
+use mergetray_core::sketches::{DraftOp, DraftProp};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
 
@@ -35,6 +37,8 @@ const PANELS: &str = include_str!("../canvas/panels.js");
 const SYSTEM: &str = include_str!("../canvas/system.js");
 const TOKENS: &str = include_str!("../canvas/tokens.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
+const BOARD: &str = include_str!("../canvas/board.js");
+const SKETCHES: &str = include_str!("../canvas/sketches.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
 /// Where the helper has the canvas's port.
@@ -80,6 +84,7 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
     }
     let styles = app.clone();
     let detecting = app.clone();
+    let sketching = app.clone();
     let started = serve(
         move |cursor| {
             if let Err(error) = app.emit(CURSOR_EVENT, cursor) {
@@ -88,6 +93,7 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
         },
         move |asked| write_styles(&styles, asked),
         move |asked| detect_design_system(&detecting, asked),
+        move |asked| sketch(&sketching, asked),
     )
     .map_err(|error| ApiError::internal(format!("The canvas couldn't start: {error}")))?;
     *port = Some(started);
@@ -381,6 +387,137 @@ fn detect_design_system(app: &AppHandle, asked: &[u8]) -> Result<String, ApiErro
     Ok(serde_json::json!({ "sessionId": session.id }).to_string())
 }
 
+/// What the canvas asks of a stream's sketches: to list them, read one's
+/// board, or change them. Every change is the person's.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SketchAsk {
+    stream_id: StreamId,
+    ask: SketchWork,
+    #[serde(default)]
+    sketch_id: Option<SketchId>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    sketch_ids: Vec<SketchId>,
+    #[serde(default)]
+    ops: Vec<DraftOp>,
+    #[serde(default)]
+    redo: bool,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    props: Vec<DraftProp>,
+    /// The layers to copy, for `copy`.
+    #[serde(default)]
+    nodes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SketchWork {
+    List,
+    Board,
+    Copy,
+    Stamp,
+    Create,
+    Rename,
+    Reorder,
+    Delete,
+    Open,
+    Edit,
+    Undo,
+    Convert,
+}
+
+fn sketch(app: &AppHandle, asked: &[u8]) -> Result<String, ApiError> {
+    let asked: SketchAsk = serde_json::from_slice(asked).map_err(|error| ApiError {
+        kind: ApiErrorKind::Invalid,
+        ..ApiError::internal(format!(
+            "The canvas sent a sketch request that can't be read: {error}"
+        ))
+    })?;
+    let core = app.state::<Arc<Core>>();
+    let stream_id = asked.stream_id;
+    let sketch_id = || {
+        asked
+            .sketch_id
+            .ok_or_else(|| ApiError::internal("No sketch given."))
+    };
+    let json = |value: serde_json::Result<String>| {
+        value.map_err(|error| ApiError::internal(error.to_string()))
+    };
+    let action = match asked.ask {
+        SketchWork::List => return json(serde_json::to_string(&core.sketches(stream_id)?)),
+        SketchWork::Board => {
+            return json(serde_json::to_string(
+                &core.sketch_board(stream_id, sketch_id()?)?,
+            ));
+        }
+        SketchWork::Copy => {
+            return json(serde_json::to_string(&core.draft_layers(
+                stream_id,
+                sketch_id()?,
+                &asked.nodes,
+            )?));
+        }
+        SketchWork::Create => Action::CreateSketch {
+            stream_id,
+            name: asked.name.clone().unwrap_or_default(),
+        },
+        SketchWork::Rename => Action::RenameSketch {
+            stream_id,
+            sketch_id: sketch_id()?,
+            name: asked.name.clone().unwrap_or_default(),
+        },
+        SketchWork::Reorder => Action::ReorderSketches {
+            stream_id,
+            sketch_ids: asked.sketch_ids.clone(),
+        },
+        SketchWork::Delete => Action::DeleteSketch {
+            stream_id,
+            sketch_id: sketch_id()?,
+        },
+        SketchWork::Open => Action::OpenSketch {
+            stream_id,
+            sketch_id: sketch_id()?,
+        },
+        SketchWork::Edit => Action::EditDraft {
+            stream_id,
+            sketch_id: sketch_id()?,
+            ops: asked.ops.clone(),
+        },
+        SketchWork::Stamp => Action::StampDraftIds {
+            stream_id,
+            sketch_id: sketch_id()?,
+        },
+        SketchWork::Undo => Action::UndoDraft {
+            stream_id,
+            sketch_id: sketch_id()?,
+            redo: asked.redo,
+        },
+        SketchWork::Convert => Action::ConvertDraft {
+            stream_id,
+            sketch_id: sketch_id()?,
+            node: asked.node.clone().unwrap_or_default(),
+            name: asked.name.clone().unwrap_or_default(),
+            folder: asked.folder.clone().unwrap_or_default(),
+            props: asked.props.clone(),
+        },
+    };
+    let outcome = core.dispatch(Actor::Human, action);
+    if let Err(error) = app.emit(ACTION_DISPATCHED, ()) {
+        tracing::warn!(%error, "could not report a dispatched action");
+    }
+    let outcome = outcome?;
+    if let Err(error) = app.emit(STREAM_FILES_CHANGED, stream_id) {
+        tracing::warn!(%error, "could not report updated stream files");
+    }
+    json(serde_json::to_string(&outcome))
+}
+
 fn edit_styles(core: &Core, action: Action) -> Result<StyleEdit, ApiError> {
     let ActionOutcome::PageStylesEdited { edit, .. } = core.dispatch(Actor::Human, action)? else {
         return Err(ApiError::internal("The styles weren't written."));
@@ -440,13 +577,29 @@ fn serve(
     on_cursor: impl Fn(&str) + Clone + Send + 'static,
     on_styles: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
     on_detect: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
+    on_sketch: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
 ) -> std::io::Result<u16> {
     let passing = Arc::new(Mutex::new(HashMap::new()));
-    listen(move |stream, port| answer(stream, port, &passing, &on_cursor, &on_styles, &on_detect))
+    listen(move |stream, port| {
+        answer(
+            stream, port, &passing, &on_cursor, &on_styles, &on_detect, &on_sketch,
+        )
+    })
 }
 
 /// The ports passing a page along, by the page's host name and port.
 type Passing = Mutex<HashMap<(String, u16), u16>>;
+
+/// The `Content-Type` of what the canvas server answers at `path`.
+fn content_type(path: &str) -> &'static str {
+    match path {
+        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/tokens.js"
+        | "/properties.js" | "/board.js" | "/sketches.js" => "text/javascript",
+        "/properties.css" => "text/css",
+        _ if path.starts_with("/library?") => "application/json",
+        _ => "text/html",
+    }
+}
 
 fn answer(
     mut stream: TcpStream,
@@ -455,6 +608,7 @@ fn answer(
     on_cursor: &impl Fn(&str),
     on_styles: &impl Fn(&[u8]) -> Result<String, ApiError>,
     on_detect: &impl Fn(&[u8]) -> Result<String, ApiError>,
+    on_sketch: &impl Fn(&[u8]) -> Result<String, ApiError>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -480,7 +634,8 @@ fn answer(
     let mut sent = Vec::new();
     let styles = request.starts_with("POST /styles ") && asked.is_some();
     let detect = request.starts_with("POST /design-system ") && asked.is_some();
-    if styles || detect {
+    let sketching = request.starts_with("POST /sketches ") && asked.is_some();
+    if styles || detect || sketching {
         let length = head
             .iter()
             .find_map(|line| header(line, "content-length"))
@@ -498,6 +653,11 @@ fn answer(
             Ok(started) => ("200 OK", started),
             Err(error) => ("422 Unprocessable Content", error.message),
         }
+    } else if sketching {
+        match on_sketch(&sent) {
+            Ok(answer) => ("200 OK", answer),
+            Err(error) => ("422 Unprocessable Content", error.message),
+        }
     } else if path == "/" {
         ("200 OK", PAGE.to_owned())
     } else if path == "/edits.js" {
@@ -512,6 +672,10 @@ fn answer(
         ("200 OK", TOKENS.to_owned())
     } else if path == "/properties.js" {
         ("200 OK", PROPERTIES.to_owned())
+    } else if path == "/board.js" {
+        ("200 OK", BOARD.to_owned())
+    } else if path == "/sketches.js" {
+        ("200 OK", SKETCHES.to_owned())
     } else if path == "/properties.css" {
         ("200 OK", PROPERTIES_STYLE.to_owned())
     } else if path.starts_with("/open?") && asked.is_some() {
@@ -538,13 +702,7 @@ fn answer(
     } else {
         ("404 Not Found", String::new())
     };
-    let kind = match path {
-        "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/tokens.js"
-        | "/properties.js" => "text/javascript",
-        "/properties.css" => "text/css",
-        _ if path.starts_with("/library?") => "application/json",
-        _ => "text/html",
-    };
+    let kind = content_type(path);
     let length = body.len();
     stream.write_all(
         format!(
@@ -842,7 +1000,8 @@ mod tests {
 
     use super::{
         Action, ActionOutcome, Actor, CANVAS_KEY, CANVAS_PORT, Core, DesignAsk, DesignWork, KEY,
-        StreamId, TIMEOUT, Turns, edit_styles, head_for_canvas, helper_for, in_turn, serve,
+        SketchAsk, SketchWork, StreamId, TIMEOUT, Turns, edit_styles, head_for_canvas, helper_for,
+        in_turn, serve,
     };
 
     fn no_styles(_: &[u8]) -> Result<String, ApiError> {
@@ -884,7 +1043,7 @@ mod tests {
         assert!(key.len() >= 32, "{key}");
         // Anyone on this Mac can read the canvas page, so it doesn't carry
         // the key: the helper hands it to the canvas in the preview view.
-        let port = serve(|_| (), no_styles, no_detect).unwrap();
+        let port = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         let page = get(port, "/");
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
         assert!(!page.contains(&key), "{page}");
@@ -892,7 +1051,7 @@ mod tests {
 
     #[test]
     fn serves_the_canvas_and_nothing_else() {
-        let port = serve(|_| (), no_styles, no_detect).unwrap();
+        let port = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         // An idle connection, as browsers open, doesn't hold up the page.
         let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let page = get(port, "/");
@@ -954,7 +1113,7 @@ mod tests {
 
     #[test]
     fn the_canvas_reads_the_repos_design_system_from_its_dev_server() {
-        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         let library = |page: u16, header: &str| {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
             let request = format!(
@@ -990,7 +1149,7 @@ mod tests {
     fn a_page_that_allows_framing_is_opened_directly() {
         let page = dev_server("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n");
         let answer = open(
-            serve(|_| (), no_styles, no_detect).unwrap(),
+            serve(|_| (), no_styles, no_detect, no_detect).unwrap(),
             page,
             &asked("1"),
         );
@@ -1003,7 +1162,7 @@ mod tests {
         let page = dev_server(
             "HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'\r\n",
         );
-        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         let answer = open(canvas, page, &asked("1"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
         let shown = get(through, "/team?x=1");
@@ -1023,7 +1182,7 @@ mod tests {
     fn a_page_the_canvas_found_refused_is_passed_through_without_asking_it() {
         // A redirect may not carry the rule that the page it leads to does.
         let page = dev_server("HTTP/1.1 302 Found\r\nLocation: /in\r\n");
-        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         assert!(open(canvas, page, &asked("1")).ends_with("\r\n\r\n"));
         let answer = open(canvas, page, &asked("refused"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
@@ -1033,7 +1192,7 @@ mod tests {
     #[test]
     fn other_sites_cannot_ask_and_a_server_not_listening_yet_can_be_asked_again() {
         let page = dev_server("HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n");
-        let canvas = serve(|_| (), no_styles, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
         assert!(open(canvas, page, "").starts_with("HTTP/1.1 404 "));
         // Nor can anything else on this Mac without the key.
         assert!(open(canvas, page, "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
@@ -1086,6 +1245,7 @@ mod tests {
                 }
                 _ => Err(ApiError::internal("The stream has no repository.")),
             },
+            no_detect,
         )
         .unwrap();
         let send = |header: &str, body: &str| {
@@ -1112,6 +1272,49 @@ mod tests {
             refused.ends_with("The stream has no repository."),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn only_the_canvas_can_change_sketches() {
+        let canvas = serve(
+            |_| (),
+            no_styles,
+            no_detect,
+            |asked| match asked {
+                br#"{"ask":"list"}"# => Ok("[]".to_owned()),
+                _ => Err(ApiError::internal("This sketch is another repository's.")),
+            },
+        )
+        .unwrap();
+        let send = |header: &str, body: &str| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
+            let length = body.len();
+            let request = format!(
+                "POST /sketches HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n{header}\r\n{body}"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _read = stream.read_to_string(&mut answer).unwrap_or_default();
+            answer
+        };
+        let body = r#"{"ask":"list"}"#;
+        assert!(send("X-Canvas: 1\r\n", body).starts_with("HTTP/1.1 404 "));
+        let listed = send(&asked("1"), body);
+        assert!(listed.ends_with("[]"), "{listed}");
+        let refused = send(&asked("1"), "{}");
+        assert!(refused.starts_with("HTTP/1.1 422 "), "{refused}");
+        let ask: SketchAsk = serde_json::from_str(
+            r#"{"streamId":"01a2c110-906e-7627-9d3d-8c87627d2e81","ask":"edit","sketchId":"01a2c110-906e-7627-9d3d-8c87627d2e81","ops":[{"type":"place","node":"n1","x":1,"y":2}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(ask.ask, SketchWork::Edit));
+        let copy: SketchAsk = serde_json::from_str(
+            r#"{"streamId":"01a2c110-906e-7627-9d3d-8c87627d2e81","ask":"copy","sketchId":"01a2c110-906e-7627-9d3d-8c87627d2e81","nodes":["n1"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(copy.ask, SketchWork::Copy));
+        assert_eq!(copy.nodes, ["n1"]);
+        assert_eq!(ask.ops.len(), 1);
     }
 
     #[test]
@@ -1152,6 +1355,7 @@ mod tests {
                 b"fine" => Ok("written".to_owned()),
                 _ => Err(ApiError::internal("not written")),
             },
+            no_detect,
             no_detect,
         )
         .unwrap();
@@ -1345,6 +1549,7 @@ mod tests {
         let canvas = serve(
             move |cursor| said.send(cursor.to_owned()).unwrap(),
             no_styles,
+            no_detect,
             no_detect,
         )
         .unwrap();
