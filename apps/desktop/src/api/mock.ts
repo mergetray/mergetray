@@ -68,6 +68,7 @@ import type { DeviceId } from "../bindings/DeviceId";
 import type { DeviceIdentity } from "../bindings/DeviceIdentity";
 import type { HearingEvent } from "../bindings/HearingEvent";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
+import type { NotificationStatus } from "../bindings/NotificationStatus";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
 import type { RemoteConnectionChange } from "../bindings/RemoteConnectionChange";
 import type { RemoteConnectionState } from "../bindings/RemoteConnectionState";
@@ -316,6 +317,17 @@ let deviceIdentity: DeviceIdentity = {
   id: "00000000-0000-7000-8000-000000000001",
   name: "This Mac",
 };
+/** Notifications in the browser preview: allowed, with nothing failed. */
+function mockNotificationStatus(): NotificationStatus {
+  return {
+    permission: "allowed",
+    banners: true,
+    sounds: true,
+    lastError: null,
+    logPath: "~/Library/Logs/MergeTray/MergeTray-dev.log",
+  };
+}
+
 /** Whether an OpenAI key is "saved" for Dingus's voice in the browser preview. */
 let mockVoiceKey = false;
 /** Hearings open in the browser preview, by token. */
@@ -9831,6 +9843,10 @@ export const mockBackend: Backend = {
       onEvent({ type: "line_done", seq: 0 });
     }),
   openMicrophoneSettings: () => Promise.resolve(),
+  notificationStatus: () => delay(() => mockNotificationStatus()),
+  requestNotificationPermission: () => delay(() => mockNotificationStatus()),
+  sendTestNotification: () => delay(() => undefined),
+  openNotificationSettings: () => Promise.resolve(),
   focusStream: () => Promise.resolve(),
   onLinearHandoff: () => Promise.resolve(() => undefined),
   observationTools: () =>

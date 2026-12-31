@@ -161,6 +161,10 @@ export const tauriBackend: Backend = {
     await call<null>("voice_sample", { voice, channel });
   },
   openMicrophoneSettings: () => call("open_microphone_settings"),
+  notificationStatus: () => call("notification_status"),
+  requestNotificationPermission: () => call("request_notification_permission"),
+  sendTestNotification: () => call("send_test_notification"),
+  openNotificationSettings: () => call("open_notification_settings"),
   observationTools: (deviceId) => call("observation_tools", deviceArgs(undefined, deviceId)),
   listModels: (provider, deviceId) => call("list_models", deviceArgs({ provider }, deviceId)),
   focusStream: (streamId, deviceId) => call("focus_stream", deviceArgs({ streamId }, deviceId)),
