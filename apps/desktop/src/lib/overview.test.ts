@@ -121,6 +121,7 @@ describe("waitingSections", () => {
     const rows = [
       waiting("checks-a", "checks"),
       waiting("build", "sub_streams"),
+      waiting("coordinator", "events"),
       waiting("review", "review"),
       waiting("checks-b", "checks"),
       waiting("unknown", null),
@@ -131,6 +132,7 @@ describe("waitingSections", () => {
       ["Waiting for review", ["review"]],
       ["CI running", ["checks-a", "checks-b"]],
       ["Being built", ["build"]],
+      ["Waiting for other work", ["coordinator"]],
       ["Other", ["unknown"]],
     ]);
   });

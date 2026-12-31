@@ -376,6 +376,20 @@ pub enum EventPayload {
         session_id: SessionId,
         message: String,
     },
+    /// An agent asked to be woken when something it named changes.
+    SessionWatchStarted {
+        session_id: SessionId,
+    },
+    /// Something a session was watching happened, and it's being woken.
+    SessionWatchFired {
+        session_id: SessionId,
+        events: u32,
+    },
+    /// A watch ended without waking its session.
+    SessionWatchEnded {
+        session_id: SessionId,
+        reason: String,
+    },
     /// A person dismissed a comment on the pull request without answering
     /// it, or brought it back.
     PullRequestCommentStateChanged {
@@ -578,6 +592,9 @@ impl EventPayload {
             Self::SessionRefillCancelled { .. } => "session_refill_cancelled",
             Self::SessionRefillScheduled { .. } => "session_refill_scheduled",
             Self::SessionFailed { .. } => "session_failed",
+            Self::SessionWatchStarted { .. } => "session_watch_started",
+            Self::SessionWatchFired { .. } => "session_watch_fired",
+            Self::SessionWatchEnded { .. } => "session_watch_ended",
             Self::SourcesReadChanged { .. } => "sources_read_changed",
             Self::PullRequestCommentStateChanged { .. } => "pull_request_comment_state_changed",
             Self::SessionReviewed { .. } => "session_reviewed",

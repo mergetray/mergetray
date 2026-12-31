@@ -824,8 +824,10 @@ fn without_cn_a_converted_free_frame_is_relative_unless_placed() {
 
 #[test]
 fn a_conversion_whose_agent_cant_start_keeps_the_sketchs_undo() {
-    // The default agent isn't installed: the design agent can't start, so the conversion is taken back.
-    let d = drawn_in(harness_with_tools(|tools| tools.pi = None));
+    // Fail startup explicitly. An unset path would discover the contributor's Pi.
+    let d = drawn_in(harness_with_tools(|tools| {
+        tools.pi = Some("/usr/bin/false".into());
+    }));
     let _set =
         d.h.dispatch(Action::SetAgentPreference {
             preference: mergetray_core::settings::AgentPreference::DefaultAgent {

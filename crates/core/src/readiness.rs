@@ -60,6 +60,8 @@ text_enum!(
         BasePullRequest => "base_pull_request",
         /// An open sub-stream, like an Issue's build.
         SubStreams => "sub_streams",
+        /// A session watching other work.
+        Events => "events",
         /// Someone else's pull request you reviewed: its author is next.
         Author => "author",
         /// GitHub hasn't caught up with a push or decided merge eligibility.
@@ -167,6 +169,8 @@ text_enum!(
         Planning => "planning",
         /// An Issue whose Delivery sub-stream is open: it waits on that build.
         IssueBuilding => "issue_building",
+        /// An idle agent waits for other work it's watching.
+        SessionWatching => "session_watching",
         /// The stream has neither a title of its own nor an intent.
         NoIntent => "no_intent",
         /// Retired with Hold, and never produced. Kept so saved workflows
@@ -212,6 +216,7 @@ impl RuleId {
             Self::PrMergeQueued | Self::PrAutoMerge => Some(WaitingOn::Merge),
             Self::PrBaseNotMerged => Some(WaitingOn::BasePullRequest),
             Self::IssueBuilding => Some(WaitingOn::SubStreams),
+            Self::SessionWatching => Some(WaitingOn::Events),
             Self::PrWaitingForChanges | Self::PrYouApproved => Some(WaitingOn::Author),
             Self::PrMergeBlocked => Some(WaitingOn::GitHub),
             Self::AutomationFinding
@@ -306,7 +311,7 @@ impl RuleId {
             Self::PrYouApproved => 26,
             // Waiting on its build sub-stream: that row shows its progress.
             Self::PrNotYours | Self::IssueBuilding => 27,
-            Self::SessionWorking => 28,
+            Self::SessionWorking | Self::SessionWatching => 28,
             Self::WorkflowWorking => 29,
             Self::SessionFailed => 30,
             // The next lifecycle step outranks reviewing what an agent finished:
@@ -1408,6 +1413,7 @@ fn next_steps(
             | RuleId::NoSessions
             | RuleId::Planning
             | RuleId::IssueBuilding
+            | RuleId::SessionWatching
             | RuleId::ReadyToBuild
             | RuleId::Done
             | RuleId::Snoozed
@@ -1698,6 +1704,7 @@ fn where_to_do_it(readiness: &Readiness) -> CallToAction {
         | RuleId::Snoozed
         | RuleId::Planning
         | RuleId::IssueBuilding
+        | RuleId::SessionWatching
         | RuleId::NoIntent
         | RuleId::ReadyToBuild
         | RuleId::NoSessions
@@ -1728,6 +1735,10 @@ impl ReadinessCounts {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent fact about the session"
+)]
 pub(crate) struct SessionFact {
     pub task: Option<AgentTask>,
     pub current_turn_id: Option<String>,
@@ -1744,6 +1755,8 @@ pub(crate) struct SessionFact {
     pub changed_files: bool,
     /// The pull request it reviewed, when started for a pull-request review task.
     pub reviews: Option<u32>,
+    /// It waits for events, and MergeTray wakes it.
+    pub watching: bool,
 }
 
 /// The pull request a session reviews, when started for a pull-request review task.
@@ -3128,7 +3141,8 @@ pub(crate) fn local_comment_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Recommend preparation from current Git and the latest review, never an older success.
-/// Work the latest session left interrupted isn't ready for review yet.
+/// Work the latest session left interrupted, or that waits for other work, isn't
+/// ready for review yet.
 pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if facts
         .pull_requests
@@ -3139,6 +3153,7 @@ pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             .sessions
             .first()
             .is_some_and(|latest| latest.state == SessionState::Interrupted)
+        || waits_for_events(facts)
         || facts.environment != Some(EnvironmentHealth::Ready)
     {
         return;
@@ -3442,6 +3457,12 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
     }
     match latest.state {
         SessionState::Failed => failed_session_rule(facts, latest, out),
+        SessionState::Idle if latest.watching => out.push(result(
+            ReadinessCategory::Waiting,
+            "Waiting for other work".to_owned(),
+            RuleId::SessionWatching,
+            session_target(latest.id),
+        )),
         // A finished turn is not proof the work is done, and seeing it
         // doesn't handle it: it waits for a follow-up, a pull request, or
         // being marked reviewed, with or without a pull request open. While
@@ -3491,6 +3512,14 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
 
+/// Whether the latest session is idle until something it's watching happens.
+fn waits_for_events(facts: &Facts<'_>) -> bool {
+    facts
+        .sessions
+        .first()
+        .is_some_and(|latest| latest.state == SessionState::Idle && latest.watching)
+}
+
 /// Planning always has a next step. An Issue with open work under it, its
 /// own build or any open sub-stream, waits on that work instead.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
@@ -3504,7 +3533,7 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             RuleId::IssueBuilding,
             ReadinessTarget::Nothing,
         ));
-    } else if is_planning(facts) {
+    } else if is_planning(facts) && !waits_for_events(facts) {
         // A title, context or a session: planning has started.
         out.push(result(
             ReadinessCategory::NeedsYou,
@@ -3927,6 +3956,7 @@ mod tests {
             reviewed: false,
             changed_files: false,
             reviews: None,
+            watching: false,
         }
     }
 
@@ -4953,6 +4983,13 @@ mod tests {
         f.sessions = vec![session(SessionState::Interrupted, 0)];
         f.local_changes = code(true, LocalReviewState::Missing);
         assert_eq!(next(&f).0, R::SessionInterrupted);
+
+        // Waiting for other work: its changes aren't finished either.
+        f.sessions = vec![SessionFact {
+            watching: true,
+            ..finished()
+        }];
+        assert_eq!(next(&f).0, R::SessionWatching);
 
         // Initial build complete.
         f.sessions = vec![finished()];
@@ -6399,6 +6436,46 @@ mod tests {
         check(&pull, RuleId::PrMerged, Idle);
         pull.state = PullRequestState::Closed;
         check(&pull, RuleId::PrClosed, Idle);
+    }
+
+    #[test]
+    fn an_idle_session_watching_events_waits_unless_something_needs_you() {
+        use crate::status::InboxGroup;
+        let mut f = facts();
+        let watching = || SessionFact {
+            watching: true,
+            ..session(SessionState::Idle, 0)
+        };
+        for planning in [Planning::No, Planning::Issue, Planning::Open] {
+            f.planning = planning;
+            f.sessions = vec![watching()];
+            let r = evaluate(&f);
+            assert_eq!(r.rule, RuleId::SessionWatching);
+            assert_eq!(r.rule.waiting_on(), Some(WaitingOn::Events));
+            assert_eq!(r.category, ReadinessCategory::Waiting);
+            assert_eq!(
+                crate::status::project(&f, None).group,
+                Some(InboxGroup::Waiting)
+            );
+        }
+        f.planning = Planning::No;
+        for (state, rule) in [
+            (SessionState::Working, RuleId::SessionWorking),
+            (SessionState::Failed, RuleId::SessionFailed),
+            (SessionState::WaitingForInput, RuleId::SessionNeedsInput),
+        ] {
+            f.sessions = vec![SessionFact {
+                state,
+                ..watching()
+            }];
+            assert_eq!(evaluate(&f).rule, rule);
+        }
+        f.sessions = vec![SessionFact {
+            pending_approvals: 1,
+            state: SessionState::WaitingForApproval,
+            ..watching()
+        }];
+        assert_eq!(evaluate(&f).rule, RuleId::ApprovalPending);
     }
 
     #[test]

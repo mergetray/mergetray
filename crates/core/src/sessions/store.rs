@@ -206,6 +206,15 @@ pub(crate) fn save_session_state(conn: &Connection, session: &Session) -> Result
                 .unwrap_or("The task turn did not produce a successful result."),
         )?;
     }
+    if session.state == SessionState::Interrupted {
+        let _cancelled = super::watches::cancel(
+            conn,
+            session,
+            "The session was interrupted.",
+            None,
+            session.updated_at,
+        )?;
+    }
     crate::code_reviews::settle(conn, session)?;
     crate::workflows::attached::settle_for_session(
         conn,
@@ -315,6 +324,17 @@ pub(crate) fn interrupt_active_sessions(
         .collect::<Result<Vec<_>, _>>()?;
     for session_id in reviews {
         crate::code_reviews::settle(conn, &require_session(conn, session_id)?)?;
+    }
+    let mut statement = conn.prepare(
+        "SELECT w.session_id FROM session_event_watches w JOIN sessions s ON s.id = w.session_id
+         WHERE w.status = 'armed' AND s.state = 'interrupted'",
+    )?;
+    let watching = statement
+        .query_map([], |row| row.get::<_, SessionId>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for session_id in watching {
+        let session = require_session(conn, session_id)?;
+        let _cancelled = super::watches::cancel(conn, &session, detail, None, now)?;
     }
     Ok(interrupted)
 }

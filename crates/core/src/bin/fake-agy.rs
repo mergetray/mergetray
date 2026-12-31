@@ -257,6 +257,8 @@ fn run_script(
         line if line.starts_with("reply ") || line.starts_with("speak ") => {
             scripted_reply(send, &fake.active, id, line)?;
         }
+        // The last line of the message a fired event watch sends.
+        _ if prompt.contains("This watch is used up.") => reply(send, &fake.active, id, "Woken")?,
         "again" if fake.resumed => reply(send, &fake.active, id, "Resumed")?,
         _ => return Err(format!("unexpected prompt {prompt:?}").into()),
     }

@@ -77,6 +77,7 @@ import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { TailscaleDiscovery } from "../bindings/TailscaleDiscovery";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
+import type { EventWatch } from "../bindings/EventWatch";
 import type { GithubWatch } from "../bindings/GithubWatch";
 import type { TriggerDefinition } from "../bindings/TriggerDefinition";
 import type { TriggerDelivery } from "../bindings/TriggerDelivery";
@@ -1077,6 +1078,7 @@ function notify(m: MockSession, event: SessionEvent) {
   for (const viewer of m.viewers.values()) viewer(event);
 }
 const refillResumes = new Map<string, number>();
+const eventWatches = new Map<string, EventWatch>();
 const queuedMessages = new Map<string, QueuedMessage[]>();
 
 const contextMock = mockContext(fail);
@@ -2878,6 +2880,14 @@ function mockReadiness(stream: Stream): Readiness {
       asked.length === 0 ? "pr_review_not_requested" : "pr_awaiting_review",
     );
   }
+  const latest = sessionsHere[0];
+  if (latest?.session.state === "idle" && eventWatches.has(latest.session.id))
+    return make(
+      "waiting",
+      "Waiting for other work",
+      { kind: "session", sessionId: latest.session.id, reviewOf: null, reviewUrl: null },
+      "session_watching",
+    );
   // As in the core, a stream merged locally has no local changes left to handle.
   const local = mockMergedLocally.has(stream.id) ? null : mockLocalRule(stream);
   if (local) {
@@ -2912,7 +2922,6 @@ function mockReadiness(stream: Stream): Readiness {
       state === "merged" ? "pr_merged" : "pr_closed",
     );
   }
-  const latest = sessionsHere[0];
   if (
     !isPlanning(stream.id) &&
     latest?.session.state === "idle" &&
@@ -6236,6 +6245,27 @@ function execute(action: Action, notify = true): ActionOutcome {
           kind: "invalid",
           message: "Only the automation runner can take this action.",
         });
+      case "cancel_event_watch": {
+        const m = findMockSession(action.sessionId);
+        if (!eventWatches.delete(action.sessionId))
+          return fail({ kind: "invalid", message: "This session isn't watching anything." });
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "watch_events":
+        return fail({
+          kind: "invalid",
+          message: "Only an agent can watch events, for its own session.",
+        });
+      case "fire_event_watch":
+        return fail({
+          kind: "invalid",
+          message: "Only the automation runner can take this action.",
+        });
       case "steer_session": {
         const m = findMockSession(action.sessionId);
         if (!isActiveSession(m.session))
@@ -8641,6 +8671,34 @@ function seedActivity(
       turn.completedAt = Date.now();
     }
   }
+  const coordinating = create("Coordinate the checkout work", "Hand out the parts.", null);
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    streamId: coordinating,
+    provider: "codex",
+    prompt: "Hand out the checkout work",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const coordinator = mockSessions.find((m) => m.session.streamId === coordinating);
+  if (coordinator) {
+    coordinator.session.state = "idle";
+    coordinator.session.currentTurnId = null;
+    const turn = coordinator.turns.at(-1);
+    if (turn) {
+      turn.status = "completed";
+      turn.completedAt = Date.now();
+    }
+    eventWatches.set(coordinator.session.id, {
+      filter: { sessionIds: [], streamIds: [refill, failedReview], runIds: [], kinds: null },
+      cursor: 0,
+      status: "armed",
+      reason: null,
+      wakeups: 0,
+    });
+  }
   const review = create("Polish checkout wording", "Clarify the booking confirmation.", null);
   // The agent's two comments are fixed here; their threads wait on the re-review.
   const fixedHere = [
@@ -9977,6 +10035,7 @@ export const mockBackend: Backend = {
           (source) => source.type === "session_output" && source.sessionId === sessionId,
         ),
         refillResumeAt: refillResumes.get(sessionId) ?? null,
+        eventWatch: eventWatches.get(sessionId) ?? null,
         summary: sessionSummary(m),
         // As on a Mac, where every session but an observation can run commands.
         commands:
@@ -10483,6 +10542,7 @@ const MOCK_WAITING_ON: Partial<Record<RuleId, WaitingOn>> = {
   pr_auto_merge: "merge",
   pr_base_not_merged: "base_pull_request",
   issue_building: "sub_streams",
+  session_watching: "events",
   pr_waiting_for_changes: "author",
   pr_you_approved: "author",
   pr_merge_blocked: "github",

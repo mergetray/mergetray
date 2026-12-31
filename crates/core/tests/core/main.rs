@@ -34,6 +34,7 @@ mod lifecycle;
 mod links;
 mod local_checkout;
 mod local_merge;
+mod mcp_event_watches;
 mod mcp_events;
 mod mcp_orchestration;
 mod mcp_stream_inspection;

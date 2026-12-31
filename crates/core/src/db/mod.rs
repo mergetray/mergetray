@@ -69,6 +69,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0038_sketches.sql"),
     include_str!("migrations/0039_stream_merges.sql"),
     include_str!("migrations/0040_pull_request_metric_changes.sql"),
+    include_str!("migrations/0041_session_event_watches.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -792,6 +793,7 @@ fn delete_session_rows(
         "session_usage_totals",
         "session_refill_resumes",
         "session_queued_messages",
+        "session_event_watches",
         "task_results",
         "approvals",
     ] {

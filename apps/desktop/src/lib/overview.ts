@@ -95,6 +95,7 @@ const WAITING_ON: readonly { key: WaitingOn | null; label: string }[] = [
   { key: "merge", label: "Merging" },
   { key: "base_pull_request", label: "Waiting on the PR below" },
   { key: "sub_streams", label: "Being built" },
+  { key: "events", label: "Waiting for other work" },
   { key: "author", label: "Waiting on the author" },
   { key: "github", label: "Blocked on GitHub" },
   { key: null, label: "Other" },
