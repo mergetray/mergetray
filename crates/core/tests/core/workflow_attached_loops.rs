@@ -7,6 +7,7 @@ use mergetray_core::review_comments::{
     CommentProgress, CommentSeverity as Severity, CommentSide, CommentStatus,
 };
 use mergetray_core::sessions::{ApprovalStatus, ExecutionPolicy, SessionProvider};
+use mergetray_core::time::Clock as _;
 use mergetray_core::workflows::attached::StepAgent;
 
 /// Works until the test answers its question.
@@ -2682,79 +2683,101 @@ fn local_at_merge_gate(h: &Harness, repo: RepositoryId) -> (StreamId, PathBuf) {
     (stream, worktree)
 }
 
-/// The run waits at Build again, done, with the session that built it.
-fn back_at_build_done(h: &Harness, stream: StreamId) -> StreamRun {
-    until(h, stream, "the run to go back to Build", |run| {
-        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
-    });
-    let back = run(h, stream);
-    let build = back.steps.last().unwrap();
+/// The shipped Manual graph, with each agent's prompt scripted for the fake agent.
+fn scripted_manual(h: &Harness, repo: RepositoryId, stream: StreamId) -> WorkflowId {
+    let choices = h.detail(stream).attached_workflow.choices;
+    let shipped = choices.iter().find(|c| c.name == "Manual").unwrap();
+    let shipped = h.core.workflow(shipped.workflow_id).unwrap().workflow;
+    let mut definition = h.create_workflow(Some(repo)).definition;
+    definition.target = shipped.definition.target;
+    definition.attached = shipped.definition.attached;
+    definition.edges = shipped.definition.edges;
+    definition.nodes = shipped.definition.nodes;
+    for node in &mut definition.nodes {
+        if let NodeBody::AgentTask { instructions, .. } = &mut node.body {
+            ASK.clone_into(instructions);
+        }
+    }
+    let id = definition.id;
+    h.edit_current(definition);
+    approve(h, id);
+    id
+}
+
+/// Semi-automatic in a GitHub repository, built and reviewed with no findings:
+/// parked at Open the pull request (`open-pr`) with the build uncommitted.
+fn github_at_open_pr(h: &Harness, repo: RepositoryId) -> (StreamId, PathBuf) {
+    let stream = h.create("Add code", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(h, stream, scripted_semi_automatic(h, repo, stream)).unwrap();
+    let work = Loop {
+        h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    build(h, stream);
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
+    let waiting = work.stopped();
     assert_eq!(
-        (build.node_id.as_str(), build.visit, build.status),
-        ("build", back.visit, Step::Succeeded)
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.detail()
     );
-    let built_by = back
-        .steps
-        .iter()
-        .find(|step| step.node_id == "build")
-        .and_then(|step| step.session_id);
-    assert!(build.session_id.is_some() && build.session_id == built_by);
-    assert_eq!(back.detail(), None);
-    back
+    (stream, worktree)
 }
 
 #[test]
-fn edits_at_the_merge_gate_put_the_run_back_at_build_done() {
+fn edits_at_the_merge_gate_return_to_review() {
     let h = harness();
     let (repo, dir) = register_local(&h);
     let (stream, worktree) = local_at_merge_gate(&h, repo);
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
 
     // A follow-up, or a person, changes the code after it was reviewed.
-    std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
-    let _back = back_at_build_done(&h, stream);
-    let three = ["*Agent review", "Commit", "Commit and merge into main"];
-    let (header, next) = buttons_once(&h, stream, "edited after commit");
-    assert_eq!(header, three);
-    assert_eq!(next, three);
-    assert_eq!(
-        h.detail(stream).summary.readiness.next_action,
-        "Review changes since the last review"
-    );
+    // Semi-automatic returns to check and starts Agent review automatically.
+    work.change("one\ntwo\nthree\nfour\n");
     assert!(!dir.path().join("code.ts").exists(), "nothing merged");
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
 
-    // Agent review goes round again over the new work.
-    let review = h
-        .detail(stream)
-        .summary
-        .readiness
-        .actions
-        .into_iter()
-        .find_map(|step| match step.action {
-            CallToAction::RunAction { name, action } if name == "Agent review" => Some(*action),
-            _ => None,
-        })
-        .unwrap();
-    let _started = h.dispatch(review).unwrap();
-    until(&h, stream, "the review to start", |run| {
-        run.cursor.as_deref() == Some("review") && run.state() == State::Running
-    });
+    let waiting = work.stopped();
+    assert_eq!(
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.detail()
+    );
+    assert_eq!(visits(&waiting, "review"), 2);
 }
 
 #[test]
-fn a_new_commit_at_the_merge_gate_puts_the_run_back_at_build_done() {
+fn a_new_commit_at_the_merge_gate_returns_to_review() {
     let h = harness();
     let (repo, _dir) = register_local(&h);
     let (stream, worktree) = local_at_merge_gate(&h, repo);
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
     std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
     git(&worktree, &["add", "-A"]);
     git(&worktree, &["commit", "-qm", "More"]);
-    let _back = back_at_build_done(&h, stream);
-    let (header, _) = buttons_once(&h, stream, "committed after commit");
-    assert_eq!(header.first().map(String::as_str), Some("*Agent review"));
-    assert!(
-        !header.iter().any(|label| label.starts_with("Merge into")),
-        "{header:?}"
-    );
+
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
+    let waiting = work.stopped();
+    assert_eq!(waiting.cursor.as_deref(), Some("open-pr"));
+    assert_eq!(visits(&waiting, "review"), 2);
 }
 
 #[test]
@@ -2778,17 +2801,27 @@ fn edits_during_the_review_are_reviewed_before_they_are_committed() {
     work.change("one\ntwo\nchanged by the review\n");
     work.finish_review(reviewer);
 
-    let back = back_at_build_done(&h, stream);
+    // Check sees the review is not clean and starts another review round
+    // instead of proceeding to prepare-pr or committing.
+    let second = work.agent("review");
+    assert_eq!(second, reviewer);
+    let running = run(&h, stream);
     assert!(
-        !back.steps.iter().any(|step| step.node_id == "prepare-pr"),
+        !running
+            .steps
+            .iter()
+            .any(|step| step.node_id == "prepare-pr"),
         "{:?}",
-        back.steps
+        running.steps
     );
     assert_ne!(
         git_output(&worktree, &["status", "--porcelain"]),
         "",
         "the edits stay uncommitted"
     );
+    work.finish_review(second);
+    let waiting = work.stopped();
+    assert_eq!(waiting.cursor.as_deref(), Some("open-pr"));
 }
 
 #[test]
@@ -2848,26 +2881,13 @@ fn a_clean_review_after_the_reviewer_edited_goes_to_commit_not_round_again() {
         .find(|step| step.node_id == "review")
         .and_then(|step| step.session_id)
         .unwrap();
+    let before_followup = run(&h, stream).steps.len();
 
     let _edited = h.follow_up(reviewer, "edit code.ts").unwrap();
     let _idle = h.wait_for_state(reviewer, SessionState::Idle);
     // The fake reports the edit; this is it on disk.
     std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
-    let back = back_at_build_done(&h, stream);
-    let returned_at = back.steps.len();
 
-    let review = h
-        .detail(stream)
-        .summary
-        .readiness
-        .actions
-        .into_iter()
-        .find_map(|step| match step.action {
-            CallToAction::RunAction { name, action } if name == "Agent review" => Some(*action),
-            _ => None,
-        })
-        .unwrap();
-    let _started = h.dispatch(review).unwrap();
     let work = Loop {
         h: &h,
         stream,
@@ -2880,12 +2900,13 @@ fn a_clean_review_after_the_reviewer_edited_goes_to_commit_not_round_again() {
     let since: Vec<_> = waiting
         .steps
         .iter()
-        .skip(returned_at)
+        .skip(before_followup)
         .map(|step| (step.node_id.as_str(), step.port.as_deref()))
         .collect();
     assert_eq!(
         since,
         [
+            ("check", Some("otherwise")),
             ("review", Some("next")),
             ("check", Some("clean")),
             ("prepare-pr", Some("next")),
@@ -2895,7 +2916,343 @@ fn a_clean_review_after_the_reviewer_edited_goes_to_commit_not_round_again() {
     );
     assert_eq!(waiting.cursor.as_deref(), Some("open-pr"));
 
-    // The opposite: changing the code after that review is new work.
+    // The opposite: changing the code after that review triggers another review.
     std::fs::write(worktree.join("code.ts"), "changed after review\n").unwrap();
-    let _back = back_at_build_done(&h, stream);
+    let third = work.agent("review");
+    assert_eq!(third, reviewer);
+}
+
+#[test]
+fn semi_automatic_on_github_returns_to_review_and_fixes_after_outside_changes() {
+    let h = harness();
+    let fixture = h.register_clone("github-rework");
+    let (stream, worktree) = github_at_open_pr(&h, fixture.repository);
+    let builder = run(&h, stream)
+        .steps
+        .iter()
+        .find(|step| step.node_id == "build")
+        .and_then(|step| step.session_id)
+        .unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+
+    // While a follow-up session is still active, editing code does not pull the
+    // workflow back into review prematurely.
+    let _asking = h.follow_up(builder, ASK).unwrap();
+    let _waiting_input = h.wait_for_state(builder, SessionState::WaitingForInput);
+    work.change("one\ntwo\nthree\nmerged from main\n");
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("open-pr"));
+    assert_eq!(run(&h, stream).state(), State::NeedsYou);
+
+    // Once the follow-up finishes, the workflow returns to check -> review ->
+    // fix -> review -> clean -> prepare-pr -> open-pr on its own.
+    let asked = h
+        .session(builder)
+        .approvals
+        .into_iter()
+        .find(|approval| approval.status == ApprovalStatus::Pending)
+        .unwrap();
+    let _answered = h
+        .dispatch(Action::AnswerSessionQuestion {
+            approval_id: asked.id,
+            answers: BTreeMap::from([("choice".to_owned(), vec!["Simple".to_owned()])]),
+        })
+        .unwrap();
+    let _idle = h.wait_for_state(builder, SessionState::Idle);
+
+    let re_reviewer = work.agent("review");
+    let found = work.find(re_reviewer, 4, Severity::Blocking);
+    work.finish_review(re_reviewer);
+    let fixer = work.agent("fix");
+    work.change("one\ntwo\nthree\nfixed after merge\n");
+    work.update(fixer, found, CommentProgress::Resolved);
+    work.finish(fixer);
+    let final_reviewer = work.agent("review");
+    work.update(final_reviewer, found, CommentProgress::Resolved);
+    work.finish_review(final_reviewer);
+
+    let parked = work.stopped();
+    assert_eq!(
+        parked.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        parked.detail()
+    );
+    assert_eq!(visits(&parked, "review"), 3);
+    assert_eq!(visits(&parked, "fix"), 1);
+}
+
+#[test]
+fn manual_workflow_returns_to_review_button_without_starting_automatically() {
+    let h = harness();
+    let fixture = h.register_clone("manual-rework");
+    let repo = fixture.repository;
+    let stream = h.create("Manual rework", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(&h, stream, scripted_manual(&h, repo, stream)).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+
+    build(&h, stream);
+    choose(&h, &run(&h, stream), start()).unwrap();
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    choose(&h, &run(&h, stream), start()).unwrap();
+    let first = work.agent("review");
+    work.finish_review(first);
+    let parked = work.stopped();
+    assert_eq!(parked.cursor.as_deref(), Some("open-pr"));
+
+    // Outside edit moves Manual back through check to review, waiting for the
+    // person to click Agent review instead of launching an agent on its own.
+    work.change("one\ntwo\nthree\noutside edit\n");
+    until(&h, stream, "manual workflow to wait at review", |run| {
+        run.cursor.as_deref() == Some("review") && run.state() == State::NeedsYou
+    });
+    for _ in 0..3 {
+        pass(&h);
+    }
+    let waiting = run(&h, stream);
+    assert_eq!(
+        (waiting.cursor.as_deref(), waiting.state()),
+        (Some("review"), State::NeedsYou)
+    );
+    assert_eq!(visits(&waiting, "review"), 1);
+    let actions = h.detail(stream).attached_workflow.actions;
+    assert_eq!(
+        actions
+            .first()
+            .map(|item| (item.label.as_str(), item.primary)),
+        Some(("Agent review", true)),
+        "{actions:#?}"
+    );
+
+    // Clicking Agent review before the runner runs on a later edit also succeeds.
+    choose(&h, &waiting, start()).unwrap();
+    let second = work.agent("review");
+    work.finish_review(second);
+    let parked_again = work.stopped();
+    assert_eq!(parked_again.cursor.as_deref(), Some("open-pr"));
+
+    work.change("one\ntwo\nthree\nclicked before runner\n");
+    choose(
+        &h,
+        &parked_again,
+        Choice::Move {
+            node_id: "review".to_owned(),
+            agent: None,
+            start: true,
+        },
+    )
+    .unwrap();
+    let third = work.agent("review");
+    work.finish_review(third);
+    assert_eq!(work.stopped().cursor.as_deref(), Some("open-pr"));
+}
+
+#[test]
+fn non_code_excluded_and_same_tree_changes_do_not_retrigger_review() {
+    let h = harness();
+    let fixture = h.register_clone("non-code-rework");
+    let repo = fixture.repository;
+    let _excluded = h
+        .dispatch(Action::SetRepositoryExcludedFiles {
+            repository_id: repo,
+            patterns: vec!["generated/**".to_owned()],
+        })
+        .unwrap();
+    let (stream, worktree) = github_at_open_pr(&h, repo);
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+
+    // Committing the exact reviewed tree does not re-trigger review.
+    git(&worktree, &["add", "code.ts"]);
+    git(&worktree, &["commit", "-qm", "Reviewed code"]);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("open-pr"));
+    assert_eq!(visits(&run(&h, stream), "review"), 1);
+
+    // Editing only non-code files (docs, image, excluded path) does not loop.
+    std::fs::write(worktree.join("README.md"), "# Notes\n").unwrap();
+    std::fs::create_dir_all(worktree.join("generated")).unwrap();
+    std::fs::write(worktree.join("generated/out.ts"), "export const x = 1;\n").unwrap();
+    std::fs::write(worktree.join("preview.png"), [0x89, b'P', b'N', b'G']).unwrap();
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(run(&h, stream).cursor.as_deref(), Some("open-pr"));
+    assert_eq!(visits(&run(&h, stream), "review"), 1);
+
+    // Editing a real code file alongside those non-code changes does loop.
+    work.change("one\ntwo\nthree\nreal change\n");
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
+    assert_eq!(work.stopped().cursor.as_deref(), Some("open-pr"));
+    assert_eq!(visits(&run(&h, stream), "review"), 2);
+}
+
+#[test]
+fn held_snoozed_or_interrupted_streams_do_not_auto_return_to_review() {
+    let h = harness();
+    let fixture = h.register_clone("guarded-rework");
+    let repo = fixture.repository;
+
+    // Stopped (held) run stays stopped.
+    let (held_stream, held_wt) = github_at_open_pr(&h, repo);
+    let _stopped = h
+        .dispatch(Action::StopStreamRun {
+            run_id: run(&h, held_stream).id,
+        })
+        .unwrap();
+    std::fs::write(held_wt.join("code.ts"), "held edit\n").unwrap();
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(run(&h, held_stream).cursor.as_deref(), Some("open-pr"));
+    assert!(run(&h, held_stream).held());
+
+    // Snoozed stream stays parked until woken.
+    let (snoozed_stream, snoozed_wt) = github_at_open_pr(&h, repo);
+    let _snoozed = h
+        .dispatch(Action::SetAttention {
+            stream_id: snoozed_stream,
+            change: AttentionChange::Snoozed {
+                until: Some(h.clock.now().plus_millis(60_000)),
+                scope: None,
+            },
+        })
+        .unwrap();
+    std::fs::write(snoozed_wt.join("code.ts"), "snoozed edit\n").unwrap();
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(run(&h, snoozed_stream).cursor.as_deref(), Some("open-pr"));
+
+    // Interrupted follow-up session does not launch a review over half-finished work.
+    let (interrupted_stream, interrupted_wt) = github_at_open_pr(&h, repo);
+    let (session, _) = h.start_session(interrupted_stream, "hang").unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    std::fs::write(interrupted_wt.join("code.ts"), "half done\n").unwrap();
+    let _interrupted = h
+        .dispatch(Action::InterruptSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _state = h.wait_for_state(session.id, SessionState::Interrupted);
+    for _ in 0..3 {
+        pass(&h);
+    }
+    assert_eq!(
+        run(&h, interrupted_stream).cursor.as_deref(),
+        Some("open-pr")
+    );
+}
+
+#[test]
+fn outside_changes_after_clean_review_get_fresh_loop_rounds() {
+    let h = harness();
+    let fixture = h.register_clone("fresh-rounds");
+    let work = Loop::start(&h, fixture.repository, 1);
+
+    // Exhaust the 1 allowed fix round in the first cycle, then pass clean.
+    let first = work.agent("review");
+    let f1 = work.find(first, 1, Severity::Blocking);
+    work.finish_review(first);
+    let fixer = work.agent("fix");
+    work.change("fixed\ntwo\nthree\n");
+    work.update(fixer, f1, CommentProgress::Resolved);
+    work.finish(fixer);
+    let second = work.agent("review");
+    work.update(second, f1, CommentProgress::Resolved);
+    work.finish_review(second);
+    assert_eq!(work.stopped().cursor.as_deref(), Some("open-pr"));
+
+    // A later outside edit should get a fresh fix round instead of stopping on
+    // the pre-clean round count.
+    work.change("fixed\noutside\nthree\n");
+    let third = work.agent("review");
+    work.update(third, f1, CommentProgress::Resolved);
+    let f2 = work.find(third, 2, Severity::Blocking);
+    work.finish_review(third);
+    let second_fixer = work.agent("fix");
+    work.change("fixed\nfixed two\nthree\n");
+    work.update(second_fixer, f2, CommentProgress::Resolved);
+    work.finish(second_fixer);
+    let fourth = work.agent("review");
+    work.update(fourth, f1, CommentProgress::Resolved);
+    work.update(fourth, f2, CommentProgress::Resolved);
+    work.finish_review(fourth);
+
+    let parked = work.stopped();
+    assert_eq!(parked.cursor.as_deref(), Some("open-pr"));
+    assert_eq!(visits(&parked, "fix"), 2);
+}
+
+#[test]
+fn semi_automatic_returns_to_pr_review_when_worktree_changes_at_update_pr() {
+    let h = harness();
+    let fixture = h.register_clone("update-pr-rework");
+    let repo = fixture.repository;
+    let stream = h.create("PR rework", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(&h, stream, scripted_semi_automatic(&h, repo, stream)).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+
+    // Open a PR and run through PR fix -> pr-review (clean) -> parked at update-pr.
+    work.change("one\ntwo\nthree\n");
+    git(&worktree, &["add", "code.ts"]);
+    git(&worktree, &["commit", "-qm", "Initial"]);
+    let _pull = h.open_pr(stream, "PR rework").unwrap();
+    until(&h, stream, "respond stage", |run| {
+        run.cursor.as_deref() == Some("respond")
+    });
+    choose(
+        &h,
+        &run(&h, stream),
+        Choice::StartStateAction {
+            rule_id: "pr-failing-checks".to_owned(),
+            agent: None,
+            comment_ids: None,
+        },
+    )
+    .unwrap();
+    let address = work.agent("pr-failing-checks");
+    work.change("one\nfixed ci\nthree\n");
+    work.finish(address);
+    let pr_review = work.agent("pr-review");
+    work.finish_review(pr_review);
+    let parked = work.stopped();
+    assert_eq!(
+        parked.cursor.as_deref(),
+        Some("update-pr"),
+        "{:?}",
+        parked.detail()
+    );
+
+    // An outside edit before pushing returns to pr-check -> pr-review -> update-pr.
+    work.change("one\nfixed ci\nextra edit\n");
+    let second_pr_review = work.agent("pr-review");
+    work.finish_review(second_pr_review);
+    let parked_again = work.stopped();
+    assert_eq!(parked_again.cursor.as_deref(), Some("update-pr"));
+    assert_eq!(visits(&parked_again, "pr-review"), 2);
 }

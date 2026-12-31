@@ -933,6 +933,9 @@ impl Core {
             current_branch.as_deref(),
             inspection.changed_paths,
         )?;
+        if changed {
+            self.runner_signal.notify();
+        }
         Ok((Some(inspection), changed))
     }
 
