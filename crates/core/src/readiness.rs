@@ -60,6 +60,8 @@ text_enum!(
         BasePullRequest => "base_pull_request",
         /// An open sub-stream, like an Issue's build.
         SubStreams => "sub_streams",
+        /// A session watching other work.
+        Events => "events",
         /// Someone else's pull request you reviewed: its author is next.
         Author => "author",
         /// GitHub hasn't caught up with a push or decided merge eligibility.
@@ -167,6 +169,8 @@ text_enum!(
         Planning => "planning",
         /// An Issue whose Delivery sub-stream is open: it waits on that build.
         IssueBuilding => "issue_building",
+        /// An idle agent waits for other work it's watching.
+        SessionWatching => "session_watching",
         /// The stream has neither a title of its own nor an intent.
         NoIntent => "no_intent",
         /// Retired with Hold, and never produced. Kept so saved workflows
@@ -212,6 +216,7 @@ impl RuleId {
             Self::PrMergeQueued | Self::PrAutoMerge => Some(WaitingOn::Merge),
             Self::PrBaseNotMerged => Some(WaitingOn::BasePullRequest),
             Self::IssueBuilding => Some(WaitingOn::SubStreams),
+            Self::SessionWatching => Some(WaitingOn::Events),
             Self::PrWaitingForChanges | Self::PrYouApproved => Some(WaitingOn::Author),
             Self::PrMergeBlocked => Some(WaitingOn::GitHub),
             Self::AutomationFinding
@@ -306,7 +311,7 @@ impl RuleId {
             Self::PrYouApproved => 26,
             // Waiting on its build sub-stream: that row shows its progress.
             Self::PrNotYours | Self::IssueBuilding => 27,
-            Self::SessionWorking => 28,
+            Self::SessionWorking | Self::SessionWatching => 28,
             Self::WorkflowWorking => 29,
             Self::SessionFailed => 30,
             // The next lifecycle step outranks reviewing what an agent finished:
@@ -1197,7 +1202,10 @@ fn merge_step(facts: &Facts<'_>, pr: &PullRequestSnapshot, left_behind: Option<&
         });
     let waiting_for_github = facts.waiting_for_github();
     let when_ready = base_blocker.is_none() && !waiting_for_github && can_merge_when_ready(pr);
-    let unavailable = if waiting_for_github {
+    // Merging lands GitHub's head, without the work here.
+    let unavailable = if left_behind.is_some() {
+        Some("Push your changes first".to_owned())
+    } else if waiting_for_github {
         Some("GitHub doesn't show your push yet".to_owned())
     } else if let Some(reason) = base_blocker {
         Some(reason)
@@ -1278,6 +1286,18 @@ fn pull_request_steps(
                         .collect(),
                     local,
                 ),
+                // Waiting on them, asking them to look again is the step.
+                RuleId::PrAwaitingReReview => (
+                    re_review_requests(stream_id, pr)
+                        .into_iter()
+                        .map(|request| NextStep {
+                            does_step: true,
+                            ..step(request)
+                        })
+                        .chain(agents.into_iter().map(step))
+                        .collect(),
+                    local,
+                ),
                 // Never primary, but still the step.
                 RuleId::PrAgentReviewNeeded => (
                     agents
@@ -1307,6 +1327,75 @@ fn pull_request_steps(
     }
 }
 
+/// Asking whoever requested changes to look again: people through GitHub's
+/// re-request, apps with the comment they answer to. Someone already asked
+/// isn't asked again: GitHub lists a person as requested, and an app's ask is
+/// a comment newer than the last push and its change request. Each comment
+/// would start another review run.
+fn re_review_requests(stream_id: StreamId, pr: &PullRequestSnapshot) -> Vec<CallToAction> {
+    let (bots, people): (Vec<&String>, Vec<&String>) = pr
+        .changes_requested_by
+        .iter()
+        .filter(|login| {
+            !pr.review_requested_from
+                .iter()
+                .any(|requested| requested.eq_ignore_ascii_case(login))
+        })
+        .partition(|login| {
+            pr.bot_reviewers
+                .iter()
+                .any(|bot| bot.eq_ignore_ascii_case(login))
+        });
+    let bots = bots.into_iter().filter(|bot| !re_review_asked_of(pr, bot));
+    let people = (!people.is_empty()).then(|| {
+        run(
+            "Request re-review",
+            Action::RequestReview {
+                stream_id,
+                number: pr.number,
+                reviewers: people.into_iter().cloned().collect(),
+            },
+        )
+    });
+    people
+        .into_iter()
+        .chain(bots.map(|bot| {
+            run(
+                &format!("Ask {bot} to re-review"),
+                Action::CommentOnPullRequest {
+                    stream_id,
+                    body: format!("@{bot} review"),
+                },
+            )
+        }))
+        .collect()
+}
+
+/// A `@<bot> review` comment came after the last pushed commit and after
+/// `bot`'s change request.
+fn re_review_asked_of(pr: &PullRequestSnapshot, bot: &str) -> bool {
+    let ask = format!("@{bot} review");
+    let since = pr
+        .timeline
+        .iter()
+        .filter(|item| item.kind == crate::pulls::TimelineKind::Commit)
+        .map(|item| item.occurred_at.as_str())
+        .chain(
+            pr.changes_requested_by
+                .iter()
+                .zip(&pr.changes_requested_at)
+                .filter(|(by, _)| by.eq_ignore_ascii_case(bot))
+                .map(|(_, at)| at.as_str()),
+        )
+        .filter_map(iso_millis)
+        .max();
+    pr.timeline.iter().any(|item| {
+        item.kind == crate::pulls::TimelineKind::Comment
+            && item.body.trim().eq_ignore_ascii_case(&ask)
+            && iso_millis(&item.occurred_at).is_some_and(|at| since.is_none_or(|since| at > since))
+    })
+}
+
 /// The stream header's Next Up buttons for the winning rule, across the stream
 /// lifecycle from Build it through Merge. Agent buttons still come from enabled
 /// person-started workflows; this decides their place among the others.
@@ -1324,6 +1413,7 @@ fn next_steps(
             | RuleId::NoSessions
             | RuleId::Planning
             | RuleId::IssueBuilding
+            | RuleId::SessionWatching
             | RuleId::ReadyToBuild
             | RuleId::Done
             | RuleId::Snoozed
@@ -1615,6 +1705,7 @@ fn where_to_do_it(readiness: &Readiness) -> CallToAction {
         | RuleId::Snoozed
         | RuleId::Planning
         | RuleId::IssueBuilding
+        | RuleId::SessionWatching
         | RuleId::NoIntent
         | RuleId::ReadyToBuild
         | RuleId::NoSessions
@@ -1645,6 +1736,10 @@ impl ReadinessCounts {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent fact about the session"
+)]
 pub(crate) struct SessionFact {
     pub task: Option<AgentTask>,
     pub current_turn_id: Option<String>,
@@ -1664,6 +1759,8 @@ pub(crate) struct SessionFact {
     /// What it's doing now, in a few words, from its latest transcript item
     /// (only read while it works).
     pub doing: Option<String>,
+    /// It waits for events, and MergeTray wakes it.
+    pub watching: bool,
 }
 
 /// The pull request a session reviews, when started for a pull-request review task.
@@ -2270,7 +2367,13 @@ fn your_pull_request_rules(
     let base_blocks = base.is_some_and(|(_, state)| state != PullRequestState::Merged);
     let waiting_for_github = work.is_some_and(|work| work.waiting_for_github);
     let waiting_for_checks = work.is_some_and(|work| work.waiting_for_checks);
-    let mergeable_now = can_merge(pr) && !base_blocks && !waiting_for_github && !waiting_for_checks;
+    let has_local_work = work.is_some_and(|work| work.dirty || work.unpushed);
+    // Merging lands GitHub's head, without the work here.
+    let mergeable_now = can_merge(pr)
+        && !base_blocks
+        && !waiting_for_github
+        && !waiting_for_checks
+        && !has_local_work;
     let target = ReadinessTarget::PullRequest {
         number: n,
         url: pr.url.clone(),
@@ -2321,14 +2424,15 @@ fn your_pull_request_rules(
             RuleId::PrReviewCommentsOpen,
         );
     }
-    if changes_requested && !changes_pushed {
+    // Fixes made here answer the request: pushing them is the step.
+    if changes_requested && !changes_pushed && !has_local_work {
         push(
             NeedsYou,
             format!("Address requested changes on #{n}"),
             RuleId::PrChangesRequested,
         );
     }
-    for (label, rule) in your_pull_request_moves(pr, work, fixed, approved || changes_requested) {
+    for (label, rule) in your_pull_request_moves(pr, work, fixed, approved, changes_requested) {
         push(NeedsYou, label, rule);
     }
     if pr.in_merge_queue {
@@ -2541,13 +2645,16 @@ fn ready_to_merge(
 /// What your pull request asks of you from the stream's side: check the
 /// draft, push what's here, and get an agent's review of the head. The
 /// agent's review counts while the head it reviewed is the head; a person's
-/// verdict (`reviewed`) settles it too.
+/// verdict (`approved` or `changes_requested`) settles it too. Fixes for
+/// requested changes are pushed as they are: the reviewer re-reviews them.
 fn your_pull_request_moves(
     pr: &PullRequestSnapshot,
     work: Option<PullRequestWork<'_>>,
     fixed: u32,
-    reviewed: bool,
+    approved: bool,
+    changes_requested: bool,
 ) -> Vec<(String, RuleId)> {
+    let reviewed = approved || changes_requested;
     let n = pr.number;
     let mut moves = Vec::new();
     if pr.is_draft && pr.checks.state != ChecksState::Failing {
@@ -2562,7 +2669,7 @@ fn your_pull_request_moves(
     let Some(work) = work else {
         return moves;
     };
-    if local_fixes(pr, Some(work)) {
+    if !changes_requested && local_fixes(pr, Some(work)) {
         moves.push((
             format!("Re-review your fixes to #{n} with the agent"),
             RuleId::PrAgentReReviewNeeded,
@@ -3038,7 +3145,8 @@ pub(crate) fn local_comment_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
 }
 
 /// Recommend preparation from current Git and the latest review, never an older success.
-/// Work the latest session left interrupted isn't ready for review yet.
+/// Work the latest session left interrupted, or that waits for other work, isn't
+/// ready for review yet.
 pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if facts
         .pull_requests
@@ -3049,6 +3157,7 @@ pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             .sessions
             .first()
             .is_some_and(|latest| latest.state == SessionState::Interrupted)
+        || waits_for_events(facts)
         || facts.environment != Some(EnvironmentHealth::Ready)
     {
         return;
@@ -3413,6 +3522,12 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<&(u32, String)>, out: &mut Ve
     }
     match latest.state {
         SessionState::Failed => failed_session_rule(facts, latest, out),
+        SessionState::Idle if latest.watching => out.push(result(
+            ReadinessCategory::Waiting,
+            "Waiting for other work".to_owned(),
+            RuleId::SessionWatching,
+            session_target(latest.id),
+        )),
         // A finished turn is not proof the work is done, and seeing it
         // doesn't handle it: it waits for a follow-up, a pull request, or
         // being marked reviewed, with or without a pull request open. While
@@ -3462,6 +3577,14 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
 
+/// Whether the latest session is idle until something it's watching happens.
+fn waits_for_events(facts: &Facts<'_>) -> bool {
+    facts
+        .sessions
+        .first()
+        .is_some_and(|latest| latest.state == SessionState::Idle && latest.watching)
+}
+
 /// Planning always has a next step. An Issue with open work under it, its
 /// own build or any open sub-stream, waits on that work instead.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
@@ -3475,7 +3598,7 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
             RuleId::IssueBuilding,
             ReadinessTarget::Nothing,
         ));
-    } else if is_planning(facts) {
+    } else if is_planning(facts) && !waits_for_events(facts) {
         // A title, context or a session: planning has started.
         out.push(result(
             ReadinessCategory::NeedsYou,
@@ -3899,6 +4022,7 @@ mod tests {
             changed_files: false,
             reviews: None,
             doing: None,
+            watching: false,
         }
     }
 
@@ -5048,6 +5172,13 @@ mod tests {
         f.local_changes = code(true, LocalReviewState::Missing);
         assert_eq!(next(&f).0, R::SessionInterrupted);
 
+        // Waiting for other work: its changes aren't finished either.
+        f.sessions = vec![SessionFact {
+            watching: true,
+            ..finished()
+        }];
+        assert_eq!(next(&f).0, R::SessionWatching);
+
         // Initial build complete.
         f.sessions = vec![finished()];
         f.local_changes = code(true, LocalReviewState::Missing);
@@ -5551,6 +5682,302 @@ mod tests {
         assert_eq!(evaluate(&f).rule, RuleId::PrReviewSyncPending);
     }
 
+    /// Fixes made here for a change request are the answer to it: push them,
+    /// and Update PR posts the replies. Addressing it again isn't the step,
+    /// and neither is posting first or re-reviewing them (#296).
+    #[test]
+    fn requested_changes_fixed_here_lead_to_pushing_them() {
+        let pull = PullRequestSnapshot {
+            review_decision: Some(ReviewDecision::ChangesRequested),
+            changes_requested_by: vec!["coderabbitai".to_owned()],
+            changes_requested_on: vec!["c1".to_owned()],
+            changes_requested_at: vec!["2026-01-02T00:00:00Z".to_owned()],
+            bot_reviewers: vec!["coderabbitai".to_owned()],
+            unresolved_threads: 2,
+            ..pr(296)
+        };
+        let code = |dirty, unpushed, review| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty,
+                review,
+                unpushed,
+                waiting_for_github: false,
+                waiting_for_checks: false,
+            }))
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&pull];
+        f.fixed_review_threads = 2;
+        f.waiting_to_post = WaitingToPost {
+            replies: 2,
+            resolutions: 2,
+        };
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: false,
+        });
+        for (dirty, unpushed, review) in [
+            (true, false, LocalReviewState::Outdated),
+            (false, true, LocalReviewState::Outdated),
+            (true, true, LocalReviewState::Current),
+        ] {
+            f.local_changes = code(dirty, unpushed, review);
+            let readiness = evaluate(&f);
+            assert_eq!(
+                (readiness.rule, &*readiness.next_action),
+                (
+                    RuleId::PrPushNeeded,
+                    "Push the fixes for 2 comments to #296"
+                ),
+                "dirty {dirty}, unpushed {unpushed}, {review:?}"
+            );
+            assert_eq!(
+                shown(&readiness).first().map(String::as_str),
+                Some("*Update PR")
+            );
+            let candidates: Vec<_> = readiness
+                .explanation
+                .candidates
+                .iter()
+                .map(|candidate| candidate.rule)
+                .collect();
+            for absent in [
+                RuleId::PrChangesRequested,
+                RuleId::PrReviewSyncPending,
+                RuleId::PrAgentReReviewNeeded,
+            ] {
+                assert!(!candidates.contains(&absent), "{absent}: {candidates:?}");
+            }
+        }
+
+        // Nothing here yet: the request still needs addressing.
+        f.local_changes = code(false, false, LocalReviewState::Current);
+        f.fixed_review_threads = 0;
+        f.waiting_to_post = WaitingToPost::default();
+        assert_eq!(evaluate(&f).rule, RuleId::PrChangesRequested);
+    }
+
+    /// Merging the pull request while reviewed fixes sit here unpushed
+    /// would land the commit before them, so Merge waits for the push (#319).
+    #[test]
+    fn merge_is_unavailable_until_local_work_is_pushed() {
+        let approved = PullRequestSnapshot {
+            review_decision: None,
+            ..pr(319)
+        };
+        let code = |dirty, unpushed, review| {
+            Some(Ok(LocalChangesFact {
+                has_commits: true,
+                dirty,
+                review,
+                unpushed,
+                waiting_for_github: false,
+                waiting_for_checks: false,
+            }))
+        };
+        let merge = |readiness: &Readiness| {
+            readiness
+                .actions
+                .iter()
+                .find(|step| {
+                    matches!(&step.action, CallToAction::RunAction { action, .. }
+                        if matches!(action.as_ref(), Action::MergePullRequest { .. }))
+                })
+                .cloned()
+                .unwrap()
+        };
+        let mut f = facts();
+        f.pull_requests = vec![&approved];
+        f.agent_review = Some(AgentReviewFact {
+            head_sha: "c1".to_owned(),
+            approved: true,
+        });
+        f.local_changes = code(false, false, LocalReviewState::Current);
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrReadyToMerge);
+        assert_eq!(merge(&readiness).unavailable, None);
+
+        for (dirty, unpushed, review) in [
+            (true, false, LocalReviewState::Outdated),
+            (true, false, LocalReviewState::Current),
+            (false, true, LocalReviewState::Current),
+        ] {
+            f.local_changes = code(dirty, unpushed, review);
+            let readiness = evaluate(&f);
+            assert_ne!(readiness.rule, RuleId::PrReadyToMerge);
+            let merge = merge(&readiness);
+            assert!(!merge.primary);
+            assert_eq!(
+                merge.unavailable.as_deref(),
+                Some("Push your changes first"),
+                "dirty {dirty}, unpushed {unpushed}, {review:?}"
+            );
+        }
+    }
+
+    /// Once the fixes are pushed and threads resolved, it's the reviewer's
+    /// turn: the step is asking them to look again. An app is asked with a
+    /// comment, as people do by hand; a person through GitHub's re-request.
+    #[test]
+    fn waiting_on_a_re_review_offers_to_ask_for_it() {
+        let pushed = |by: &[&str]| PullRequestSnapshot {
+            review_decision: Some(ReviewDecision::ChangesRequested),
+            changes_requested_by: by.iter().map(|login| (*login).to_owned()).collect(),
+            changes_requested_on: by.iter().map(|_| "c0".to_owned()).collect(),
+            changes_requested_at: by
+                .iter()
+                .map(|_| "2026-01-02T00:00:00Z".to_owned())
+                .collect(),
+            bot_reviewers: vec!["coderabbitai".to_owned()],
+            ..pr(296)
+        };
+        let mut f = facts();
+        let stream_id = f.stream_id;
+
+        let bot = pushed(&["coderabbitai"]);
+        f.pull_requests = vec![&bot];
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrAwaitingReReview);
+        assert_eq!(readiness.category, ReadinessCategory::Waiting);
+        assert_eq!(
+            readiness.next_action,
+            "Wait for coderabbitai (agent) to re-review #296"
+        );
+        let first = readiness.actions.first().unwrap();
+        assert!(first.does_step);
+        assert_eq!(
+            first.action,
+            run(
+                "Ask coderabbitai to re-review",
+                Action::CommentOnPullRequest {
+                    stream_id,
+                    body: "@coderabbitai review".to_owned(),
+                },
+            )
+        );
+        assert_eq!(step_buttons(&readiness).first(), Some(first));
+
+        let person = pushed(&["ana"]);
+        f.pull_requests = vec![&person];
+        let readiness = evaluate(&f);
+        assert_eq!(readiness.rule, RuleId::PrAwaitingReReview);
+        let first = readiness.actions.first().unwrap();
+        assert!(first.does_step);
+        assert_eq!(
+            first.action,
+            run(
+                "Request re-review",
+                Action::RequestReview {
+                    stream_id,
+                    number: 296,
+                    reviewers: vec!["ana".to_owned()],
+                },
+            )
+        );
+        // The people picker isn't also the step.
+        assert!(
+            readiness
+                .actions
+                .iter()
+                .filter(|step| matches!(step.action, CallToAction::RequestReview { .. }))
+                .all(|step| !step.does_step)
+        );
+
+        let both = pushed(&["ana", "coderabbitai"]);
+        f.pull_requests = vec![&both];
+        let doing: Vec<_> = evaluate(&f)
+            .actions
+            .iter()
+            .filter(|step| step.does_step)
+            .map(|step| step.action.label())
+            .collect();
+        assert_eq!(
+            doing,
+            ["Request re-review", "Ask coderabbitai to re-review"]
+        );
+    }
+
+    /// Once someone has been asked to look again, asking again is no step:
+    /// a bot would start another review run for each comment.
+    #[test]
+    fn a_re_review_already_asked_for_isnt_offered_again() {
+        let ask = |at: &str| crate::pulls::PullRequestTimelineItem {
+            kind: crate::pulls::TimelineKind::Comment,
+            occurred_at: at.to_owned(),
+            actor: Some("you".to_owned()),
+            body: "@CodeRabbitAI review\n".to_owned(),
+            ..crate::pulls::PullRequestTimelineItem::default()
+        };
+        let commit = crate::pulls::PullRequestTimelineItem {
+            kind: crate::pulls::TimelineKind::Commit,
+            occurred_at: "2026-01-03T00:00:00Z".to_owned(),
+            ..crate::pulls::PullRequestTimelineItem::default()
+        };
+        let pushed = |by: &[&str], timeline: Vec<crate::pulls::PullRequestTimelineItem>| {
+            PullRequestSnapshot {
+                review_decision: Some(ReviewDecision::ChangesRequested),
+                changes_requested_by: by.iter().map(|login| (*login).to_owned()).collect(),
+                changes_requested_on: by.iter().map(|_| "c0".to_owned()).collect(),
+                changes_requested_at: by
+                    .iter()
+                    .map(|_| "2026-01-02T00:00:00Z".to_owned())
+                    .collect(),
+                bot_reviewers: vec!["coderabbitai".to_owned()],
+                timeline,
+                ..pr(296)
+            }
+        };
+        let doing = |pull: &PullRequestSnapshot| {
+            let mut f = facts();
+            f.pull_requests = vec![pull];
+            let readiness = evaluate(&f);
+            assert_eq!(readiness.rule, RuleId::PrAwaitingReReview);
+            readiness
+                .actions
+                .iter()
+                .filter(|step| step.does_step)
+                .map(|step| step.action.label())
+                .collect::<Vec<_>>()
+        };
+
+        // Asked after the last push: wait for it.
+        let asked = pushed(
+            &["coderabbitai"],
+            vec![commit.clone(), ask("2026-01-04T00:00:00Z")],
+        );
+        assert!(doing(&asked).is_empty());
+        // Asked before the last push, or before the change request: ask again.
+        let stale = pushed(&["coderabbitai"], vec![ask("2026-01-02T12:00:00Z"), commit]);
+        assert_eq!(doing(&stale), ["Ask coderabbitai to re-review"]);
+        let early = pushed(&["coderabbitai"], vec![ask("2026-01-01T00:00:00Z")]);
+        assert_eq!(doing(&early), ["Ask coderabbitai to re-review"]);
+
+        // A person GitHub already lists as requested isn't asked again.
+        let mut person = pushed(&["ana", "bo"], Vec::new());
+        person.review_requested_from = vec!["Ana".to_owned()];
+        let mut f = facts();
+        f.pull_requests = vec![&person];
+        let readiness = evaluate(&f);
+        let requests: Vec<_> = readiness
+            .actions
+            .iter()
+            .filter(|step| step.does_step)
+            .map(|step| step.action.clone())
+            .collect();
+        assert_eq!(
+            requests,
+            [run(
+                "Request re-review",
+                Action::RequestReview {
+                    stream_id: f.stream_id,
+                    number: 296,
+                    reviewers: vec!["bo".to_owned()],
+                },
+            )]
+        );
+    }
+
     /// Until GitHub reports the pushed commit, its checks, approvals and
     /// merge state are about the one before it.
     #[test]
@@ -5682,7 +6109,7 @@ mod tests {
             (
                 R::PrPushNeeded,
                 "Push the fixes for 2 comments to #16".to_owned(),
-                labels(["*Update PR", "Request review", "Merge?"])
+                labels(["*Update PR", "Request review", "Merge!?"])
             )
         );
 
@@ -6197,6 +6624,46 @@ mod tests {
         check(&pull, RuleId::PrMerged, Idle);
         pull.state = PullRequestState::Closed;
         check(&pull, RuleId::PrClosed, Idle);
+    }
+
+    #[test]
+    fn an_idle_session_watching_events_waits_unless_something_needs_you() {
+        use crate::status::InboxGroup;
+        let mut f = facts();
+        let watching = || SessionFact {
+            watching: true,
+            ..session(SessionState::Idle, 0)
+        };
+        for planning in [Planning::No, Planning::Issue, Planning::Open] {
+            f.planning = planning;
+            f.sessions = vec![watching()];
+            let r = evaluate(&f);
+            assert_eq!(r.rule, RuleId::SessionWatching);
+            assert_eq!(r.rule.waiting_on(), Some(WaitingOn::Events));
+            assert_eq!(r.category, ReadinessCategory::Waiting);
+            assert_eq!(
+                crate::status::project(&f, None).group,
+                Some(InboxGroup::Waiting)
+            );
+        }
+        f.planning = Planning::No;
+        for (state, rule) in [
+            (SessionState::Working, RuleId::SessionWorking),
+            (SessionState::Failed, RuleId::SessionFailed),
+            (SessionState::WaitingForInput, RuleId::SessionNeedsInput),
+        ] {
+            f.sessions = vec![SessionFact {
+                state,
+                ..watching()
+            }];
+            assert_eq!(evaluate(&f).rule, rule);
+        }
+        f.sessions = vec![SessionFact {
+            pending_approvals: 1,
+            state: SessionState::WaitingForApproval,
+            ..watching()
+        }];
+        assert_eq!(evaluate(&f).rule, RuleId::ApprovalPending);
     }
 
     #[test]

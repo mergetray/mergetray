@@ -178,3 +178,25 @@ it("says which step a working stream is on and what its agent is doing, as the c
     "Address comments · running the refund tests",
   );
 });
+
+it("seeds replies waiting to post: Post with a clean worktree, Update PR with local changes", async () => {
+  const streams = await mockBackend.listStreams();
+  const lead = async (title: string) => {
+    const found = streams.find(({ stream }) => stream.title === title);
+    if (!found) throw new Error(`Missing ${title}`);
+    const { readiness } = (await mockBackend.streamDetail(found.stream.id)).summary;
+    return { rule: readiness.rule, step: readiness.actions[0] };
+  };
+  const post = await lead("Rename booking emails");
+  expect(post.rule).toBe("pr_review_sync_pending");
+  expect(post.step?.primary).toBe(true);
+  expect(post.step?.action).toMatchObject({
+    kind: "run_action",
+    name: "Post 1 reply to GitHub",
+    action: { type: "sync_review_comments_to_github" },
+  });
+  const update = await lead("Reword booking reminders");
+  expect(update.rule).toBe("pr_push_needed");
+  expect(update.step?.primary).toBe(true);
+  expect(update.step?.action).toEqual({ kind: "update_pull_request" });
+});

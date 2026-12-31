@@ -1078,6 +1078,7 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
              DROP TABLE repository_servers;
              DROP TABLE pull_request_comment_states;
              DROP TABLE stream_merges;
+             DROP TABLE session_event_watches;
              ALTER TABLE streams DROP COLUMN kind;
              ALTER TABLE streams DROP COLUMN pinned_at;
              ALTER TABLE session_queued_messages DROP COLUMN sending;

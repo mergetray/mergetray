@@ -6,43 +6,49 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { fetchReleaseNotes } from "./update-build.mjs";
 
-const PREVIEW_VERSION = /^(\d+)\.(\d+)\.(\d+)-preview\.(\d+)$/;
+const RELEASE_LINE = { major: 0, minor: 3 };
+const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-preview\.(\d+))?$/;
 
-function parsePreviewVersion(version) {
+function parseVersion(version, label) {
   const match =
-    typeof version === "string" ? PREVIEW_VERSION.exec(version) : null;
-  if (!match)
-    throw new Error(`Unrecognized published preview version: ${version}`);
+    typeof version === "string" ? VERSION_PATTERN.exec(version) : null;
+  if (!match) {
+    throw new Error(`Unrecognized ${label}: ${version}`);
+  }
   return {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
-    preview: Number(match[4]),
+    preview: match[4] === undefined ? null : Number(match[4]),
   };
 }
 
-function compareRelease(a, b) {
-  return a.major - b.major || a.minor - b.minor || a.patch - b.patch;
+function compareLine(a, b) {
+  return a.major - b.major || a.minor - b.minor;
 }
 
-// Stable versions are 0.3.<build-macos.yml run number>. Counting every run, not
-// just published ones, keeps a preview ahead of a stable build of older code
-// that is still running. Preview numbers start at 1 for each target release.
-export function previewVersion(latestStableRun, published) {
-  if (!Number.isInteger(latestStableRun) || latestStableRun < 0)
-    throw new Error("Could not find the latest stable build.");
-  const target = { major: 0, minor: 3, patch: latestStableRun + 1 };
-  let number = 1;
-  if (published !== null) {
-    const current = parsePreviewVersion(published);
-    const ordering = compareRelease(current, target);
-    if (ordering > 0)
+// Preview builds carry clean monotonic 0.3.<N> versions so any validated
+// preview can be promoted byte-for-byte to Stable without rebuilding.
+// Accepts legacy 0.3.<N>-preview.<M> values during the transition.
+export function nextPreviewVersion(latestStable, publishedPreview) {
+  let floor = 0;
+  for (const [value, label] of [
+    [latestStable, "published stable version"],
+    [publishedPreview, "published preview version"],
+  ]) {
+    if (value === null) continue;
+    const parsed = parseVersion(value, label);
+    const lineOrder = compareLine(parsed, RELEASE_LINE);
+    if (lineOrder > 0) {
       throw new Error(
-        `A newer preview, ${published}, is already published. Start a new preview from main.`,
+        `A newer release line, ${value}, is already published. Update RELEASE_LINE before building.`,
       );
-    if (ordering === 0) number = current.preview + 1;
+    }
+    if (lineOrder === 0) {
+      floor = Math.max(floor, parsed.patch);
+    }
   }
-  return `${target.major}.${target.minor}.${target.patch}-preview.${number}`;
+  return `${RELEASE_LINE.major}.${RELEASE_LINE.minor}.${floor + 1}`;
 }
 
 // Rerunning an old workflow run rebuilds its old commit under a new version,
@@ -51,32 +57,44 @@ export function assertPublishable({
   run,
   latestCompletedRun = null,
   published = null,
-  stableStatus,
+  stableStatus = null,
 }) {
   if (!Number.isInteger(run) || run < 1)
     throw new Error("Invalid preview run number.");
-  if (stableStatus !== "ahead" && stableStatus !== "identical")
+  if (
+    stableStatus !== null &&
+    stableStatus !== "ahead" &&
+    stableStatus !== "identical"
+  ) {
     throw new Error(
-      "This commit is older than the latest stable build. Start a new preview from main.",
+      "This commit is older than the latest stable release. Start a new preview from main.",
     );
+  }
   if (
     latestCompletedRun !== null &&
     (!Number.isInteger(latestCompletedRun) || latestCompletedRun < 1)
-  )
+  ) {
     throw new Error("Invalid latest preview run number.");
-  if (latestCompletedRun !== null && latestCompletedRun > run)
+  }
+  if (latestCompletedRun !== null && latestCompletedRun > run) {
     throw new Error(
       published
         ? `A newer preview, ${published}, is already published. Start a new preview from main.`
         : `A newer preview run (#${latestCompletedRun}) has already completed. Start a new preview from main.`,
     );
-  if (published !== null) parsePreviewVersion(published);
+  }
+  if (published !== null) parseVersion(published, "published preview version");
 }
 
 const releaseUrl = (repository) =>
   `https://github.com/${repository}/releases/download/preview`;
 
-async function readGithub(repository, token, path) {
+async function readGithub(
+  repository,
+  token,
+  path,
+  { allowNotFound = false } = {},
+) {
   const response = await fetch(
     `https://api.github.com/repos/${repository}/${path}`,
     {
@@ -86,6 +104,7 @@ async function readGithub(repository, token, path) {
       },
     },
   );
+  if (allowNotFound && response.status === 404) return null;
   if (!response.ok)
     throw new Error(`GitHub lookup of ${path} failed: ${response.status}`);
   return response.json();
@@ -100,32 +119,39 @@ export async function resolvePreviewVersion({
   const run = Number(runNumber);
   if (!Number.isInteger(run) || run < 1)
     throw new Error("Invalid preview run number.");
-  const read = (path) => readGithub(repository, token, path);
-  const listing = await read(
-    "actions/workflows/build-macos.yml/runs?branch=main&per_page=1",
-  );
-  const stable = listing.workflow_runs[0];
-  if (!Number.isInteger(stable?.run_number) || stable.run_number < 0)
-    throw new Error("Could not find the latest stable build.");
-  const [comparison, previewListing, feed] = await Promise.all([
-    read(`compare/${stable.head_sha}...${commit}`),
+  const read = (path, options) => readGithub(repository, token, path, options);
+
+  const [latestRelease, previewListing, feed] = await Promise.all([
+    read("releases/latest", { allowNotFound: true }),
     read(
       "actions/workflows/preview-macos.yml/runs?branch=main&status=completed&per_page=1",
     ),
     fetch(`${releaseUrl(repository)}/latest.json`),
   ]);
+
   if (!feed.ok && feed.status !== 404)
     throw new Error(`Preview feed lookup failed: ${feed.status}`);
+
+  const stableTag = latestRelease?.tag_name ?? null;
+  const stableVersion =
+    typeof stableTag === "string" && stableTag.startsWith("v")
+      ? stableTag.slice(1)
+      : stableTag;
+  const stableStatus = stableTag
+    ? (await read(`compare/${stableTag}...${commit}`)).status
+    : null;
+
   const published = feed.ok ? (await feed.json()).version : null;
   const latestCompletedRun =
     previewListing.workflow_runs[0]?.run_number ?? null;
+
   assertPublishable({
     run,
     latestCompletedRun,
     published,
-    stableStatus: comparison.status,
+    stableStatus,
   });
-  return previewVersion(stable.run_number, published);
+  return nextPreviewVersion(stableVersion, published);
 }
 
 export function previewManifest({
@@ -167,13 +193,12 @@ async function main([command, signatureFile]) {
     });
     console.log(`version=${next}`);
   } else if (command === "manifest" && signatureFile && version) {
-    const release = await readGithub(repository, token, "releases/latest");
-    const notes = await fetchReleaseNotes(
-      repository,
-      token,
-      release.tag_name,
-      commit,
-    );
+    const release = await readGithub(repository, token, "releases/latest", {
+      allowNotFound: true,
+    });
+    const notes = release?.tag_name
+      ? await fetchReleaseNotes(repository, token, release.tag_name, commit)
+      : null;
     const manifest = previewManifest({
       repository,
       version,
@@ -183,7 +208,9 @@ async function main([command, signatureFile]) {
     });
     console.log(JSON.stringify(manifest, null, 2));
   } else {
-    throw new Error("Usage: preview-release.mjs version | manifest <signature file>");
+    throw new Error(
+      "Usage: preview-release.mjs version | manifest <signature file>",
+    );
   }
 }
 

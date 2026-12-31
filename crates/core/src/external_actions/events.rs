@@ -1,25 +1,43 @@
 //! Cursor-based event feed and bounded long-poll wait over MergeTray's recorded event sequence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension as _, params_from_iter};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::actions::{Action, Actor};
 use crate::db;
 use crate::error::CoreError;
-use crate::events::Event;
+use crate::events::{Event, EventPayload};
 use crate::ids::{SessionId, StreamId, WorkflowId, WorkflowRunId};
+use crate::pulls::PullRequestChange;
 use crate::service::Core;
-use crate::sessions::store as session_store;
+use crate::sessions::{
+    EventWatch, EventWatchFilter, Session, SessionState, store as session_store, watches,
+};
+use crate::workflows::WorkflowRunStatus;
+use crate::workflows::attached::StreamRunState;
 
 use super::catalog::SessionToolScope;
+use super::workflow_runs::{LocatedRun, ensure_read_workflow_run, locate_run};
 
 const MAX_WAIT_SECONDS: u32 = 30;
 const MAX_PAYLOAD_TEXT: usize = 4000;
+
+/// What a watch waits for unless it names other kinds.
+const WATCHED_KINDS: [&str; 7] = [
+    "session_turn_finished",
+    "session_failed",
+    "approval_requested",
+    "session_needs_you",
+    "workflow_run_changed",
+    "stream_run_changed",
+    "pull_request_changed",
+];
 
 const fn default_limit() -> u32 {
     50
@@ -78,6 +96,15 @@ pub(super) struct WaitArgs {
 enum Request {
     ListEvents(EventFilterArgs),
     WaitForEvents(WaitArgs),
+    WatchEvents {
+        session_ids: Option<Vec<SessionId>>,
+        stream_ids: Option<Vec<StreamId>>,
+        run_ids: Option<Vec<Uuid>>,
+        kinds: Option<Vec<String>>,
+        after: Option<i64>,
+    },
+    ListEventWatches {},
+    CancelEventWatch {},
 }
 
 struct CompiledFilter {
@@ -170,7 +197,64 @@ pub(super) fn call(
         Request::WaitForEvents(args) => {
             wait_for_events(core, session_id, root_id, scope, args, stopping)
         }
+        Request::WatchEvents {
+            session_ids,
+            stream_ids,
+            run_ids,
+            kinds,
+            after,
+        } => {
+            let _outcome = core.dispatch(
+                Actor::Agent { session_id },
+                Action::WatchEvents {
+                    session_id,
+                    filter: EventWatchFilter {
+                        session_ids: session_ids.unwrap_or_default(),
+                        stream_ids: stream_ids.unwrap_or_default(),
+                        run_ids: run_ids.unwrap_or_default(),
+                        kinds: kinds.filter(|kinds| !kinds.is_empty()),
+                    },
+                    after,
+                },
+            )?;
+            // Read after the watch is set: whatever these states miss is past
+            // its cursor, and wakes the session.
+            let conn = core.lock()?;
+            let watch = watches::load(&conn, session_id)?
+                .ok_or_else(|| CoreError::invalid("The watch was removed."))?;
+            let session = session_store::require_session(&conn, session_id)?;
+            let mut reply = watch_json(&watch);
+            if let Some(reply) = reply.as_object_mut() {
+                let targets = watch_targets(&conn, &session, &watch.filter)?;
+                let _previous = reply.insert("targets".to_owned(), json!(targets));
+            }
+            Ok(reply)
+        }
+        Request::ListEventWatches {} => {
+            let watch = watches::load(&*core.lock()?, session_id)?;
+            Ok(json!({ "watches": watch.iter().map(watch_json).collect::<Vec<_>>() }))
+        }
+        Request::CancelEventWatch {} => {
+            let _outcome = core.dispatch(
+                Actor::Agent { session_id },
+                Action::CancelEventWatch { session_id },
+            )?;
+            Ok(json!({ "cancelled": true }))
+        }
     }
+}
+
+fn watch_json(watch: &EventWatch) -> Value {
+    json!({
+        "status": watch.status,
+        "reason": watch.reason,
+        "sessionIds": watch.filter.session_ids,
+        "streamIds": watch.filter.stream_ids,
+        "runIds": watch.filter.run_ids,
+        "kinds": watch.filter.kinds,
+        "cursor": watch.cursor,
+        "wakeupsLeft": watch.wakeups_left(),
+    })
 }
 
 fn list_events(
@@ -320,7 +404,202 @@ impl EventItem {
     }
 }
 
-fn latest_sequence(conn: &Connection) -> Result<i64, CoreError> {
+/// Where something a watch names stands now.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TargetState {
+    pub(crate) kind: &'static str,
+    pub(crate) id: String,
+    pub(crate) stream_id: Option<StreamId>,
+    pub(crate) state: String,
+    pub(crate) waiting_on_person: bool,
+}
+
+impl TargetState {
+    fn session(session: &Session) -> Self {
+        Self {
+            kind: "session",
+            id: session.id.to_string(),
+            stream_id: Some(session.stream_id),
+            state: if session.ended_at.is_some() {
+                "ended".to_owned()
+            } else {
+                session.state.to_string()
+            },
+            waiting_on_person: matches!(
+                session.state,
+                SessionState::WaitingForApproval | SessionState::WaitingForInput
+            ),
+        }
+    }
+}
+
+/// Checks that `session` can still read everything `filter` names, and says
+/// where each stands. A stream brings its open sessions and pull request.
+pub(crate) fn watch_targets(
+    conn: &Connection,
+    session: &Session,
+    filter: &EventWatchFilter,
+) -> Result<Vec<TargetState>, CoreError> {
+    let root_id = session.stream_id;
+    let scope = super::session_tool_scope_on(conn, session, false)?;
+    let mut targets = Vec::new();
+    for &id in &filter.session_ids {
+        let target = session_store::require_session(conn, id)?;
+        let _stream = super::resolve_read_stream_on(conn, root_id, scope, Some(target.stream_id))?;
+        targets.push(TargetState::session(&target));
+    }
+    for &id in &filter.stream_ids {
+        let _stream = super::resolve_read_stream_on(conn, root_id, scope, Some(id))?;
+        targets.push(TargetState {
+            kind: "stream",
+            id: id.to_string(),
+            stream_id: Some(id),
+            state: db::require_stream(conn, id)?.attention.to_string(),
+            waiting_on_person: false,
+        });
+        targets.extend(
+            session_store::sessions_for_stream(conn, id, u32::MAX)?
+                .iter()
+                .filter(|other| {
+                    other.ended_at.is_none()
+                        && other.id != session.id
+                        && !filter.session_ids.contains(&other.id)
+                })
+                .map(TargetState::session),
+        );
+        if let Some(pull) = crate::pulls::store::for_stream(conn, id)? {
+            targets.push(TargetState {
+                kind: "pull_request",
+                id: format!("#{}", pull.snapshot.number),
+                stream_id: Some(id),
+                state: format!(
+                    "{}, checks {}",
+                    pull.snapshot.state, pull.snapshot.checks.state
+                ),
+                waiting_on_person: false,
+            });
+        }
+    }
+    if !filter.run_ids.is_empty() && !scope.workflow_runs && !scope.workflow_configuration {
+        return Err(CoreError::invalid(
+            "Watching workflow runs requires workflow MCP access in Settings → Agents.",
+        ));
+    }
+    for &id in &filter.run_ids {
+        targets.push(match locate_run(conn, id)? {
+            LocatedRun::Workflow(run_id) => {
+                let run = crate::workflows::runs::load(conn, run_id)?;
+                ensure_read_workflow_run(conn, root_id, scope, &run)?;
+                TargetState {
+                    kind: "workflow_run",
+                    id: id.to_string(),
+                    stream_id: run.stream_id,
+                    state: run.status.to_string(),
+                    waiting_on_person: run.status == WorkflowRunStatus::Review,
+                }
+            }
+            LocatedRun::Stream(run) => {
+                let _stream =
+                    super::resolve_read_stream_on(conn, root_id, scope, Some(run.stream_id))?;
+                TargetState {
+                    kind: "workflow_run",
+                    id: id.to_string(),
+                    stream_id: Some(run.stream_id),
+                    state: run.state().to_string(),
+                    waiting_on_person: run.state() == StreamRunState::NeedsYou,
+                }
+            }
+        });
+    }
+    Ok(targets)
+}
+
+/// The events after `after` that `session` waits for, oldest first. Its own
+/// never count.
+pub(crate) fn watched_events(
+    conn: &Connection,
+    session: &Session,
+    filter: &EventWatchFilter,
+    after: i64,
+) -> Result<Vec<Event>, CoreError> {
+    let scope = super::session_tool_scope_on(conn, session, false)?;
+    let any_of = |stream_ids, session_ids, run_ids| CompiledFilter {
+        scope: None,
+        stream_ids,
+        session_ids,
+        workflow_ids: None,
+        run_ids,
+        kinds: Some(match &filter.kinds {
+            Some(kinds) => kinds.iter().cloned().collect(),
+            None => WATCHED_KINDS.iter().map(ToString::to_string).collect(),
+        }),
+        limit: usize::MAX,
+    };
+    let own = session.id.to_string();
+    let mut events = BTreeMap::new();
+    for filter_by in [
+        (!filter.stream_ids.is_empty()).then(|| {
+            any_of(
+                Some(filter.stream_ids.iter().copied().collect()),
+                None,
+                None,
+            )
+        }),
+        (!filter.session_ids.is_empty())
+            .then(|| any_of(None, Some(id_strings(&filter.session_ids)), None)),
+        (!filter.run_ids.is_empty()).then(|| any_of(None, None, Some(id_strings(&filter.run_ids)))),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (matched, _) = query_after(conn, session.stream_id, scope, &filter_by, after)?;
+        for EventItem { sequence, event } in matched {
+            let payload = serde_json::to_value(&event.payload)?;
+            if payload.get("sessionId").and_then(Value::as_str) != Some(own.as_str())
+                && (filter.kinds.is_some() || is_outcome(&event.payload))
+            {
+                let _previous = events.insert(sequence, event);
+            }
+        }
+    }
+    Ok(events.into_values().collect())
+}
+
+fn id_strings(ids: &[impl ToString]) -> HashSet<String> {
+    ids.iter().map(ToString::to_string).collect()
+}
+
+/// Whether a run or pull request finished, stopped, failed or waits for a
+/// person, rather than moved along. Every other event counts.
+fn is_outcome(payload: &EventPayload) -> bool {
+    if let EventPayload::WorkflowRunChanged { status, .. } = payload {
+        return !matches!(
+            status,
+            WorkflowRunStatus::Queued
+                | WorkflowRunStatus::Preparing
+                | WorkflowRunStatus::Running
+                | WorkflowRunStatus::Waiting
+        );
+    }
+    if let EventPayload::StreamRunChanged { state, .. } = payload {
+        return !matches!(state, StreamRunState::Ready | StreamRunState::Running);
+    }
+    if let EventPayload::PullRequestChanged { changes, .. } = payload {
+        return changes.iter().any(|change| {
+            matches!(
+                change,
+                PullRequestChange::Merged
+                    | PullRequestChange::Closed
+                    | PullRequestChange::MergeQueueRejected { .. }
+                    | PullRequestChange::ChecksFailed { .. }
+            )
+        });
+    }
+    true
+}
+
+pub(crate) fn latest_sequence(conn: &Connection) -> Result<i64, CoreError> {
     Ok(conn.query_row(
         "SELECT max(
              coalesce((SELECT last_sequence FROM event_sequence WHERE id = 1), 0),

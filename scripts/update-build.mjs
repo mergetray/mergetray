@@ -1,4 +1,5 @@
 const GITHUB_API_ORIGIN = "https://api.github.com";
+const PROMOTED_ARTIFACT = /^MergeTray-update-(0\.3\.\d+)-([a-f0-9]{40})$/;
 
 function githubHeaders(token) {
   return {
@@ -18,7 +19,9 @@ function nextPageUrl(linkHeader) {
   return nextUrl.toString();
 }
 
-// GitHub is the source of build eligibility; previews need metadata only.
+// GitHub is the source of release eligibility. Prefers the newest successful
+// promoted release (`promote-release.yml`), and falls back to the latest
+// historical `build-macos.yml` run until the first promotion completes.
 export async function findUpdateBuild(
   repository,
   token,
@@ -34,19 +37,51 @@ export async function findUpdateBuild(
       throw new Error(`Build lookup failed: ${response.status}`);
     return response.json();
   }
-  const listing = await read(
+
+  const promotedListing = await read(
+    `${base}/workflows/promote-release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1`,
+    { allowNotFound: true },
+  );
+  const promotedRun = promotedListing?.workflow_runs?.[0] ?? null;
+  if (promotedRun) {
+    const { artifacts } = await read(`${base}/runs/${promotedRun.id}/artifacts`);
+    const match = artifacts
+      .map((artifact) => {
+        const parsed = PROMOTED_ARTIFACT.exec(artifact.name);
+        return parsed
+          ? { artifact, version: parsed[1], commit: parsed[2] }
+          : null;
+      })
+      .find(Boolean);
+    if (!match || (publish && match.artifact.expired)) {
+      throw new Error(
+        "The latest promoted release has no signed update package. Keeping the deployed site unchanged.",
+      );
+    }
+    return {
+      run: promotedRun,
+      artifactName: publish ? match.artifact.name : null,
+      version: match.version,
+      commit: match.commit,
+    };
+  }
+
+  // Transition fallback before the first promote-release.yml run succeeds.
+  const legacyListing = await read(
     `${base}/workflows/build-macos.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1`,
     { allowNotFound: true },
   );
-  const run = listing?.workflow_runs?.[0] ?? null;
-  if (!run) {
+  const legacyRun = legacyListing?.workflow_runs?.[0] ?? null;
+  if (!legacyRun) {
     if (publish && requireBuild)
-      throw new Error("No successful main build is available to publish.");
+      throw new Error("No promoted release is available to publish.");
     return null;
   }
-  if (!publish) return { run, artifactName: null };
-  const { artifacts } = await read(`${base}/runs/${run.id}/artifacts`);
-  const artifactName = `MergeTray-update-${run.head_sha}`;
+  const version = `0.3.${legacyRun.run_number}`;
+  const commit = legacyRun.head_sha;
+  if (!publish) return { run: legacyRun, artifactName: null, version, commit };
+  const { artifacts } = await read(`${base}/runs/${legacyRun.id}/artifacts`);
+  const artifactName = `MergeTray-update-${commit}`;
   if (
     !artifacts.some(
       (artifact) => artifact.name === artifactName && !artifact.expired,
@@ -56,7 +91,7 @@ export async function findUpdateBuild(
       "The latest successful build has no signed update package. Keeping the deployed site unchanged.",
     );
   }
-  return { run, artifactName };
+  return { run: legacyRun, artifactName, version, commit };
 }
 
 // Collect single-parent commit subjects between two commits in this repository.

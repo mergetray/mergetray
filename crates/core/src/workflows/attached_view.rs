@@ -1079,8 +1079,11 @@ fn lead_with_next_step(
     run: Option<&StreamRun>,
 ) -> Result<Vec<StreamWorkflowAction>, CoreError> {
     let readiness = &summary.readiness;
+    // Waiting on a reviewer, asking them again is still something to do.
+    let asks_again = readiness.rule == RuleId::PrAwaitingReReview
+        && readiness.actions.iter().any(|step| step.does_step);
     // The header draws Merge itself, with the repository's merge methods.
-    if readiness.category != ReadinessCategory::NeedsYou
+    if (readiness.category != ReadinessCategory::NeedsYou && !asks_again)
         || readiness.from_stream.is_some()
         || readiness.rule == RuleId::PrReadyToMerge
     {

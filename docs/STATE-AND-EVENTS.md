@@ -92,6 +92,12 @@ The workflow runner reads recorded events of its trigger's kind (`pull_request_c
 
 The runner does not inspect the winning readiness rule to discover merges and does not run model work inside event recording. Queue, expiry, retry, and opt-in behavior are handled by the workflow runner (see [Workflow execution](#workflow-execution)).
 
+## Event watches wake idle sessions
+
+`session_event_watches` holds each session's latest watch: the sessions, streams and runs it named, a cursor, its status, and how often it was woken since a person last sent it a message. [`watches.rs`](../crates/core/src/sessions/watches.rs) owns it. On each pass, before sending queued messages, the runner looks for matching events after the cursor of every armed watch whose session is idle and whose stream isn't snoozed, and dispatches `FireEventWatch`. That action checks the targets against the session's current access again, then marks the watch fired, queues one message and records `session_watch_fired` in one transaction, so a restart neither loses nor repeats a wakeup. The message lists events, states and IDs, never transcript or external text.
+
+A session's own events never count, and a session running a workflow step can't watch. Interrupting or ending the session, or closing its stream, cancels the watch and removes a wakeup that hasn't been sent. After ten wakeups without a message from a person, the next match stops the watch with a reason instead.
+
 ## PR condition admission
 
 PR conditions are current-fact triggers, separate from merge/delivery event cursors. The runner assembles the same own-stream readiness inputs as queries and uses the shared pure PR rules. It defers busy, snoozed, Done, or broken environments without treating those execution guards as a false PR condition. Admission, the consumed condition version, task/prompt snapshot, source PR observation, and target stream commit in one Automation action. Relevant PR facts and recorded conflict/check/review occurrences rearm work; unrelated activity does not. Before starting, the runner rechecks the condition and version, and reviews share the manual branch/head/clean-worktree guard. Run history and retries retain their admitted evidence.

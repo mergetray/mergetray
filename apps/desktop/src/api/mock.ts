@@ -77,6 +77,7 @@ import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { TailscaleDiscovery } from "../bindings/TailscaleDiscovery";
 import type { Event } from "../bindings/Event";
 import type { EventPayload } from "../bindings/EventPayload";
+import type { EventWatch } from "../bindings/EventWatch";
 import type { GithubWatch } from "../bindings/GithubWatch";
 import type { TriggerDefinition } from "../bindings/TriggerDefinition";
 import type { TriggerDelivery } from "../bindings/TriggerDelivery";
@@ -161,7 +162,7 @@ import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
 import { setTask } from "../lib/markdownTasks";
 import { previewSetupProposal } from "../lib/previewSetupProposal";
-import { waitingToPost } from "../lib/reviewReplies";
+import { postLabel, waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
 const MOCK_AVATARS = Object.fromEntries(
@@ -1079,6 +1080,7 @@ function notify(m: MockSession, event: SessionEvent) {
   for (const viewer of m.viewers.values()) viewer(event);
 }
 const refillResumes = new Map<string, number>();
+const eventWatches = new Map<string, EventWatch>();
 const queuedMessages = new Map<string, QueuedMessage[]>();
 
 const contextMock = mockContext(fail);
@@ -2288,6 +2290,18 @@ function mockSteps(
         ? `#${String(pr.snapshot.number)} doesn't have your uncommitted changes.`
         : null,
     };
+    // As in the core, posting the waiting replies is the whole step.
+    if (rule === "pr_review_sync_pending")
+      return [
+        {
+          ...step({
+            kind: "run_action",
+            name: postLabel(waitingToPost(mockComments(streamId))),
+            action: { type: "sync_review_comments_to_github", streamId, commentIds: [] },
+          }),
+          primary: true,
+        },
+      ];
     if (rule === "pr_draft")
       return [
         {
@@ -2559,6 +2573,22 @@ function mockReadiness(stream: Stream): Readiness {
         mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
       },
       "pr_push_needed",
+    );
+  // As in the core, replies waiting to go to GitHub come next once the
+  // worktree has nothing the pull request doesn't (Update PR posts them then).
+  const repliesToPost = pr?.snapshot.viewerIsAuthor ? waitingToPost(mockComments(stream.id)) : [];
+  if (pr && repliesToPost.length > 0)
+    return make(
+      "needs_you",
+      `${postLabel(repliesToPost).replace(/ (to|on) GitHub$/, "")} on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_review_sync_pending",
     );
   const changesRequested =
     pr !== undefined &&
@@ -2860,6 +2890,14 @@ function mockReadiness(stream: Stream): Readiness {
       asked.length === 0 ? "pr_review_not_requested" : "pr_awaiting_review",
     );
   }
+  const latest = sessionsHere[0];
+  if (latest?.session.state === "idle" && eventWatches.has(latest.session.id))
+    return make(
+      "waiting",
+      "Waiting for other work",
+      { kind: "session", sessionId: latest.session.id, reviewOf: null, reviewUrl: null },
+      "session_watching",
+    );
   // As in the core, a stream merged locally has no local changes left to handle.
   const local = mockMergedLocally.has(stream.id) ? null : mockLocalRule(stream);
   if (local) {
@@ -2894,7 +2932,6 @@ function mockReadiness(stream: Stream): Readiness {
       state === "merged" ? "pr_merged" : "pr_closed",
     );
   }
-  const latest = sessionsHere[0];
   if (
     !isPlanning(stream.id) &&
     latest?.session.state === "idle" &&
@@ -6218,6 +6255,27 @@ function execute(action: Action, notify = true): ActionOutcome {
           kind: "invalid",
           message: "Only the automation runner can take this action.",
         });
+      case "cancel_event_watch": {
+        const m = findMockSession(action.sessionId);
+        if (!eventWatches.delete(action.sessionId))
+          return fail({ kind: "invalid", message: "This session isn't watching anything." });
+        changed(m);
+        return {
+          type: "session_updated",
+          stream: { ...findStream(m.session.streamId) },
+          session: { ...m.session },
+        };
+      }
+      case "watch_events":
+        return fail({
+          kind: "invalid",
+          message: "Only an agent can watch events, for its own session.",
+        });
+      case "fire_event_watch":
+        return fail({
+          kind: "invalid",
+          message: "Only the automation runner can take this action.",
+        });
       case "steer_session": {
         const m = findMockSession(action.sessionId);
         if (!isActiveSession(m.session))
@@ -8623,6 +8681,34 @@ function seedActivity(
       turn.completedAt = Date.now();
     }
   }
+  const coordinating = create("Coordinate the checkout work", "Hand out the parts.", null);
+  execute({
+    type: "start_session",
+    executionPolicy: { kind: "ordinary" },
+    streamId: coordinating,
+    provider: "codex",
+    prompt: "Hand out the checkout work",
+    files: [],
+    model: null,
+    effort: null,
+  });
+  const coordinator = mockSessions.find((m) => m.session.streamId === coordinating);
+  if (coordinator) {
+    coordinator.session.state = "idle";
+    coordinator.session.currentTurnId = null;
+    const turn = coordinator.turns.at(-1);
+    if (turn) {
+      turn.status = "completed";
+      turn.completedAt = Date.now();
+    }
+    eventWatches.set(coordinator.session.id, {
+      filter: { sessionIds: [], streamIds: [refill, failedReview], runIds: [], kinds: null },
+      cursor: 0,
+      status: "armed",
+      reason: null,
+      wakeups: 0,
+    });
+  }
   const review = create("Polish checkout wording", "Clarify the booking confirmation.", null);
   // The agent's two comments are fixed here; their threads wait on the re-review.
   const fixedHere = [
@@ -8673,6 +8759,79 @@ function seedActivity(
     unresolvedThreads: fixedHere.length,
     reviewThreads: fixedHere,
   });
+  // A reviewer's thread answered here, its reply not yet on GitHub. With a
+  // clean worktree the Code tab offers Post; with local changes, Update PR.
+  const replyWaiting = (title: string, number: number, dirty: boolean) => {
+    const id = create(title, "Tidy up the booking emails.", null);
+    const commentId = crypto.randomUUID();
+    const thread = `PRRT_${String(number)}_0`;
+    const path = "src/email/booking.ts";
+    pull(id, number, {
+      mergeState: "clean",
+      unresolvedThreads: 1,
+      commentedBy: ["ana"],
+      reviewThreads: [
+        {
+          id: thread,
+          resolved: false,
+          outdated: false,
+          path,
+          line: 18,
+          side: "new",
+          author: "ana",
+          body: "The subject line still says “Order” instead of “Booking”.",
+          url: `https://github.com/acme/widgets/pull/${String(number)}#discussion_r1`,
+          reviewId: `PRR_ana_${String(number)}`,
+          diffHunk: "",
+          createdAt: "2026-12-20T10:00:00Z",
+          comments: 1,
+          threadComments: [],
+          commentsComplete: true,
+        },
+      ],
+    });
+    mockComments(id).push({
+      id: commentId,
+      path,
+      side: "new",
+      line: 18,
+      lineText: "",
+      anchor: null,
+      author: { type: "github", login: "ana", isBot: false },
+      severity: null,
+      reviewId: null,
+      body: "The subject line still says “Order” instead of “Booking”.",
+      edited: false,
+      status: "resolved",
+      resolvedBy: { type: "person" },
+      fixingBy: null,
+      createdAt: Date.now(),
+      replies: [
+        {
+          id: crypto.randomUUID(),
+          author: { type: "person" },
+          body: "Fixed: the subject now says “Booking confirmed”.",
+          edited: false,
+          createdAt: Date.now(),
+          githubCommentId: null,
+          githubUrl: null,
+          pendingSync: true,
+        },
+      ],
+      github: {
+        threadId: thread,
+        url: `https://github.com/acme/widgets/pull/${String(number)}#discussion_r1`,
+        resolved: false,
+        outdated: false,
+        pendingSync: true,
+        pendingStatus: "resolve",
+      },
+    });
+    ensureMockEnvironment(findStream(id), Date.now());
+    if (!dirty) setMockCodeChanges(id, []);
+  };
+  replyWaiting("Rename booking emails", 104, false);
+  replyWaiting("Reword booking reminders", 105, true);
   const runs = (states: ("passing" | "pending" | "failing")[]) =>
     states.map((state, index) => ({
       name:
@@ -9963,6 +10122,7 @@ export const mockBackend: Backend = {
           (source) => source.type === "session_output" && source.sessionId === sessionId,
         ),
         refillResumeAt: refillResumes.get(sessionId) ?? null,
+        eventWatch: eventWatches.get(sessionId) ?? null,
         summary: sessionSummary(m),
         // As on a Mac, where every session but an observation can run commands.
         commands:
@@ -10486,6 +10646,7 @@ const MOCK_WAITING_ON: Partial<Record<RuleId, WaitingOn>> = {
   pr_auto_merge: "merge",
   pr_base_not_merged: "base_pull_request",
   issue_building: "sub_streams",
+  session_watching: "events",
   pr_waiting_for_changes: "author",
   pr_you_approved: "author",
   pr_merge_blocked: "github",

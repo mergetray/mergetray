@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { StreamCode } from "../bindings/StreamCode";
+import type { NextStep } from "../bindings/NextStep";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { stream } from "../lib/streamFixture.test-support";
 import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
@@ -194,7 +195,11 @@ beforeEach(async () => {
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", undefined);
-  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  }));
   host = document.createElement("div");
   host.className = "stream-tab-scroll";
   document.body.append(host);
@@ -213,6 +218,140 @@ afterEach(async () => {
   });
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+/** The detail with readiness leading with `steps`. */
+function readinessLeads(steps: NextStep[]): StreamDetail {
+  return {
+    ...detail,
+    summary: {
+      ...detail.summary,
+      readiness: { ...detail.summary.readiness, category: "needs_you", actions: steps },
+    },
+  };
+}
+const postStep: NextStep = {
+  action: {
+    kind: "run_action",
+    name: "Post 1 reply to GitHub",
+    action: { type: "sync_review_comments_to_github", streamId: "review", commentIds: [] },
+  },
+  primary: true,
+  unavailable: null,
+  caution: null,
+};
+const updateStep: NextStep = {
+  action: { kind: "update_pull_request" },
+  primary: true,
+  unavailable: null,
+  caution: null,
+};
+
+async function renderWith(shown: StreamDetail) {
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={shown} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+}
+
+function pendingReply(): CodeComment {
+  return {
+    ...comment("gh-pending", 280),
+    author: { type: "github", login: "mona", isBot: false },
+    status: "resolved",
+    resolvedBy: { type: "person" },
+    replies: [
+      {
+        id: "gh-pending-reply",
+        author: { type: "person" },
+        body: "Fixed.",
+        edited: false,
+        createdAt: 0,
+        githubCommentId: null,
+        githubUrl: null,
+        pendingSync: true,
+      },
+    ],
+    github: {
+      threadId: "PRRT_9",
+      url: null,
+      resolved: false,
+      outdated: false,
+      pendingSync: true,
+      pendingStatus: "resolve",
+    },
+  };
+}
+
+function withPendingReply() {
+  const firstFile = code.files[0];
+  const baseFile = code.files[1];
+  if (firstFile === undefined || baseFile === undefined) throw new Error("Missing a.ts fixture");
+  code.files = [firstFile, { ...baseFile, comments: [pendingReply()] }];
+}
+
+const headButtons = () => [...host.querySelectorAll<HTMLButtonElement>(".code-head button")];
+
+it("offers Update PR instead of posting when readiness says to update the pull request", async () => {
+  dispatchMutate.mockReset();
+  withPendingReply();
+  await renderWith(readinessLeads([updateStep]));
+
+  const labels = headButtons().map((b) => b.textContent);
+  expect(labels).toContain("Update PR");
+  expect(labels.some((label) => label.includes("to GitHub"))).toBe(false);
+
+  await interact(() => {
+    headButtons()
+      .find((b) => b.textContent === "Update PR")
+      ?.click();
+  });
+  expect(document.body.textContent).toContain("Update pull request");
+  expect(dispatchMutate).not.toHaveBeenCalled();
+});
+
+it("disables an unavailable Update PR step with its hint and doesn't open the dialog", async () => {
+  withPendingReply();
+  const hint = "Waiting for checks to finish";
+  await renderWith(readinessLeads([{ ...updateStep, unavailable: hint }]));
+  const update = headButtons().find((b) => b.textContent === "Update PR");
+  expect(update?.disabled).toBe(true);
+  expect(update?.title).toBe(hint);
+  await interact(() => {
+    update?.click();
+  });
+  expect(document.body.textContent).not.toContain("Update pull request");
+});
+
+it("disables an unavailable Post step with its hint and doesn't post", async () => {
+  dispatchMutate.mockReset();
+  withPendingReply();
+  const hint = "GitHub isn't connected";
+  await renderWith(readinessLeads([{ ...postStep, unavailable: hint }]));
+  const post = headButtons().find((b) => b.textContent === "Post 1 reply to GitHub");
+  expect(post?.disabled).toBe(true);
+  expect(post?.title).toBe(hint);
+  await interact(() => {
+    post?.click();
+  });
+  expect(dispatchMutate).not.toHaveBeenCalled();
+});
+
+it("has no solid button when readiness's step is neither posting nor updating", async () => {
+  withPendingReply();
+  await renderWith(readinessLeads([]));
+  const labels = headButtons().map((b) => b.textContent);
+  expect(labels).not.toContain("Update PR");
+  expect(labels.some((label) => label.includes("to GitHub"))).toBe(false);
+});
+
+it("ignores a step readiness doesn't lead with", async () => {
+  withPendingReply();
+  await renderWith(readinessLeads([{ ...postStep, primary: false }]));
+  expect(headButtons().some((b) => b.textContent === "Post 1 reply to GitHub")).toBe(false);
 });
 
 function sourceCard() {
@@ -357,15 +496,9 @@ it("renders GitHub review threads with pending sync badges and dispatches GitHub
     },
   };
   code.files = [firstFile, { ...baseFile, comments: [ghComment, needsNote] }];
-  await interact(() => {
-    root.render(
-      <QueryClientProvider client={new QueryClient()}>
-        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
-      </QueryClientProvider>,
-    );
-  });
+  await renderWith(readinessLeads([postStep]));
 
-  // The header posts everything pending on GitHub threads at once.
+  // Readiness's step posts everything pending on GitHub threads at once.
   const buttons = [...host.querySelectorAll<HTMLButtonElement>("button")];
   const batchSync = buttons.find((b) => b.textContent === "Post 1 reply to GitHub");
   expect(batchSync).toBeDefined();
