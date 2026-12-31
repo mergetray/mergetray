@@ -80,15 +80,25 @@ jobs:
 
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          # GitHub blocks GITHUB_TOKEN from creating a release tag on a commit
+          # whose .github/workflows/ files differ from main. Configure an
+          # optional RELEASE_TOKEN secret (Contents: write, Workflows: write)
+          # to allow promoting previews across workflow changes.
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
           VERSION: ${{ steps.select.outputs.version }}
           COMMIT: ${{ steps.select.outputs.commit }}
         run: |
           tag="v${VERSION}"
-          gh release create "$tag" \
+          if ! gh release create "$tag" \
             "$RUNNER_TEMP/update/MergeTray.app.tar.gz" \
             "$RUNNER_TEMP/update/MergeTray.app.tar.gz.sig" \
             "$RUNNER_TEMP/update/release.json" \
             --target "$COMMIT" \
             --title "MergeTray ${VERSION}" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
+            --notes-file "$RUNNER_TEMP/release-notes.md"; then
+            if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+              echo "Hint: GitHub blocks GITHUB_TOKEN from creating a release tag on a commit whose .github/workflows/ files differ from main. Configure a RELEASE_TOKEN secret (Contents: write, Workflows: write) or build a fresh preview from main." >&2
+            fi
+            exit 1
+          fi

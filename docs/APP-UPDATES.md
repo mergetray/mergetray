@@ -45,6 +45,15 @@ uploads `MergeTray-update-<version>-<commit>` for the website workflow, and
 publishes the GitHub Release (`v<version>`) targeting the preview's build commit
 with release notes collected from GitHub's compare API.
 
+By default, release creation uses `GITHUB_TOKEN`. Because GitHub blocks
+`GITHUB_TOKEN` from creating a tag on an older commit whose `.github/workflows/`
+files differ from `main`, you can optionally configure a `RELEASE_TOKEN`
+repository Actions secret (a fine-grained PAT or GitHub App token scoped to
+`mergetray/mergetray` with **Contents: write** and **Workflows: write**), used
+only by the **Publish GitHub Release** step. Without `RELEASE_TOKEN`, promoting
+a preview across a workflow change on `main` fails with a hint to configure it
+or cut a fresh preview from `main`.
+
 `apps/website/updates/notes.txt` is embedded in each preview artifact's
 `release.json` as initial/fallback release notes. When
 `scripts/build-website.mjs` publishes a newer version than the currently live

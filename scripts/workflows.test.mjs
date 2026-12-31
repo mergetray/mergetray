@@ -85,6 +85,24 @@ test("production releases require promoting a preview (no independent build-maco
     /node scripts\/promote-release\.mjs prepare/,
     "Expected promote-release.yml to verify the preview artifact signature and metadata before publishing",
   );
+  assert.equal(
+    content.match(/secrets\.RELEASE_TOKEN \|\| github\.token/g)?.length,
+    1,
+    "Expected promote-release.yml to scope optional RELEASE_TOKEN strictly to the Publish GitHub Release step",
+  );
+  const publishSection = content.slice(
+    content.indexOf("- name: Publish GitHub Release"),
+  );
+  assert.match(
+    publishSection,
+    /GH_TOKEN: \$\{\{ secrets\.RELEASE_TOKEN \|\| github\.token \}\}/,
+    "Expected Publish GitHub Release to use optional RELEASE_TOKEN with github.token fallback",
+  );
+  assert.match(
+    publishSection,
+    /--target "\$COMMIT"/,
+    "Expected Publish GitHub Release to keep targeting the preview build commit",
+  );
 });
 
 test("preview-macos.yml is manual, builds main only on macOS, uploads a promotable preview artifact, and stays off the stable feed", async () => {
