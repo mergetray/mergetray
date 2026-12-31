@@ -2052,6 +2052,85 @@
   text-decoration-color: var(--link);
 }
 
+/* A stream an agent cited with a mergetray:// link. It sits in a line of text,
+   so it keeps the line's height and wraps as one piece. */
+.entity-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.95em;
+  line-height: 1.45;
+  vertical-align: bottom;
+  white-space: nowrap;
+  text-align: left;
+}
+
+button.entity-card {
+  cursor: pointer;
+}
+
+button.entity-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.entity-card-title {
+  /* The whole title shows while the card fits; only a title wider than the
+     line truncates, after the next step has given way. It shrinks so it
+     stays inside the card beside the marker and the gaps. */
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+}
+
+.entity-card-detail,
+.entity-card-pull {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+}
+
+.entity-card-detail {
+  /* Gives way well before the title does. */
+  flex-shrink: 1000;
+}
+
+.entity-card-detail::before {
+  content: "·";
+  margin-right: 5px;
+  color: var(--text-faint);
+}
+
+.entity-card-pull {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.entity-card-archived .entity-card-title,
+.entity-card-gone .entity-card-title {
+  color: var(--text-muted);
+}
+
+.entity-card-gone {
+  border-style: dashed;
+  background: transparent;
+}
+
+.entity-card-gone .entity-card-title {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-faint);
+}
+
 .row-note {
   display: flex;
   align-items: center;

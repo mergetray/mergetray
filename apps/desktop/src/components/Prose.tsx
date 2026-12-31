@@ -6,8 +6,9 @@ import type { SessionId } from "../bindings/SessionId";
 import { apiErrorOf, backend } from "../api";
 import { parseMarkdown, type Block, type Inline } from "../lib/markdown";
 import { taskBoxes } from "../lib/markdownTasks";
-import { streamLinkId } from "../lib/streamMention";
+import { entityLink } from "../lib/entityLinks";
 import { CodeBlock } from "./CodeBlock";
+import { EntityCard } from "./EntityCard";
 
 export const ImageSession = createContext<SessionId | null>(null);
 /** Whether https images load through the core, as they do in pull request comments. */
@@ -205,14 +206,10 @@ function renderInline(part: Inline, key: number, inTable = false): ReactNode {
       return <s key={key}>{renderInlines(part.parts, inTable)}</s>;
     case "image":
       return <MarkdownImage key={key} image={part} compact={inTable} />;
-    case "link":
-      // A stream someone picked to ask about (`lib/streamMention.ts`).
-      if (streamLinkId(part.href) !== null)
-        return (
-          <span key={key} className="prose-stream" title={part.text}>
-            {part.text}
-          </span>
-        );
+    case "link": {
+      // A stream Dingus names, or one someone picked to ask about (`lib/streamMention.ts`).
+      const entity = part.external ? null : entityLink(part.href);
+      if (entity !== null) return <EntityCard key={key} entity={entity} text={part.text} />;
       return part.external ? (
         <a
           key={key}
@@ -228,6 +225,7 @@ function renderInline(part: Inline, key: number, inTable = false): ReactNode {
       ) : (
         <FileLink key={key} href={part.href} text={part.text} />
       );
+    }
   }
 }
 
