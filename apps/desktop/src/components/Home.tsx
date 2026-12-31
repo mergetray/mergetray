@@ -28,7 +28,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, useSettings } from "../api/queries";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, dateInputValue, relativeTime, startOfDay } from "../lib/format";
 import { timedWake, wakesText } from "../lib/snooze";
 import {
   DEFAULT_OVERVIEW_FILTERS,
@@ -36,6 +36,9 @@ import {
   deliveryTone,
   INBOX_GROUPS,
   overviewOrder,
+  ARCHIVED_HISTORY_OPTIONS,
+  archivedWindow,
+  archivedWindowLabel,
   doneStreams,
   latestReadSource,
   hasPrStreams,
@@ -107,6 +110,9 @@ export interface OverviewState {
   responsible: string;
   sort: string;
   history: string;
+  /** Custom range ends for the Archived tab, `YYYY-MM-DD` or empty. */
+  historyFrom: string;
+  historyTo: string;
   prState: string;
   lifecycle: string;
 }
@@ -115,7 +121,9 @@ export const DEFAULT_OVERVIEW: OverviewState = {
   search: "",
   ...DEFAULT_OVERVIEW_FILTERS,
   sort: "priority",
-  history: "recent",
+  history: "30d",
+  historyFrom: "",
+  historyTo: "",
   prState: "open",
   lifecycle: "all",
 };
@@ -153,6 +161,8 @@ export function Home({
     responsible,
     sort,
     history,
+    historyFrom,
+    historyTo,
     prState,
     lifecycle,
   } = state;
@@ -162,7 +172,18 @@ export function Home({
       setRetained([]);
       onStateChange({ ...state, [key]: value });
     };
-  const [recentSince] = useState(() => Date.now() - 30 * 86400000);
+  // The clock the Archived time frame reads. It moves on at local midnight, so
+  // Today follows the calendar, and whenever the time frame changes.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const midnight = new Date(startOfDay(now)).setDate(new Date(now).getDate() + 1);
+    const timer = setTimeout(() => {
+      setNow(Date.now());
+    }, midnight - now);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [now]);
   const [retained, setRetained] = useState<AttentionPlacement[]>([]);
   /** The stream under the pointer, in the graph or the list, marked in both. */
   const [linked, setLinked] = useState<string | null>(null);
@@ -269,7 +290,8 @@ export function Home({
         s.status.lifecycle.state === "open",
     )
     .sort(compare);
-  const done = doneStreams(matching, history === "all" ? null : recentSince).sort(compare);
+  const archived = { history, from: historyFrom, to: historyTo };
+  const done = doneStreams(matching, archivedWindow(archived, now)).sort(compare);
   const prs = hasPrStreams(commonMatching, prState, lifecycle).sort(compare);
   const team = matching
     .filter(
@@ -304,9 +326,7 @@ export function Home({
                   ? "Team"
                   : mode === "snoozed"
                     ? "Snoozed"
-                    : history === "all"
-                      ? "Archived · all history"
-                      : "Archived · last 30 days",
+                    : `Archived · ${archivedWindowLabel(archived)}`,
               rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
             },
           ];
@@ -520,12 +540,44 @@ export function Home({
             <Select
               label="Archived history"
               value={history}
-              onChange={set("history")}
-              options={[
-                { value: "recent", label: "Last 30 days" },
-                { value: "all", label: "All history" },
-              ]}
+              onChange={(value) => {
+                setRetained([]);
+                const now = Date.now();
+                setNow(now);
+                // A new custom range starts as the last 30 days, ready to adjust.
+                const fresh = value === "custom" && historyFrom === "" && historyTo === "";
+                onStateChange({
+                  ...state,
+                  history: value,
+                  ...(fresh && {
+                    historyFrom: dateInputValue(now - 30 * 86_400_000),
+                    historyTo: dateInputValue(now),
+                  }),
+                });
+              }}
+              options={ARCHIVED_HISTORY_OPTIONS}
             />
+          )}
+          {mode === "done" && history === "custom" && (
+            <div className="overview-date-range">
+              <TextInput
+                label="Closed from"
+                type="date"
+                size="standard"
+                value={historyFrom}
+                {...(historyTo === "" ? {} : { max: historyTo })}
+                onChange={set("historyFrom")}
+              />
+              <span aria-hidden="true">–</span>
+              <TextInput
+                label="Closed to"
+                type="date"
+                size="standard"
+                value={historyTo}
+                {...(historyFrom === "" ? {} : { min: historyFrom })}
+                onChange={set("historyTo")}
+              />
+            </div>
           )}
           <OverviewFiltersPopover
             keys={secondaryKeys}
@@ -684,7 +736,9 @@ function OverviewTabs({
 
 /**
  * Sizes the Next move column to its widest entry across every group table, so
- * the columns line up from table to table. CSS caps it so Stream keeps room.
+ * the columns line up from table to table, capped at 40% so Stream keeps room.
+ * The cap is applied here because a fixed-layout table ignores a CSS width
+ * that mixes pixels and percentages.
  */
 function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
   useLayoutEffect(() => {
@@ -695,13 +749,24 @@ function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
       for (const element of root.querySelectorAll(".overview-table .overview-next-content")) {
         widest = Math.max(widest, element.scrollWidth);
       }
-      const value = widest > 0 ? `${String(Math.ceil(widest) + 28)}px` : "";
+      const tableWidth = root.querySelector(".overview-table")?.clientWidth ?? 0;
+      const fitted = Math.ceil(widest) + 28;
+      const capped = tableWidth > 0 ? Math.min(fitted, Math.floor(tableWidth * 0.4)) : fitted;
+      const value = widest > 0 ? `${String(capped)}px` : "";
       if (root.style.getPropertyValue("--overview-next-width") !== value)
         root.style.setProperty("--overview-next-width", value);
     };
     measure();
     // Re-measure once web fonts load; jsdom has no FontFaceSet.
     if ("fonts" in document) void document.fonts.ready.then(measure);
+    // The cap follows the table's width, which also changes when the sidebar or
+    // Oracle dock opens, closes, or is dragged. jsdom has no ResizeObserver.
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => {
+      observer.disconnect();
+    };
   });
 }
 
