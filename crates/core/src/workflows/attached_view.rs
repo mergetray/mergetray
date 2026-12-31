@@ -26,7 +26,7 @@ use crate::ids::{ActionId, RepositoryId, WorkflowId};
 use crate::prompts::AgentTaskKind;
 use crate::pulls::{PullRequest, PullRequestState};
 use crate::queries::{SessionSummary, StreamSummary};
-use crate::readiness::{CallToAction, ReadinessCategory, RuleId};
+use crate::readiness::{CallToAction, IssueWork, ReadinessCategory, RuleId};
 use crate::service::Core;
 use crate::sessions::{SessionProvider, SessionState};
 use crate::stream_workflow::{WorkflowSessionActivity, WorkflowStage};
@@ -341,31 +341,13 @@ fn mid_sentence(label: &str) -> String {
     out
 }
 
-/// An Issue's newest Delivery sub-stream that isn't done, which Build it now
-/// opens instead of starting another.
-fn open_delivery(
-    conn: &Connection,
-    issue: crate::ids::StreamId,
-) -> Result<Option<crate::ids::StreamId>, CoreError> {
-    use rusqlite::OptionalExtension;
-    Ok(conn
-        .query_row(
-            "SELECT id FROM streams
-             WHERE parent_id = ?1 AND kind = 'delivery' AND attention <> 'done'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [issue],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 fn push_planning_actions(
     actions: &mut Vec<StreamWorkflowAction>,
     cursor: &str,
     summary: &StreamSummary,
     default_agent: SessionProvider,
     busy: Option<String>,
-    (has_sessions, open_delivery): (bool, Option<crate::ids::StreamId>),
+    (has_sessions, issue_work): (bool, Option<IssueWork>),
 ) {
     let source = || StreamActionSource::FlowStep {
         node_id: cursor.to_owned(),
@@ -383,9 +365,10 @@ fn push_planning_actions(
     };
     // Planning goes on in the session composer, so there's no button for it.
     // An Issue never builds itself: Build it now builds the plan in a new
-    // Delivery sub-stream, or Open build opens the one already under way.
+    // Delivery sub-stream, or Open build opens the one already under way
+    // (Open sub-stream, any other open work under it).
     let issue = summary.stream.kind == crate::domain::StreamKind::Issue;
-    actions.push(match (issue, open_delivery) {
+    actions.push(match (issue, issue_work) {
         (false, _) => StreamWorkflowAction {
             id: format!("flow:{cursor}:build"),
             label: "Build it".to_owned(),
@@ -406,11 +389,11 @@ fn push_planning_actions(
             unavailable,
             provider: Some(default_agent),
         },
-        (true, Some(child)) => StreamWorkflowAction {
+        (true, Some(work)) => StreamWorkflowAction {
             id: format!("flow:{cursor}:open_build"),
-            label: "Open build".to_owned(),
+            label: work.label().to_owned(),
             source: source(),
-            action: crate::readiness::open_build(child),
+            action: work.open(),
             primary: false,
             unavailable: None,
             provider: None,
@@ -714,7 +697,7 @@ fn push_step_actions(
     run: &StreamRun,
     summary: &StreamSummary,
     pull: Option<&PullRequest>,
-    (has_sessions, busy_reason): (bool, Option<&str>),
+    (has_sessions, busy_reason, issue_work): (bool, Option<&str>, Option<IssueWork>),
     default_agent: SessionProvider,
 ) -> Result<(), CoreError> {
     if summary.stream.kind == crate::domain::StreamKind::Issue {
@@ -725,7 +708,7 @@ fn push_step_actions(
             summary,
             default_agent,
             busy_reason.map(str::to_owned),
-            (has_sessions, open_delivery(conn, summary.stream.id)?),
+            (has_sessions, issue_work),
         );
     } else {
         // 2. Current Flow step actions (including explicit Open PR / Update PR checkpoints).
@@ -752,7 +735,8 @@ fn build_stream_actions(
     conn: &Connection,
     summary: &StreamSummary,
     pull: Option<&PullRequest>,
-    sessions: &[SessionSummary],
+    // Its sessions, and the open work under an Issue.
+    (sessions, issue_work): (&[SessionSummary], Option<IssueWork>),
     current: Option<&StreamRun>,
     default_agent: SessionProvider,
 ) -> Result<Vec<StreamWorkflowAction>, CoreError> {
@@ -840,7 +824,7 @@ fn build_stream_actions(
         run,
         summary,
         pull,
-        (!sessions.is_empty(), busy_reason),
+        (!sessions.is_empty(), busy_reason, issue_work),
         default_agent,
     )?;
 
@@ -1135,6 +1119,7 @@ pub(crate) fn view(
     sessions: &[SessionSummary],
     activity: Option<WorkflowSessionActivity>,
     run: Option<StreamRun>,
+    issue_work: Option<IssueWork>,
 ) -> Result<AttachedWorkflowView, CoreError> {
     let stream = &summary.stream;
     let current = run.as_ref().filter(|run| run.is_active());
@@ -1216,7 +1201,8 @@ pub(crate) fn view(
                 )
         })
         .and_then(review_suggestion);
-    let actions = build_stream_actions(conn, summary, pull, sessions, current, default_agent)?;
+    let work = (sessions, issue_work);
+    let actions = build_stream_actions(conn, summary, pull, work, current, default_agent)?;
     let actions = lead_with_next_step(conn, actions, summary, pull, current)?;
     Ok(AttachedWorkflowView {
         newer_version,
