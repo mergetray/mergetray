@@ -1,5 +1,5 @@
 //! Git views of a stream's work. Diff contents are computed, never stored.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -1053,6 +1053,19 @@ pub(crate) struct ProbeInputs {
     pub(crate) latest_review: Option<crate::code_reviews::CodeReview>,
 }
 
+/// The stream's latest review whose comments are still shown: what its
+/// local review state is measured against.
+pub(crate) fn latest_review(
+    conn: &rusqlite::Connection,
+    stream: StreamId,
+) -> Result<Option<crate::code_reviews::CodeReview>, CoreError> {
+    use crate::code_reviews::ReviewKind;
+    Ok(crate::code_reviews::list(conn, stream)?
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == ReviewKind::Review && r.comments_cleared_at.is_none()))
+}
+
 fn outcome_to_probe(
     outcome: ProbedOutcome,
     inputs: &ProbeInputs,
@@ -1099,7 +1112,6 @@ fn outcome_to_probe(
 
 impl Core {
     pub(crate) fn probe_inputs(&self, stream: StreamId) -> Result<ProbeInputs, CoreError> {
-        use crate::code_reviews::ReviewKind;
         let (pull, merged_locally) = {
             let conn = self.lock()?;
             (
@@ -1119,10 +1131,7 @@ impl Core {
         let open = pull
             .filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
             .map(|pull| pull.snapshot);
-        let latest_review = crate::code_reviews::list(&conn, stream)?
-            .into_iter()
-            .rev()
-            .find(|r| r.kind == ReviewKind::Review && r.comments_cleared_at.is_none());
+        let latest_review = latest_review(&conn, stream)?;
         Ok(ProbeInputs {
             merged,
             open,
@@ -1150,6 +1159,13 @@ impl Core {
             self.remote_hub.notify_git_changed(stream);
         }
         changed
+    }
+
+    /// Every stream's cached git observation.
+    pub(crate) fn cached_git_observations(&self) -> HashMap<StreamId, CachedGitObservation> {
+        self.local_git
+            .lock()
+            .map_or_else(|_poisoned| HashMap::new(), |cache| cache.clone())
     }
 
     pub(crate) fn cached_git_observation(&self, stream: StreamId) -> Option<CachedGitObservation> {

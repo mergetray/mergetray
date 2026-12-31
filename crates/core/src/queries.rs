@@ -363,9 +363,22 @@ impl Core {
         pull_store::all(&*self.lock()?)
     }
 
+    /// Every stream's summary, with the local facts its page last saw, so
+    /// the sidebar and the header agree. Runs no git.
     pub fn list_streams(&self) -> Result<Vec<StreamSummary>, CoreError> {
+        let observations = self.cached_git_observations();
+        let pushes = self.recorded_pushes()?;
         let conn = self.lock()?;
-        all_summaries(&conn, self.now())
+        let now = self.now();
+        let local_changes = cached_local_changes(&conn, observations, &pushes, now)?;
+        Ok(summaries_with_pulls(
+            &conn,
+            now,
+            None,
+            &crate::snooze::load(&conn, now)?,
+            local_changes,
+        )?
+        .0)
     }
 
     /// Returns the hidden singleton Oracle system stream detail, if created.
@@ -492,30 +505,15 @@ impl Core {
                     }
                 }
                 ProbedOutcome::Facts(probed) => {
-                    let review = crate::stream_code::local_review_state_from_trees(
-                        inputs.latest_review.as_ref(),
-                        probed.dirty,
-                        probed.head_tree.as_deref(),
-                        probed.dirty_tree.as_deref(),
+                    let facts = cached_local_fact(
+                        &probed,
+                        &inputs,
+                        current_env.as_ref(),
+                        (
+                            self.waiting_for_github(id, &inputs)?,
+                            self.waiting_for_checks(id, &inputs)?,
+                        ),
                     );
-                    let unpushed = match (&inputs.open, &current_env) {
-                        (Some(pull), Some(env)) if env.branch == pull.head_branch => {
-                            if probed.head.as_deref() == Some(pull.head_sha.as_str()) {
-                                false
-                            } else {
-                                probed.unpushed
-                            }
-                        }
-                        _ => false,
-                    };
-                    let facts = readiness::LocalChangesFact {
-                        has_commits: probed.has_commits,
-                        dirty: probed.dirty,
-                        review,
-                        unpushed,
-                        waiting_for_github: self.waiting_for_github(id, &inputs)?,
-                        waiting_for_checks: self.waiting_for_checks(id, &inputs)?,
-                    };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
                         Some(facts),
@@ -1499,7 +1497,7 @@ impl StreamRuleContext {
             return Ok(HashMap::new());
         }
         let (summaries, mut pulls, _) =
-            summaries_with_pulls(conn, now, Some(&scope), &snoozes, None)?;
+            summaries_with_pulls(conn, now, Some(&scope), &snoozes, HashMap::new())?;
         let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
         let mut contexts = HashMap::with_capacity(wanted.len());
         for summary in summaries {
@@ -1672,7 +1670,112 @@ fn status_occurrences(
 }
 
 fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>, CoreError> {
-    Ok(summaries_with_pulls(conn, now, None, &crate::snooze::load(conn, now)?, None)?.0)
+    Ok(summaries_with_pulls(
+        conn,
+        now,
+        None,
+        &crate::snooze::load(conn, now)?,
+        HashMap::new(),
+    )?
+    .0)
+}
+
+type LocalChanges = HashMap<StreamId, Result<readiness::LocalChangesFact, String>>;
+
+/// The local facts a cached git observation gives, as the stream page
+/// projects them against the pull request and review recorded now.
+fn cached_local_fact(
+    probed: &crate::stream_code::ProbedLocalGit,
+    inputs: &crate::stream_code::ProbeInputs,
+    environment: Option<&Environment>,
+    (waiting_for_github, waiting_for_checks): (bool, bool),
+) -> readiness::LocalChangesFact {
+    let review = crate::stream_code::local_review_state_from_trees(
+        inputs.latest_review.as_ref(),
+        probed.dirty,
+        probed.head_tree.as_deref(),
+        probed.dirty_tree.as_deref(),
+    );
+    let unpushed = match (&inputs.open, environment) {
+        (Some(pull), Some(env)) if env.branch == pull.head_branch => {
+            probed.head.as_deref() != Some(pull.head_sha.as_str()) && probed.unpushed
+        }
+        _ => false,
+    };
+    readiness::LocalChangesFact {
+        has_commits: probed.has_commits,
+        dirty: probed.dirty,
+        review,
+        unpushed,
+        waiting_for_github,
+        waiting_for_checks,
+    }
+}
+
+/// Each stream's local facts from the git cache, projected as its page does
+/// (`Core::cached_detail_observations`), for list readiness. Runs no git: a
+/// stream with no observation for its current environment stays unknown,
+/// and so does one merged locally, which only git can tell is still current.
+fn cached_local_changes(
+    conn: &Connection,
+    observations: HashMap<StreamId, crate::stream_code::CachedGitObservation>,
+    pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+    now: Timestamp,
+) -> Result<LocalChanges, CoreError> {
+    use crate::stream_code::ProbedOutcome;
+    let mut local = HashMap::new();
+    for (id, cached) in observations {
+        let environment = db::environment_for_stream(conn, id)?;
+        if cached.environment != environment {
+            continue;
+        }
+        let pull = pull_store::for_stream(conn, id)?;
+        if pull
+            .as_ref()
+            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged)
+            || crate::local_merge::merged_into(conn, id)?.is_some()
+        {
+            continue;
+        }
+        let inputs = crate::stream_code::ProbeInputs {
+            merged: false,
+            open: pull
+                .filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
+                .map(|pull| pull.snapshot),
+            latest_review: crate::stream_code::latest_review(conn, id)?,
+        };
+        // Withheld while an agent works there, as on the stream page.
+        let active_session = match &environment {
+            Some(env) if env.state == crate::domain::EnvironmentState::Active => {
+                session_store::active_session_in_environment(conn, env.id, None)?.is_some()
+            }
+            Some(_) | None => false,
+        };
+        let push = pushes.get(&id);
+        let waiting = inputs.open.as_ref().map_or((false, false), |pull| {
+            (
+                push.is_some_and(|push| push.awaited(&pull.head_sha, now)),
+                push.is_some_and(|push| push.awaiting_checks(&pull.head_sha, &pull.checks, now)),
+            )
+        });
+        let code = match cached.outcome {
+            ProbedOutcome::Empty => None,
+            ProbedOutcome::Error(error) => Some(Err(error)),
+            ProbedOutcome::BrokenBranch(error) => (!active_session).then_some(Err(error)),
+            ProbedOutcome::Facts(probed) => (!active_session).then(|| {
+                Ok(cached_local_fact(
+                    &probed,
+                    &inputs,
+                    environment.as_ref(),
+                    waiting,
+                ))
+            }),
+        };
+        if let Some(code) = code {
+            let _previous = local.insert(id, code);
+        }
+    }
+    Ok(local)
 }
 
 /// Summaries for the whole tree that contains `id`, the same as `all_summaries`
@@ -1706,7 +1809,7 @@ fn tree_summaries_with_code_and_pulls(
         now,
         Some(&tree),
         &crate::snooze::load_tree(conn, now, id)?,
-        local_changes.map(|code| (id, code)),
+        local_changes.map(|code| (id, code)).into_iter().collect(),
     )
 }
 
@@ -1734,13 +1837,11 @@ fn summaries_with_pulls(
     now: Timestamp,
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
-    local_changes: Option<(StreamId, Result<readiness::LocalChangesFact, String>)>,
+    local_changes: LocalChanges,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let mut summaries = base_summaries(conn, now, scope, snoozes)?;
     let mut inputs = ReadinessInputs::load(conn, now, scope)?;
-    if let Some((id, code)) = local_changes {
-        let _previous = inputs.local_changes.insert(id, code);
-    }
+    inputs.local_changes.extend(local_changes);
     inputs.track_progress(&summaries);
     let catalog = crate::tasks::load(conn)?;
     let occurrences = status_occurrences(conn, scope)?;
