@@ -28,6 +28,7 @@ function repoView(
       mergeMethod: null,
       previewUnavailable: "",
       agentConfigTrusted: true,
+      postAgentReviewsToGithub: false,
     },
     health: "ok",
     codexConfigTrusted: true,

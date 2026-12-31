@@ -3530,13 +3530,25 @@ mod tests {
         let stream_retry = StreamId::parse("00000000-0000-7000-8000-000000000002").unwrap();
         let stream_still_open = StreamId::parse("00000000-0000-7000-8000-000000000003").unwrap();
         let stream_cleared = StreamId::parse("00000000-0000-7000-8000-000000000004").unwrap();
+        let stream_repo_disabled = StreamId::parse("00000000-0000-7000-8000-000000000005").unwrap();
+        let repo_enabled = "00000000-0000-7000-9000-000000000001";
+        let repo_disabled = "00000000-0000-7000-9000-000000000002";
         {
             let conn = core.lock().unwrap();
-            for (i, (sid, marker)) in [
-                (stream_unposted, None),
-                (stream_retry, Some(closed_comment_id)),
-                (stream_still_open, Some(open_comment_id)),
-                (stream_cleared, None),
+            let _r = conn
+                .execute(
+                    "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at, post_agent_reviews_to_github)
+                     VALUES (?1, 'acme', 'widgets', '/tmp/widgets', 'main', 1, 1),
+                            (?2, 'acme', 'private', '/tmp/private', 'main', 2, 0)",
+                    params![repo_enabled, repo_disabled],
+                )
+                .unwrap();
+            for (i, (sid, marker, repo_id)) in [
+                (stream_unposted, None, repo_enabled),
+                (stream_retry, Some(closed_comment_id), repo_enabled),
+                (stream_still_open, Some(open_comment_id), repo_enabled),
+                (stream_cleared, None, repo_enabled),
+                (stream_repo_disabled, None, repo_disabled),
             ]
             .into_iter()
             .enumerate()
@@ -3549,9 +3561,9 @@ mod tests {
                     heavy_open_pr_snapshot_json(idx, "head-2", "passing", "mergeable", marker);
                 let _r = conn
                     .execute(
-                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
-                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
-                        params![sid, format!("S{idx}"), i64::from(idx)],
+                        "INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, '', 'user', 'active', ?4, ?4)",
+                        params![sid, repo_id, format!("S{idx}"), i64::from(idx)],
                     )
                     .unwrap();
                 let _r = conn
@@ -3597,6 +3609,14 @@ mod tests {
                     [stream_cleared],
                 )
                 .unwrap();
+            // Stream 5: unposted completed review, but repository has posting turned off -> skip!
+            let _r = conn
+                .execute(
+                    "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                     VALUES ('00000000-0000-7000-a005-000000000001', ?1, '00000000-0000-7000-b000-000000000005', 'head-2', 'tree-2', 'completed', 10, 20, 1, 'review')",
+                    [stream_repo_disabled],
+                )
+                .unwrap();
         }
 
         let conn = core.lock().unwrap();
@@ -3616,8 +3636,16 @@ mod tests {
         let (_dir, core) = open_memory_core();
         let legacy_stream = StreamId::parse("00000000-0000-7000-8000-000000000011").unwrap();
         let normal_stream = StreamId::parse("00000000-0000-7000-8000-000000000012").unwrap();
+        let repo_id = "00000000-0000-7000-9000-000000000010";
         {
             let conn = core.lock().unwrap();
+            let _r = conn
+                .execute(
+                    "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at, post_agent_reviews_to_github)
+                     VALUES (?1, 'acme', 'widgets', '/tmp/widgets', 'main', 1, 1)",
+                    [repo_id],
+                )
+                .unwrap();
             for (idx, (sid, snap)) in [
                 (
                     legacy_stream,
@@ -3638,9 +3666,9 @@ mod tests {
                 let rev_id = format!("00000000-0000-7000-a000-{n:012}");
                 let _r = conn
                     .execute(
-                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
-                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
-                        params![sid, format!("S{n}"), i64::from(n)],
+                        "INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, '', 'user', 'active', ?4, ?4)",
+                        params![sid, repo_id, format!("S{n}"), i64::from(n)],
                     )
                     .unwrap();
                 let _r = conn

@@ -382,6 +382,7 @@ describe("repository weaving", () => {
       previewUnavailable: "",
       mergeMethod: null,
       agentConfigTrusted: null,
+      postAgentReviewsToGithub: false,
       excludedFiles: [],
       createdAt: 0,
     },

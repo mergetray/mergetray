@@ -160,6 +160,7 @@ impl Action {
             | Action::SetRepositoryServers { .. }
             | Action::RediscoverPreviewServers { .. }
             | Action::SetRepositoryAgentConfigTrust { .. }
+            | Action::SetRepositoryPostAgentReviewsToGithub { .. }
             | Action::SetRepositoryExcludedFiles { .. }
             | Action::SuggestSessionFollowUp { .. }
             | Action::CancelRefillResume { .. }

@@ -14,6 +14,7 @@ it("matches the closest repository to a handoff without matching sibling folders
     checksCommand: "",
     previewUnavailable: "",
     agentConfigTrusted: null,
+    postAgentReviewsToGithub: false,
     excludedFiles: [],
     mergeMethod: null,
   });

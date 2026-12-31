@@ -24,4 +24,8 @@ mergeMethod: MergeMethod | null,
  * Why the preview setup found no way to serve it as a web page; empty
  * until then.
  */
-previewUnavailable: string, agentConfigTrusted: boolean | null, };
+previewUnavailable: string, agentConfigTrusted: boolean | null, 
+/**
+ * Whether completed local agent reviews are posted to GitHub pull requests.
+ */
+postAgentReviewsToGithub: boolean, };

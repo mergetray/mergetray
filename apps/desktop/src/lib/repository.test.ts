@@ -26,6 +26,7 @@ function repositoryView(
       mergeMethod: null,
       previewUnavailable: "",
       agentConfigTrusted,
+      postAgentReviewsToGithub: false,
     },
   };
 }

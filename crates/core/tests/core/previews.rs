@@ -1084,6 +1084,7 @@ fn a_database_from_before_servers_moves_its_preview_and_running_preview_to_one_s
              ALTER TABLE session_queued_messages DROP COLUMN send_error;
              ALTER TABLE session_queued_messages DROP COLUMN spoken;
              ALTER TABLE settings DROP COLUMN update_channel;
+             ALTER TABLE repositories DROP COLUMN post_agent_reviews_to_github;
              DROP TABLE sketches;
              CREATE TABLE stream_previews (
                  stream_id        TEXT PRIMARY KEY NOT NULL REFERENCES streams (id),

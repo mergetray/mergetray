@@ -331,6 +331,10 @@ pub enum Action {
         repository_id: RepositoryId,
         trusted: bool,
     },
+    SetRepositoryPostAgentReviewsToGithub {
+        repository_id: RepositoryId,
+        enabled: bool,
+    },
     SetRepositoryExcludedFiles {
         repository_id: RepositoryId,
         patterns: Vec<String>,
@@ -1640,6 +1644,7 @@ impl Action {
             | Self::SetRepositoryServers { .. }
             | Self::RediscoverPreviewServers { .. }
             | Self::SetRepositoryAgentConfigTrust { .. }
+            | Self::SetRepositoryPostAgentReviewsToGithub { .. }
             | Self::SetRepositoryExcludedFiles { .. }
             | Self::CreateStream { .. }
             | Self::EnsureOracleStream
@@ -1888,6 +1893,9 @@ pub enum ActionOutcome {
         repository: Repository,
     },
     RepositoryAgentConfigTrustSaved {
+        repository: Repository,
+    },
+    RepositoryPostAgentReviewsToGithubSaved {
         repository: Repository,
     },
     RepositoryExcludedFilesSaved {
@@ -2193,6 +2201,7 @@ impl ActionOutcome {
             | Self::RepositoryRemoved { repository, .. }
             | Self::RepositoryCommandsSaved { repository }
             | Self::RepositoryAgentConfigTrustSaved { repository }
+            | Self::RepositoryPostAgentReviewsToGithubSaved { repository }
             | Self::RepositoryExcludedFilesSaved { repository }
             | Self::RepositoryWorkflowSet { repository }
             | Self::WorktreeRemoved { repository, .. }
@@ -2282,6 +2291,7 @@ impl ActionOutcome {
             | Self::RepositoryRemoved { .. }
             | Self::RepositoryCommandsSaved { .. }
             | Self::RepositoryAgentConfigTrustSaved { .. }
+            | Self::RepositoryPostAgentReviewsToGithubSaved { .. }
             | Self::RepositoryExcludedFilesSaved { .. }
             | Self::StreamCreated { .. }
             | Self::OracleStreamReady { .. }

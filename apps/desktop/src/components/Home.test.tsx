@@ -535,6 +535,7 @@ it("weaves matching GitHub repositories, labels remote streams, and dims offline
       previewUnavailable: "",
       mergeMethod: null,
       agentConfigTrusted: null,
+      postAgentReviewsToGithub: false,
       excludedFiles: [],
       createdAt: 0,
     },

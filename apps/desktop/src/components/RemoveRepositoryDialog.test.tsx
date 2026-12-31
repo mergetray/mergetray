@@ -27,6 +27,7 @@ const REPO: Repository = {
   mergeMethod: null,
   previewUnavailable: "",
   agentConfigTrusted: null,
+  postAgentReviewsToGithub: false,
 };
 
 function makeRoutine(

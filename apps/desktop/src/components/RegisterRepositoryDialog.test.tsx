@@ -56,6 +56,7 @@ it("inspects initialPath immediately on mount and labels non-GitHub remotes accu
     mergeMethod: null,
     previewUnavailable: "",
     agentConfigTrusted: null,
+    postAgentReviewsToGithub: false,
   };
   const dispatch = vi.spyOn(backend, "dispatch").mockResolvedValue({
     type: "repository_registered",
@@ -217,6 +218,7 @@ it("routes inspectRepository and register_repository to a selected connected rem
     mergeMethod: null,
     previewUnavailable: "",
     agentConfigTrusted: null,
+    postAgentReviewsToGithub: false,
   };
   const dispatch = vi.spyOn(backend, "dispatch").mockResolvedValue({
     type: "repository_registered",
