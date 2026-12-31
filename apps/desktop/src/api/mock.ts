@@ -156,6 +156,7 @@ import { mockMetrics } from "./mockMetrics";
 import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw";
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
 import { setTask } from "../lib/markdownTasks";
+import { previewSetupProposal } from "../lib/previewSetupProposal";
 import { waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
@@ -5333,32 +5334,52 @@ function execute(action: Action, notify = true): ActionOutcome {
         });
         if (outcome.type !== "session_started") return outcome;
         previewSetups.set(repository.id, { sessionId: outcome.session.id, working: true });
-        // Plays the agent: it finds two servers and saves them.
+        // Plays the agent: it finds three servers and asks to save them.
         setTimeout(() => {
-          previewSetups.set(repository.id, { sessionId: outcome.session.id, working: false });
-          execute({
-            type: "save_preview_setup",
-            streamId: stream.id,
-            setup: {
-              kind: "servers",
-              servers: [
-                {
-                  name: "Web app",
-                  command: "pnpm install && pnpm dev:web",
-                  teardownCommand: "",
-                  url: "",
-                },
-                { name: "Docs", command: "pnpm dev:docs", teardownCommand: "", url: "" },
-                {
-                  name: "iOS app",
-                  command:
-                    'xcodebuild -scheme App -destination id="$UDID" -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID" build && xcrun simctl launch "$UDID" com.example.app && echo "MERGETRAY_PREVIEW_SIMULATOR=$UDID"',
-                  teardownCommand: 'xcrun simctl delete "MergeTray $MERGETRAY_STREAM_ID"',
-                  url: "",
-                },
-              ],
+          const m = mockSessions.find((item) => item.session.id === outcome.session.id);
+          if (!m) return;
+          const servers = [
+            {
+              name: "Web app",
+              command:
+                '([ -d node_modules ] || pnpm install) && PORT=$(python3 -c \'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()\') && echo "MERGETRAY_PREVIEW_URL=http://localhost:$PORT" && exec pnpm dev:web --port "$PORT"',
+              teardownCommand: "",
             },
+            { name: "Docs", command: "pnpm dev:docs", teardownCommand: "" },
+            {
+              name: "iOS app",
+              command:
+                'xcodebuild -scheme App -destination id="$UDID" -derivedDataPath "$HOME/Library/Developer/Xcode/DerivedData/MergeTray-$MERGETRAY_STREAM_ID" build && xcrun simctl launch "$UDID" com.example.app && echo "MERGETRAY_PREVIEW_SIMULATOR=$UDID"',
+              teardownCommand: 'xcrun simctl delete "MergeTray $MERGETRAY_STREAM_ID"',
+            },
+          ];
+          m.approvals.push({
+            id: crypto.randomUUID(),
+            sessionId: m.session.id,
+            turnId: m.session.currentTurnId ?? m.turns.at(-1)?.turnId ?? "turn",
+            kind: "workflow_change",
+            status: "pending",
+            decision: null,
+            request: {
+              itemId: "preview-setup",
+              command: servers.map((server) => `${server.name}:\n${server.command}`).join("\n\n"),
+              cwd: null,
+              reason: `Save ${String(servers.length)} preview servers for ${repositoryLabel(repository)}?`,
+              permissions: null,
+              configuration: {
+                repository: repositoryLabel(repository),
+                servers,
+                previousServers: [],
+              },
+              path: null,
+              copiedPath: null,
+              questions: [],
+            },
+            createdAt: Date.now(),
+            resolvedAt: null,
           });
+          m.session.state = "waiting_for_approval";
+          changed(m);
         }, 2500);
         return outcome;
       }
@@ -6076,6 +6097,30 @@ function execute(action: Action, notify = true): ActionOutcome {
         approval.resolvedAt = now;
         m.session.state = "working";
         changed(m);
+        const proposal = previewSetupProposal(approval.request.configuration);
+        if (approval.kind === "workflow_change" && proposal) {
+          for (const [id, setup] of previewSetups)
+            if (setup.sessionId === m.session.id)
+              previewSetups.set(id, { sessionId: m.session.id, working: false });
+          if (accepted)
+            execute({
+              type: "save_preview_setup",
+              streamId: m.session.streamId,
+              setup:
+                proposal.kind === "servers"
+                  ? {
+                      kind: "servers",
+                      servers: proposal.servers.map((server) => ({ ...server, url: "" })),
+                    }
+                  : { kind: "unavailable", reason: proposal.reason },
+            });
+          finishTurn(m, approval.turnId, accepted ? "Saved the servers." : "Not saved.");
+          return {
+            type: "session_updated",
+            stream: { ...findStream(m.session.streamId) },
+            session: { ...m.session },
+          };
+        }
         addItem(m, approval.turnId, {
           type: "command",
           command: approval.request.command ?? "",

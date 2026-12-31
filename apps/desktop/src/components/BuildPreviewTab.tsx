@@ -13,6 +13,7 @@ import {
   useStreamDeviceContext,
   useStreamPreviews,
 } from "../api/queries";
+import { previewSetupProposal } from "../lib/previewSetupProposal";
 import { rememberedAddressKey, selectedServer } from "../lib/servers";
 import type { ServerId } from "../bindings/ServerId";
 import type { ServerPreview } from "../bindings/ServerPreview";
@@ -40,7 +41,10 @@ import { SegmentedControl } from "./SegmentedControl";
 import { Spinner } from "./Spinner";
 import { TextInput } from "./TextInput";
 import { ExplodedModule } from "./ExplodedModule";
+import { Notice } from "./Notice";
 import { PendingApprovals } from "./SessionView";
+import { PreviewSetupDialog } from "./PreviewSetupDialog";
+import { usePanelVisible } from "../lib/panelVisibility";
 import { SimulatorPreview } from "./SimulatorPreview";
 
 interface BuildPreviewTabProps {
@@ -429,13 +433,52 @@ function LocalBuildPreviewTab({
 /** What the setup agent is waiting on, such as saving the servers it found. */
 function SetupApprovals({ sessionId }: { sessionId: SessionId }) {
   const detail = useSessionDetail(sessionId);
+  // The request closed without an answer; it waits behind a notice.
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  // Design stays mounted behind other tabs; the dialog waits until it's in front.
+  const visible = usePanelVisible();
   if (!detail.data) return null;
   const pending = detail.data.approvals.filter((approval) => approval.status === "pending");
+  // Saving servers gets its own dialog; anything else is answered in place.
+  const setup = pending
+    .map((approval) => ({
+      approval,
+      proposal: previewSetupProposal(approval.request.configuration),
+    }))
+    .find((entry) => entry.approval.kind === "workflow_change" && entry.proposal !== null);
+  const others = pending.filter((approval) => approval !== setup?.approval);
   // No empty box, so the tab's gap doesn't add space for nothing.
-  if (pending.length === 0) return null;
+  if (!setup?.proposal && others.length === 0) return null;
   return (
     <div className="preview-approvals">
-      <PendingApprovals session={detail.data.summary.session} approvals={pending} />
+      {setup?.proposal &&
+        (dismissed === setup.approval.id || !visible ? (
+          <Notice
+            size="compact"
+            action={{
+              label: "Review",
+              size: "compact",
+              onClick: () => {
+                setDismissed(null);
+              },
+            }}
+          >
+            {setup.proposal.kind === "unavailable"
+              ? "The setup agent is waiting for you to mark the preview unavailable."
+              : "The setup agent is waiting for you to save the servers it found."}
+          </Notice>
+        ) : (
+          <PreviewSetupDialog
+            approval={setup.approval}
+            proposal={setup.proposal}
+            onClose={() => {
+              setDismissed(setup.approval.id);
+            }}
+          />
+        ))}
+      {others.length > 0 && (
+        <PendingApprovals session={detail.data.summary.session} approvals={others} />
+      )}
     </div>
   );
 }

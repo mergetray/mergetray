@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. When it asks to save what it found, or has a question, answer it in **Design**. Choose **Show session** to follow setup. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
+Open **Design** in the stream and choose **Start**. The first time, an agent works out what the repository can run: each web page it serves, such as a web app and its docs, becomes a **server** with its own command. When it asks to save what it found, a dialog shows each server’s command; choose **Save servers** (or **Mark unavailable** if it found nothing to preview) or **Decline**. The dialog waits until Design is in front, and if you close it, **Review** in Design brings it back. Answer any other question from the agent in **Design** too. Choose **Show session** to follow setup. If it finds one server, it starts. With several, Design lists them with what each runs, and you choose **Start** on the one you want.
 
 :::note
 Web previews (`localhost`) and iOS Simulator previews aren’t available for streams hosted on another Mac yet. See [Remote access](/docs/integrations/remote-access/).

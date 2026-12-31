@@ -17706,6 +17706,71 @@ button.cc-quote:hover:not(:disabled) {
   padding: 12px;
 }
 
+/* The setup agent's proposed servers, in a dialog. */
+.preview-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.preview-setup-note {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.preview-setup-servers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preview-setup-block {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--diff-bg);
+}
+
+.preview-setup-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px 3px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.preview-setup-block .prose-code + .preview-setup-block-head {
+  border-top: 1px solid var(--border);
+}
+
+/* The whole command stays visible, wrapped, rather than scrolling sideways. */
+.preview-setup-block .prose-code {
+  max-height: 220px;
+  padding: 10px 12px;
+  overflow-y: auto;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.preview-setup-reason {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
 .server-table {
   table-layout: fixed;
 }
