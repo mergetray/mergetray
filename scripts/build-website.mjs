@@ -163,8 +163,8 @@ export async function buildWebsite({
       requireBuild,
     });
     if (selected) {
-      const { run, artifactName } = selected;
-      latest = { commit: run.head_sha, builtAt: run.updated_at };
+      const { run, artifactName, version, commit } = selected;
+      latest = { commit, builtAt: run.updated_at };
       if (artifactName) {
         const directory = await mkdtemp(join(tmpdir(), "mergetray-update-"));
         try {
@@ -193,18 +193,13 @@ export async function buildWebsite({
           }
           const previous = response.ok ? await response.json() : null;
           let notes = null;
-          if (previous && previous.version !== `0.3.${run.run_number}`) {
+          if (previous && previous.version !== version) {
             const base = previous.platforms["darwin-aarch64"].url.match(
               /^https:\/\/mergetray\.com\/updates\/([a-f0-9]{40})\//,
             )?.[1];
             if (!base)
               throw new Error("Previous update has no valid build commit.");
-            notes = await fetchReleaseNotes(
-              repository,
-              token,
-              base,
-              run.head_sha,
-            );
+            notes = await fetchReleaseNotes(repository, token, base, commit);
           }
           const releaseDates =
             previous && undatedVersions(previous.notes).length > 0
@@ -213,7 +208,7 @@ export async function buildWebsite({
           await publishUpdate(
             directory,
             fileURLToPath(new URL("updates/", output)),
-            run,
+            { version, commit, updated_at: run.updated_at },
             previous,
             notes,
             releaseDates,

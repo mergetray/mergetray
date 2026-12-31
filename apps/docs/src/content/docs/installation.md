@@ -34,11 +34,11 @@ Before it updates, MergeTray shows how many terminals and streams are running. U
 
 ### Try preview builds
 
-Previews are builds of MergeTray's main branch, made before the next release. They get fixes and features sooner, and break more often.
+Previews are builds of MergeTray's main branch, made before they are promoted to Stable. They get fixes and features sooner, and break more often.
 
-To get them, open Settings → General and set **Channel** to **Preview**. You still choose when to update.
+To get them, open Settings → General and set **Channel** to **Preview**. You still choose when to update, and a **Preview** tag appears next to the version at the bottom of the sidebar while you're on the Preview channel.
 
-You keep the same streams, settings, and worktrees. If you switch back to **Stable**, you stay on your current preview until the next release comes out.
+You keep the same streams, settings, and worktrees. If you switch back to **Stable**, you stay on your current preview until a newer release is promoted to Stable.
 
 ## Anonymous usage pings
 

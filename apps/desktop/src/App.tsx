@@ -4,6 +4,7 @@ import { isContentEditableTarget } from "./lib/keyboardTargets";
 import { ActionFeedback } from "./components/ActionFeedback";
 import { OpenEntity, type EntityOpeners } from "./components/EntityCard";
 import { AppUpdates } from "./components/AppUpdates";
+import { BuildStatus } from "./components/BuildStatus";
 import { overviewOrder, takeInbox, type InboxWalk } from "./lib/overview";
 import type { ReadSource } from "./bindings/ReadSource";
 import type { ReadinessTarget } from "./bindings/ReadinessTarget";
@@ -23,9 +24,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { apiErrorOf, backend } from "./api";
 import {
   resolveStreamDevice,
-  useAppUpdateStatus,
   useDeviceIdentity,
-  useDiagnostics,
   useDispatch,
   useInterfaceZoom,
   useRemoteConnections,
@@ -91,7 +90,6 @@ import {
   pushEntry,
   startHistory,
 } from "./lib/history";
-import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
 import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
@@ -901,11 +899,7 @@ export function App() {
             status={
               <div className="flex flex-col gap-2">
                 <AppUpdates compact />
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 truncate">
-                    <BuildStatus />
-                  </span>
-                </div>
+                <BuildStatus updateChannel={settings.data?.updateChannel ?? "stable"} />
               </div>
             }
             resizer={
@@ -1002,38 +996,5 @@ export function App() {
         )}
       </div>
     </OpenEntity>
-  );
-}
-
-/** Which app this is: the browser preview, a dev build, or an installed release. */
-function BuildStatus() {
-  const diagnostics = useDiagnostics();
-  const updateStatus = useAppUpdateStatus();
-  if (backend.kind === "mock") {
-    // The website's embedded demo shows the app as it looks installed.
-    if (WEBSITE_DEMO) return null;
-    return <span className="status-mock">Browser preview · mock data, nothing is saved</span>;
-  }
-  const build = diagnostics.data?.build;
-  if (!build) return null;
-  if (build.kind === "dev") {
-    return (
-      <span
-        className="status-build status-dev"
-        title="pnpm dev: restarts on every code change, with its own database and worktrees"
-      >
-        Dev build
-      </span>
-    );
-  }
-  return (
-    <span
-      className="status-build status-release"
-      title={`Installed app${build.commit === null ? "" : `, built from ${build.commit}`}`}
-    >
-      {updateStatus.data?.currentVersion
-        ? `Version ${updateStatus.data.currentVersion}`
-        : "Release"}
-    </span>
   );
 }

@@ -5,31 +5,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishUpdate, undatedVersions } from "./publish-update.mjs";
 
-test("publish a complete release at its commit URL; reject a mismatched or incomplete build", async () => {
+test("publish a complete promoted release at its commit URL; reject a mismatched or incomplete build", async () => {
   const root = await mkdtemp(join(tmpdir(), "mt-publish-"));
   const artifact = join(root, "artifact");
   const output = join(root, "site");
   await mkdir(artifact);
   await mkdir(output);
-  const run = {
-    run_number: 42,
-    head_sha: "a".repeat(40),
+  const target = {
+    version: "0.3.42",
+    commit: "a".repeat(40),
     updated_at: "2026-10-27T12:00:00Z",
   };
   try {
     await writeFile(
       join(artifact, "release.json"),
       JSON.stringify({
-        version: "0.3.42",
-        commit: run.head_sha,
+        version: target.version,
+        commit: target.commit,
         notes: "Fix a bug.",
       }),
     );
     await writeFile(join(artifact, "MergeTray.app.tar.gz.sig"), "signature");
-    await assert.rejects(publishUpdate(artifact, output, run));
+    await assert.rejects(publishUpdate(artifact, output, target));
     await assert.rejects(readFile(join(output, "latest.json")));
     await writeFile(join(artifact, "MergeTray.app.tar.gz"), "package");
-    await publishUpdate(artifact, output, run);
+    await publishUpdate(artifact, output, target);
     const manifest = JSON.parse(
       await readFile(join(output, "latest.json"), "utf8"),
     );
@@ -38,7 +38,7 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
     await publishUpdate(
       artifact,
       output,
-      run,
+      target,
       {
         ...manifest,
         version: "0.2.99",
@@ -54,35 +54,46 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
       history.notes,
       "## Version 0.3.42 · Oct 27, 2026\n\n- Changes since the previous build\n\n## Version 0.2.99 · Oct 20, 2026\n\n- Earlier 0.2 fix",
     );
-    await publishUpdate(artifact, output, run, history);
+    await publishUpdate(artifact, output, target, history);
     assert.equal(
       JSON.parse(await readFile(join(output, "latest.json"), "utf8")).notes,
       history.notes,
     );
     assert.deepEqual(manifest.platforms["darwin-aarch64"], {
       signature: "signature",
-      url: `https://mergetray.com/updates/${run.head_sha}/MergeTray.app.tar.gz`,
+      url: `https://mergetray.com/updates/${target.commit}/MergeTray.app.tar.gz`,
     });
     assert.equal(
       await readFile(
-        join(output, run.head_sha, "MergeTray.app.tar.gz"),
+        join(output, target.commit, "MergeTray.app.tar.gz"),
         "utf8",
       ),
       "package",
     );
+    // Rejects mismatched version or commit.
     await assert.rejects(
-      publishUpdate(artifact, output, { ...run, run_number: 43 }),
+      publishUpdate(artifact, output, { ...target, version: "0.3.43" }),
       /identity/,
     );
+    await assert.rejects(
+      publishUpdate(artifact, output, { ...target, commit: "b".repeat(40) }),
+      /identity/,
+    );
+    // Still supports legacy run shape during transition before the first promotion.
+    await publishUpdate(artifact, output, {
+      run_number: 42,
+      head_sha: target.commit,
+      updated_at: target.updated_at,
+    });
     await writeFile(
       join(artifact, "release.json"),
       JSON.stringify({
         version: "0.2.42",
-        commit: run.head_sha,
+        commit: target.commit,
         notes: "Old version line.",
       }),
     );
-    await assert.rejects(publishUpdate(artifact, output, run), /identity/);
+    await assert.rejects(publishUpdate(artifact, output, target), /identity/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -94,9 +105,9 @@ test("backfill release dates onto undated version headings without altering date
   const output = join(root, "site");
   await mkdir(artifact);
   await mkdir(output);
-  const run = {
-    run_number: 13,
-    head_sha: "b".repeat(40),
+  const target = {
+    version: "0.3.13",
+    commit: "b".repeat(40),
     updated_at: "2026-12-29T01:15:33Z",
   };
   try {
@@ -104,7 +115,7 @@ test("backfill release dates onto undated version headings without altering date
       join(artifact, "release.json"),
       JSON.stringify({
         version: "0.3.13",
-        commit: run.head_sha,
+        commit: target.commit,
         notes: "Fallback notes.",
       }),
     );
@@ -143,7 +154,7 @@ test("backfill release dates onto undated version headings without altering date
     await publishUpdate(
       artifact,
       output,
-      run,
+      target,
       {
         version: "0.3.13",
         pub_date: "2026-12-29T01:15:33Z",

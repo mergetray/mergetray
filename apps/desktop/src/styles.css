@@ -631,6 +631,25 @@
   background: var(--needs-you);
 }
 
+.status-build-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.status-preview-tag {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--needs-you-bg);
+  color: var(--needs-you);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+}
+
 /* A page's title and tabs, held at the top of the scrolling page. It reaches
    over the page's padding so content scrolls out of sight beneath it. */
 .sticky-head {
