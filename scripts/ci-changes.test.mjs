@@ -140,7 +140,8 @@ test("website, docs, scripts, and other workflows run the website lane", () => {
     "scripts/build-website.mjs",
     "scripts/workflows.test.mjs",
     ".github/workflows/website.yml",
-    ".github/workflows/build-macos.yml",
+    ".github/workflows/promote-release.yml",
+    ".github/workflows/preview-macos.yml",
     ".github/actions/build-macos-app/action.yml",
   ]) {
     assert.deepEqual(classifyChanges([file]), { ...none, website: true }, file);
