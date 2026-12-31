@@ -357,7 +357,7 @@ fn interrupting_ending_closing_or_cancelling_prevents_the_wakeup() {
                     )
                     .unwrap();
         }),
-        ("Cancelled", |w| {
+        ("wait was cancelled", |w| {
             let _cancelled =
                 w.h.dispatch(Action::CancelEventWatch {
                     session_id: w.coordinator,

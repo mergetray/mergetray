@@ -18,6 +18,9 @@ const ISSUE_PLANS: &str = "This is an Issue stream: it documents an issue or wri
 
 const KEEP_CONTEXT_CURRENT: &str = "Keep the context doc current with edit_context as scope, decisions, or the plan change; keep it short, not a log.";
 
+/// Not for workflow steps, which finish when their turn ends and so can't watch.
+const WATCH_DELEGATED_WORK: &str = "When you hand work to another session, stream, or workflow run, call watch_events on it and end your turn; MergeTray wakes you when something happens. Don't wait with repeated wait_for_events calls.";
+
 /// What a session was started for, which decides what the brief asks of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BriefKind {
@@ -82,13 +85,17 @@ pub(crate) fn build(
                 .to_owned(),
             );
             out.push(KEEP_CONTEXT_CURRENT.to_owned());
+            out.push(WATCH_DELEGATED_WORK.to_owned());
         }
         BriefKind::Build => out.push(KEEP_CONTEXT_CURRENT.to_owned()),
         // Plan's prompt says what to write; an Issue also hears how it hands off.
-        BriefKind::Planning if stream.kind == crate::domain::StreamKind::Issue => {
-            out.push(ISSUE_PLANS.to_owned());
+        BriefKind::Planning => {
+            if stream.kind == crate::domain::StreamKind::Issue {
+                out.push(ISSUE_PLANS.to_owned());
+            }
+            out.push(WATCH_DELEGATED_WORK.to_owned());
         }
-        BriefKind::Planning | BriefKind::Task => {}
+        BriefKind::Task => {}
     }
     if !intent.is_empty() {
         out.push(String::new());

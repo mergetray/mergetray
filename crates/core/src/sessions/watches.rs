@@ -440,7 +440,13 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let outcome = self.commit(id, |tx| {
             let session = store::require_session(tx, session_id)?;
-            if !cancel(tx, &session, "Cancelled.", Some(id), self.now())? {
+            if !cancel(
+                tx,
+                &session,
+                "The wait was cancelled.",
+                Some(id),
+                self.now(),
+            )? {
                 return Err(CoreError::invalid("This session isn't watching anything."));
             }
             Ok(ActionOutcome::SessionUpdated {

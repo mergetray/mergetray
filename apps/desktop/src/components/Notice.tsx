@@ -2,10 +2,10 @@ import { Disclosure, DisclosureButton, DisclosurePanel } from "@headlessui/react
 import type { ReactNode } from "react";
 
 import { Button, type ButtonProps } from "./Button";
-import { CheckIcon, CloseIcon, WarningIcon } from "./Icons";
+import { CheckIcon, ClockIcon, CloseIcon, WarningIcon } from "./Icons";
 import { IconButton } from "./IconButton";
 
-type NoticeTone = "success" | "warning" | "danger";
+type NoticeTone = "neutral" | "success" | "warning" | "danger";
 type NoticeSize = "compact" | "standard";
 
 interface NoticeProps {
@@ -19,18 +19,21 @@ interface NoticeProps {
 }
 
 const tones: Record<NoticeTone, string> = {
+  neutral: "border-[var(--border)] bg-[var(--surface-muted)]",
   success: "border-[var(--done)] bg-[var(--done-bg)]",
   warning: "border-[var(--border)] bg-[var(--warning-bg)]",
   danger: "border-transparent bg-[var(--danger-bg)]",
 };
 
 const iconColors: Record<NoticeTone, string> = {
+  neutral: "text-[var(--text-muted)]",
   success: "text-[var(--done)]",
   warning: "text-[var(--danger)]",
   danger: "text-[var(--danger)]",
 };
 
 const icons: Record<NoticeTone, ReactNode> = {
+  neutral: <ClockIcon />,
   success: <CheckIcon />,
   warning: <WarningIcon />,
   danger: <WarningIcon />,
