@@ -857,7 +857,15 @@ fn a_converted_sketch_opens_only_where_its_component_is() {
     let _made = d.edit(vec![frame("Card", 0, 0)]).unwrap();
     let _made = d.edit(vec![frame("Badge", 400, 0)]).unwrap();
     library(&d);
-    let _converted = convert(&d, "n1", Vec::new()).unwrap();
+    let converted = convert(&d, "n1", Vec::new()).unwrap();
+    let ActionOutcome::SessionStarted { session, .. } = converted else {
+        panic!("expected a session, got {converted:?}");
+    };
+    // Opening elsewhere waits for an agent working where the sketch is open,
+    // so let the design agent's turn end first.
+    wait_until("the design agent's turn to end", || {
+        !d.h.session(session.id).summary.session.state.is_active()
+    });
     // Another stream's worktree doesn't have the uncommitted component.
     let (other, other_root) = next_app(&d.h, &d.fixture, "Elsewhere");
     let open = || {

@@ -1924,3 +1924,120 @@ fn a_reply_with_nothing_to_push_is_offered_on_its_own() {
         "{readiness:?}"
     );
 }
+
+/// #296: the sidebar said "Post 12 replies" while the header, which sees the
+/// worktree, said otherwise. Both read the same cached git facts now.
+#[test]
+fn the_sidebar_and_header_agree_on_fixes_waiting_to_be_pushed() {
+    let h = harness();
+    let (stream, _number, _path, _fixture) =
+        stream_with_unpushed_fix(&h, "sidebar-agrees", &["fixed"]);
+    let _fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+    let header = h.detail(stream).summary.readiness;
+    assert_eq!(header.rule, RuleId::PrPushNeeded, "{header:#?}");
+    let sidebar = h
+        .core
+        .list_streams()
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.stream.id == stream)
+        .unwrap()
+        .readiness;
+    assert_eq!(
+        (sidebar.rule, &sidebar.next_action),
+        (header.rule, &header.next_action)
+    );
+}
+
+/// GitHub shouldn't hear a comment is fixed before it has the fix.
+#[test]
+fn posting_a_fixed_reply_waits_for_the_push() {
+    let h = harness();
+    let (stream, _number, _path, _fixture) =
+        stream_with_unpushed_fix(&h, "post-before-push", &["fixed"]);
+    let fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+
+    let error = h
+        .dispatch(Action::SyncReviewCommentsToGithub {
+            stream_id: stream,
+            comment_ids: vec![fixed],
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Push your fixes first. Update PR posts these replies after the push."
+    );
+    assert!(
+        !h.github
+            .review_reply_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(waiting_to_post(&h, stream, "fixed"));
+    let log = h.core.action_log(1).unwrap();
+    assert_eq!(
+        (log[0].kind.as_str(), log[0].status),
+        ("sync_review_comments_to_github", ActionStatus::Failed)
+    );
+
+    // Update PR pushes, then posts it.
+    let _updated = update_pr(&h, stream, vec![fixed]).unwrap();
+    assert!(!waiting_to_post(&h, stream, "fixed"));
+}
+
+/// The guard still holds while an agent is working in the worktree, which is
+/// when the fix is most likely to be unpushed.
+#[test]
+fn posting_a_fixed_reply_waits_for_the_push_while_an_agent_works() {
+    let h = harness();
+    let (stream, _number, _path, _fixture) =
+        stream_with_unpushed_fix(&h, "post-while-working", &["fixed"]);
+    let fixed = close_thread(&h, stream, "fixed", CommentStatus::Resolved, Some("Done."));
+    let (_working, _) = h.start_session(stream, "hang").unwrap();
+
+    let error = h
+        .dispatch(Action::SyncReviewCommentsToGithub {
+            stream_id: stream,
+            comment_ids: vec![fixed],
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Push your fixes first. Update PR posts these replies after the push."
+    );
+    assert!(
+        !h.github
+            .review_reply_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    assert!(waiting_to_post(&h, stream, "fixed"));
+}
+
+/// A won't-fix note or a question doesn't claim anything was fixed.
+#[test]
+fn replies_that_dont_say_fixed_post_before_the_push() {
+    let h = harness();
+    let (stream, _number, _path, _fixture) =
+        stream_with_unpushed_fix(&h, "post-wont-fix", &["declined", "question"]);
+    let declined = close_thread(
+        &h,
+        stream,
+        "declined",
+        CommentStatus::WontFix,
+        Some("Kept for old clients."),
+    );
+    let question = thread_comment(&h, stream, "question").id;
+    let _replied = h
+        .dispatch(Action::ReplyToReviewComment {
+            comment_id: question,
+            body: "Which case do you mean?".to_owned(),
+        })
+        .unwrap();
+    let _posted = h
+        .dispatch(Action::SyncReviewCommentsToGithub {
+            stream_id: stream,
+            comment_ids: vec![declined, question],
+        })
+        .unwrap();
+    assert!(!waiting_to_post(&h, stream, "declined"));
+    assert!(!waiting_to_post(&h, stream, "question"));
+}
