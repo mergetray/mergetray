@@ -27,6 +27,19 @@ export function parseAppZoom(value: string): number {
   return Number.isFinite(level) && level > 0 ? level : 1;
 }
 
+/** The title row's height at 100% zoom (the 46px in `--titlebar-height`). */
+export const BASE_TITLEBAR_HEIGHT = 46;
+
+/**
+ * How tall the title row is, in the page's pixels, at zoom `level`
+ * (`--titlebar-height` in styles.css). The macOS window buttons don't scale,
+ * so zoomed out the row keeps its size on screen and they stay centered in it.
+ * Zoomed in it grows with the page, so its controls still fit.
+ */
+export function titleBarHeight(level: number): number {
+  return Math.max(BASE_TITLEBAR_HEIGHT, BASE_TITLEBAR_HEIGHT / level);
+}
+
 /**
  * Listens in `view` (the main window, or an undocked panel's) for ⌘+ and
  * asks for the step. Returns a function that stops listening.
