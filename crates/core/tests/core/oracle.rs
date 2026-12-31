@@ -847,6 +847,11 @@ fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
         "Don't create a stream for it.",
         "Code changes, local git, and worktrees: delegate them to stream sessions",
         "Never edit a repository yourself.",
+        "To build, start work through the stream's workflow",
+        "`startWork: true`",
+        "start_stream_workflow",
+        "Use start_session only for questions, investigations, or streams with no workflow.",
+        "When a send_follow_up that edits files has finished, start the agent review (start_local_review).",
     ] {
         assert!(
             oracle.brief.contains(expected),
