@@ -108,6 +108,7 @@ import type { PullRequestSnapshot } from "../bindings/PullRequestSnapshot";
 import type { PullRequestTimelineItem } from "../bindings/PullRequestTimelineItem";
 import type { Readiness } from "../bindings/Readiness";
 import type { RuleId } from "../bindings/RuleId";
+import type { WaitingOn } from "../bindings/WaitingOn";
 import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
 import type { CallToAction } from "../bindings/CallToAction";
 import type { NextStep } from "../bindings/NextStep";
@@ -753,6 +754,33 @@ const mockRuns = (state: "passing" | "pending") =>
 /** The stream's pull request in any state, if it has one. */
 function streamPull(streamId: StreamId): PullRequest | undefined {
   return mockPulls.find((p) => p.streamId === streamId);
+}
+
+/** As in the core (`status::base_pull_request`): the newest pull request in
+ *  the same repository whose head is this one's base. */
+function basePullOf(pull: PullRequest): PullRequest | undefined {
+  return mockPulls
+    .filter(
+      (base) =>
+        base.id !== pull.id &&
+        base.repo.owner === pull.repo.owner &&
+        base.repo.name === pull.repo.name &&
+        base.snapshot.headBranch === pull.snapshot.baseBranch,
+    )
+    .reduce<PullRequest | undefined>(
+      (newest, base) => (newest === undefined || base.createdAt > newest.createdAt ? base : newest),
+      undefined,
+    );
+}
+
+/** As in the core (`PullRequestSnapshot::pushed_since_changes_requested`). */
+function pushedSinceChangesRequested(snapshot: PullRequestSnapshot): boolean {
+  return (
+    snapshot.headSha !== "" &&
+    snapshot.changesRequestedOn.length > 0 &&
+    snapshot.changesRequestedOn.length === snapshot.changesRequestedBy.length &&
+    snapshot.changesRequestedOn.every((commit) => commit !== snapshot.headSha)
+  );
 }
 
 /** The stream's open pull request, if it has one. */
@@ -2424,9 +2452,30 @@ function mockReadiness(stream: Stream): Readiness {
         "pr_changed_since_your_review",
       );
     }
-    return pr.snapshot.reviewRequestedFromViewer
-      ? make("needs_you", `Review #${pr.snapshot.number}`, target, "pr_review_requested_from_you")
-      : make("quiet", `#${pr.snapshot.number} doesn't need you`, target, "pr_not_yours");
+    if (pr.snapshot.reviewRequestedFromViewer)
+      return make(
+        "needs_you",
+        `Review #${pr.snapshot.number}`,
+        target,
+        "pr_review_requested_from_you",
+      );
+    // As in the core, once you've reviewed it, its author is next.
+    const by = pr.snapshot.author === null ? "" : ` (by ${pr.snapshot.author})`;
+    if (pr.snapshot.viewerReview === "changes_requested")
+      return make(
+        "waiting",
+        `Wait for changes on #${String(pr.snapshot.number)}${by}`,
+        target,
+        "pr_waiting_for_changes",
+      );
+    if (pr.snapshot.viewerReview === "approved")
+      return make(
+        "waiting",
+        `Wait for #${String(pr.snapshot.number)} to merge${by}`,
+        target,
+        "pr_you_approved",
+      );
+    return make("quiet", `#${pr.snapshot.number} doesn't need you`, target, "pr_not_yours");
   }
   const environment = environments.get(stream.id);
   if (
@@ -2448,7 +2497,18 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_push_needed",
     );
-  if (pr?.snapshot.changesRequestedBy.length || pr?.snapshot.reviewDecision === "changes_requested")
+  const changesRequested =
+    pr !== undefined &&
+    (pr.snapshot.changesRequestedBy.length > 0 ||
+      pr.snapshot.reviewDecision === "changes_requested");
+  // As in the core, once fixes are pushed and threads resolved, it's the
+  // reviewers' turn. (The core also counts a reply; the preview doesn't.)
+  const changesPushed =
+    pr !== undefined &&
+    changesRequested &&
+    pushedSinceChangesRequested(pr.snapshot) &&
+    pr.snapshot.unresolvedThreads === 0;
+  if (pr && changesRequested && !changesPushed)
     return make(
       "needs_you",
       `Address requested changes on #${String(pr.snapshot.number)}`,
@@ -2548,7 +2608,8 @@ function mockReadiness(stream: Stream): Readiness {
     pr.snapshot.mergeable === "mergeable" &&
     pr.snapshot.checks.state === "none" &&
     pr.snapshot.mergeState === "blocked" &&
-    pr.snapshot.reviewDecision !== "review_required"
+    pr.snapshot.reviewDecision !== "review_required" &&
+    !changesRequested
   )
     return make(
       "needs_you",
@@ -2562,8 +2623,25 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_checks_not_started",
     );
+  // As in the core, a stacked pull request waits for its base to merge.
+  const base = pr ? basePullOf(pr) : undefined;
+  const baseBlocks = base !== undefined && base.snapshot.state !== "merged";
+  const mergeableNow = pr !== undefined && canMerge(pr.snapshot) && !baseBlocks;
+  if (pr && mergeableNow && pr.snapshot.autoMerge)
+    return make(
+      "waiting",
+      `Wait for auto-merge of #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: true,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_auto_merge",
+    );
   // As in the core, a person still asked to review keeps it waiting.
-  if (pr?.snapshot.approvedBy.length && (pr.snapshot.autoMerge || !awaitingAPerson(pr.snapshot)))
+  if (pr?.snapshot.approvedBy.length && mergeableNow && !awaitingAPerson(pr.snapshot))
     return make(
       "needs_you",
       `Merge #${pr.snapshot.number}`,
@@ -2638,6 +2716,58 @@ function mockReadiness(stream: Stream): Readiness {
       },
       "pr_checks_pending",
     );
+  const prTarget = (pull: PullRequest, mergeable: boolean) =>
+    ({
+      kind: "pull_request",
+      number: pull.snapshot.number,
+      url: pull.snapshot.url,
+      canMerge: mergeable,
+      mergeQueueEnabled: pull.snapshot.mergeQueueEnabled,
+    }) as const;
+  if (pr && changesPushed) {
+    const { number, changesRequestedBy: by, botReviewers } = pr.snapshot;
+    const name = (login: string) => (botReviewers.includes(login) ? `${login} (agent)` : login);
+    const [first = "", second] = by;
+    const who =
+      by.length > 2
+        ? `${name(first)} and ${String(by.length - 1)} others`
+        : second === undefined
+          ? name(first)
+          : `${name(first)} and ${name(second)}`;
+    return make(
+      "waiting",
+      `Wait for ${who} to re-review #${String(number)}`,
+      prTarget(pr, false),
+      "pr_awaiting_re_review",
+    );
+  }
+  const approved = pr !== undefined && !changesRequested && pr.snapshot.approvedBy.length > 0;
+  // Asking for review comes first unless it's approved or needs none.
+  if (
+    pr?.snapshot.reviewRequestedFrom.length === 0 &&
+    (approved || canMerge(pr.snapshot)) &&
+    base !== undefined &&
+    baseBlocks
+  ) {
+    const closed = base.snapshot.state === "closed";
+    const baseNumber = String(base.snapshot.number);
+    return make(
+      closed ? "needs_you" : "waiting",
+      closed
+        ? `Resolve base PR #${baseNumber} closed without merge`
+        : `Wait for #${baseNumber} to merge`,
+      prTarget(pr, false),
+      "pr_base_not_merged",
+    );
+  }
+  // As in the core, approved but GitHub won't merge it yet (branch protection).
+  if (pr && approved && !mergeableNow && pr.snapshot.reviewRequestedFrom.length === 0)
+    return make(
+      "waiting",
+      `Wait for merge eligibility on #${String(pr.snapshot.number)}`,
+      prTarget(pr, false),
+      "pr_merge_blocked",
+    );
   if (pr) {
     const { number, reviewRequestedFrom: asked, reviewRequestedFromBots: bots } = pr.snapshot;
     const name = (login: string) => (bots.includes(login) ? `${login} (agent)` : login);
@@ -2708,7 +2838,12 @@ function mockReadiness(stream: Stream): Readiness {
     return make("quiet", "Add context or start a session", { kind: "intent" }, "no_intent");
   // An Issue whose build is under way waits on that build.
   if (isPlanning(stream.id) && openDeliveryOf(stream.id) !== null)
-    return make("waiting", "Waiting on its build", { kind: "nothing" }, "issue_building");
+    return make(
+      "waiting",
+      "Waiting on its build sub-stream",
+      { kind: "nothing" },
+      "issue_building",
+    );
   if (isPlanning(stream.id))
     return make("needs_you", planningLabel(stream), { kind: "sessions" }, "planning");
   if (sessionsHere.length === 0)
@@ -3202,6 +3337,32 @@ function mockStatus(stream: Stream): StreamStatus {
           ? [{ kind: "open_work" as const, streams: progress.work.total - progress.work.done }]
           : []),
       ];
+  // As in the core, a stacked pull request isn't ready while its base is open.
+  const base = pull ? basePullOf(pull) : undefined;
+  const baseBlocks = base !== undefined && base.snapshot.state !== "merged";
+  // As in the core, unread only makes a stream bold; it never places it.
+  const group: StreamStatus["group"] =
+    involvement === "team"
+      ? null
+      : done
+        ? "idle"
+        : sessions.some(
+              (m) =>
+                m.session.state === "waiting_for_approval" ||
+                m.session.state === "waiting_for_input",
+            ) ||
+            pendingActions.some(
+              (action) =>
+                action.rule === "approval_pending" || action.rule === "session_needs_input",
+            )
+          ? "needs_you"
+          : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
+            ? "working"
+            : pendingActions.some((action) => action.category === "needs_you")
+              ? "needs_you"
+              : own.category === "waiting"
+                ? "waiting"
+                : "idle";
   return {
     snooze,
     planning: isPlanning(stream.id),
@@ -3221,29 +3382,8 @@ function mockStatus(stream: Stream): StreamStatus {
       done && stream.closure !== null && stream.closure.closedAt > Date.now() - 7 * 86400000,
     involvement,
     involvementOverride,
-    // As in the core, unread only makes a stream bold; it never places it.
-    group:
-      involvement === "team"
-        ? null
-        : done
-          ? "idle"
-          : sessions.some(
-                (m) =>
-                  m.session.state === "waiting_for_approval" ||
-                  m.session.state === "waiting_for_input",
-              ) ||
-              pendingActions.some(
-                (action) =>
-                  action.rule === "approval_pending" || action.rule === "session_needs_input",
-              )
-            ? "needs_you"
-            : sessions.some((m) => m.session.state === "starting" || m.session.state === "working")
-              ? "working"
-              : pendingActions.some((action) => action.category === "needs_you")
-                ? "needs_you"
-                : own.category === "waiting"
-                  ? "waiting"
-                  : "idle",
+    group,
+    waitingOn: group === "waiting" ? mockWaitingOn(own.rule) : null,
     execution: sessions.map(({ session }) => ({
       sessionId: session.id,
       provider: session.provider,
@@ -3262,7 +3402,7 @@ function mockStatus(stream: Stream): StreamStatus {
           ? "closed_without_merge"
           : pr.isDraft
             ? "draft"
-            : canMerge(pr) && !awaitingAPerson(pr)
+            : canMerge(pr) && !awaitingAPerson(pr) && !baseBlocks
               ? "ready_to_merge"
               : "in_review"
       : sessions.some((m) => sessionSummary(m).changedFiles.length > 0)
@@ -3293,8 +3433,8 @@ function mockStatus(stream: Stream): StreamStatus {
             additions: pr.additions,
             deletions: pr.deletions,
             fetchedAt: pull.fetchedAt,
-            basePullRequest: null,
-            basePullRequestState: null,
+            basePullRequest: base?.snapshot.number ?? null,
+            basePullRequestState: base?.snapshot.state ?? null,
           }
         : null,
     descendants: {
@@ -8616,6 +8756,152 @@ function seedActivity(
       runs: runs(["passing", "passing", "pending", "failing", "passing"]),
     },
   });
+  seedWaiting(pull, runs, create, findStream(checkout).repositoryId);
+}
+
+/**
+ * At least one stream for every Waiting folder in the Inbox, each placed by
+ * the readiness rule that real state like it produces.
+ */
+function seedWaiting(
+  pull: (streamId: string, number: number, snapshot: Partial<PullRequestSnapshot>) => void,
+  runs: (states: ("passing" | "pending" | "failing")[]) => PullRequestSnapshot["checks"]["runs"],
+  create: (title: string, intent: string, parentId: string | null) => string,
+  repositoryId: string | null,
+) {
+  const passing = (): PullRequestSnapshot["checks"] => ({
+    state: "passing",
+    passed: 5,
+    failed: 0,
+    pending: 0,
+    failing: [],
+    runs: runs(["passing", "passing", "passing", "passing", "passing"]),
+  });
+  const approved = (): Partial<PullRequestSnapshot> => ({
+    reviewDecision: "approved",
+    approvedBy: ["ana"],
+    mergeState: "clean",
+    checks: passing(),
+  });
+  const twoHoursAgo = new Date(Date.now() - 2 * HOUR).toISOString();
+
+  // Waiting for review: a first review, and a re-review of pushed fixes.
+  pull(
+    create("Show instructor ratings", "Show each instructor's rating on their profile.", null),
+    104,
+    {
+      reviewRequestedFrom: ["ana"],
+      checks: passing(),
+    },
+  );
+  pull(
+    create("Fix double-booked lesson slots", "Stop two students booking the same slot.", null),
+    105,
+    {
+      reviewDecision: "changes_requested",
+      changesRequestedBy: ["bo"],
+      // Requested on an earlier head; the fixes are pushed since.
+      changesRequestedOn: ["4f1c2e9"],
+      changesRequestedAt: [twoHoursAgo],
+      checks: passing(),
+    },
+  );
+
+  // CI running: two pull requests with checks still going.
+  pull(create("Cache lesson search results", "Make repeat searches instant.", null), 106, {
+    checks: {
+      state: "pending",
+      passed: 2,
+      failed: 0,
+      pending: 3,
+      failing: [],
+      runs: runs(["passing", "passing", "pending", "pending", "pending"]),
+    },
+  });
+  pull(
+    create("Send booking reminders by SMS", "Text students the day before a lesson.", null),
+    107,
+    {
+      reviewRequestedFrom: ["bo"],
+      checks: {
+        state: "pending",
+        passed: 4,
+        failed: 0,
+        pending: 1,
+        failing: [],
+        runs: runs(["passing", "passing", "passing", "passing", "pending"]),
+      },
+    },
+  );
+
+  // Merging: "Update the receipt footer" (#103) is in the merge queue; this
+  // one merges on its own.
+  pull(create("Tidy the booking confirmation email", "", null), 108, {
+    ...approved(),
+    autoMerge: true,
+  });
+
+  // Waiting on the PR below: a stacked pull request whose base is still in review.
+  const api = create("Add a lesson calendar API", "Serve open slots for a calendar view.", null);
+  pull(api, 109, {
+    headBranch: "mergetray/lesson-calendar-api",
+    reviewRequestedFrom: ["ana"],
+    checks: passing(),
+  });
+  pull(create("Show the lesson calendar", "Pick a lesson from a month view.", null), 110, {
+    ...approved(),
+    baseBranch: "mergetray/lesson-calendar-api",
+  });
+
+  // Being built: an Issue whose BUILD stream is open.
+  const issue = execute({
+    type: "create_stream",
+    title: "Instructor payouts",
+    intent: "Pay instructors weekly for the lessons they taught, minus refunds.",
+    repositoryId,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (issue.type === "stream_created")
+    execute({
+      type: "start_delivery",
+      streamId: issue.stream.id,
+      provider: "codex",
+      model: null,
+      effort: null,
+    });
+
+  // Waiting on the author: teammates' pull requests you've reviewed.
+  if (repositoryId !== null) {
+    seedTheirPullRequest(repositoryId, 111, "Add waitlists to full lessons", "bo", false);
+    seedTheirPullRequest(repositoryId, 112, "Translate checkout into Spanish", "ana", false);
+  }
+  for (const pr of mockPulls) {
+    const { snapshot } = pr;
+    if (snapshot.number === 111) {
+      snapshot.viewerReview = "changes_requested";
+      snapshot.viewerReviewedCommit = snapshot.headSha;
+      snapshot.reviewDecision = "changes_requested";
+      snapshot.changesRequestedBy = ["demo"];
+      snapshot.changesRequestedOn = [snapshot.headSha];
+      snapshot.changesRequestedAt = [twoHoursAgo];
+    } else if (snapshot.number === 112) {
+      snapshot.viewerReview = "approved";
+      snapshot.viewerReviewedCommit = snapshot.headSha;
+      snapshot.reviewDecision = "approved";
+      snapshot.approvedBy = ["demo"];
+      snapshot.checks = passing();
+      snapshot.mergeState = "blocked";
+    }
+  }
+
+  // Blocked on GitHub: approved and green, but branch protection still blocks it.
+  pull(create("Require a phone number at signup", "", null), 113, {
+    ...approved(),
+    mergeState: "blocked",
+  });
 }
 
 /** A timeline item, with only what the caller says filled in. */
@@ -9889,4 +10175,22 @@ function isActiveSession(session: Session): boolean {
     state === "waiting_for_approval" ||
     state === "waiting_for_input"
   );
+}
+
+/** The core's `RuleId::waiting_on`, approximated for the preview. */
+const MOCK_WAITING_ON: Partial<Record<RuleId, WaitingOn>> = {
+  pr_awaiting_review: "review",
+  pr_awaiting_re_review: "review",
+  pr_checks_pending: "checks",
+  pr_merge_queued: "merge",
+  pr_auto_merge: "merge",
+  pr_base_not_merged: "base_pull_request",
+  issue_building: "sub_streams",
+  pr_waiting_for_changes: "author",
+  pr_you_approved: "author",
+  pr_merge_blocked: "github",
+};
+
+function mockWaitingOn(rule: RuleId): WaitingOn | null {
+  return MOCK_WAITING_ON[rule] ?? null;
 }

@@ -47,6 +47,27 @@ impl ReadinessCategory {
 }
 
 text_enum!(
+    /// What a Waiting stream waits on, for grouping Waiting streams. In the
+    /// order the inbox lists them.
+    WaitingOn {
+        /// Reviewers you asked, people or bots, to review or re-review.
+        Review => "review",
+        /// Checks running, or a push waiting for checks to start.
+        Checks => "checks",
+        /// In the merge queue, or set to auto-merge.
+        Merge => "merge",
+        /// A stacked pull request's base hasn't merged.
+        BasePullRequest => "base_pull_request",
+        /// An open sub-stream, like an Issue's build.
+        SubStreams => "sub_streams",
+        /// Someone else's pull request you reviewed: its author is next.
+        Author => "author",
+        /// GitHub hasn't caught up with a push or decided merge eligibility.
+        GitHub => "github",
+    }
+);
+
+text_enum!(
     /// The readiness rule that decided a stream's next action. Buttons
     /// (`calls_to_action`) and, later, automations key off these.
     RuleId {
@@ -180,6 +201,73 @@ text_enum!(
 );
 
 impl RuleId {
+    /// What the stream waits on when this rule puts it in Waiting. Every
+    /// rule is listed, so a new Waiting rule has to choose.
+    pub(crate) const fn waiting_on(self) -> Option<WaitingOn> {
+        match self {
+            Self::PrAwaitingReview | Self::PrAwaitingReReview => Some(WaitingOn::Review),
+            Self::PrChecksPending => Some(WaitingOn::Checks),
+            Self::PrMergeQueued | Self::PrAutoMerge => Some(WaitingOn::Merge),
+            Self::PrBaseNotMerged => Some(WaitingOn::BasePullRequest),
+            Self::IssueBuilding => Some(WaitingOn::SubStreams),
+            Self::PrWaitingForChanges | Self::PrYouApproved => Some(WaitingOn::Author),
+            Self::PrMergeBlocked => Some(WaitingOn::GitHub),
+            Self::AutomationFinding
+            | Self::WorkflowResult
+            | Self::AutomationUnresolved
+            | Self::Done
+            | Self::Snoozed
+            | Self::ApprovalPending
+            | Self::SessionNeedsInput
+            | Self::IssueCommentAwaitsYou
+            | Self::PrCommentAwaitsYou
+            | Self::WorktreeBroken
+            | Self::PrConflicts
+            | Self::PrChecksFailing
+            | Self::PrChangesRequested
+            | Self::PrReviewCommentsOpen
+            | Self::PrReviewSyncPending
+            | Self::PrDraft
+            | Self::PrPushNeeded
+            | Self::PrAgentReviewNeeded
+            | Self::PrChecksNotStarted
+            | Self::PrMergeQueueRejected
+            | Self::PrReadyToMerge
+            | Self::PrReviewNotRequested
+            | Self::PrReviewRequestedFromYou
+            | Self::PrChangedSinceYourReview
+            | Self::PrNotYours
+            | Self::SessionWorking
+            | Self::SessionFailed
+            | Self::AgentReviewFailed
+            | Self::SessionFinished
+            | Self::AgentReviewFinished
+            | Self::SessionReviewedChanges
+            | Self::SessionInterrupted
+            | Self::PrMerged
+            | Self::PrClosed
+            | Self::WorkflowWorking
+            | Self::WorkflowStopped
+            | Self::Planning
+            | Self::NoIntent
+            | Self::ReadyToBuild
+            | Self::NoSessions
+            | Self::Nothing
+            | Self::PrReadyToCreate
+            | Self::LocalReReviewAvailable
+            | Self::PrAgentReReviewNeeded
+            | Self::LocalChangesUncommitted
+            | Self::LocalReviewAvailable
+            | Self::LocalCommentsOpen
+            | Self::PrReviewAvailable
+            | Self::PrReReviewAvailable
+            | Self::PrBranchUpdateAvailable
+            | Self::LocalReadyToCommit
+            | Self::LocalReadyToMerge
+            | Self::UnreadUpdates => None,
+        }
+    }
+
     /// Lower values win within a category. Independent of rule evaluation order.
     pub(crate) const fn priority(self) -> u8 {
         match self {
@@ -213,7 +301,7 @@ impl RuleId {
             Self::PrChangedSinceYourReview => 24,
             Self::PrWaitingForChanges => 25,
             Self::PrYouApproved => 26,
-            // Waiting on its build: the build's own row shows its progress.
+            // Waiting on its build sub-stream: that row shows its progress.
             Self::PrNotYours | Self::IssueBuilding => 27,
             Self::SessionWorking => 28,
             Self::WorkflowWorking => 29,
@@ -3190,7 +3278,7 @@ fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
     if is_planning(facts) && facts.planning == Planning::Issue && facts.open_delivery.is_some() {
         out.push(result(
             ReadinessCategory::Waiting,
-            "Waiting on its build".to_owned(),
+            "Waiting on its build sub-stream".to_owned(),
             RuleId::IssueBuilding,
             ReadinessTarget::Nothing,
         ));
@@ -5252,13 +5340,14 @@ mod tests {
         f.open_delivery = Some(child);
         assert_eq!(next(&f), (R::IssueBuilding, labels(["*Open build"])));
         assert_eq!(evaluate(&f).category, ReadinessCategory::Waiting);
-        assert_eq!(evaluate(&f).next_action, "Waiting on its build");
+        assert_eq!(evaluate(&f).next_action, "Waiting on its build sub-stream");
         assert!(matches!(
             evaluate(&f).actions.first().map(|step| &step.action),
             Some(CallToAction::OpenStream { stream_id, .. }) if *stream_id == child
         ));
         let status = crate::status::project(&f, None);
         assert_eq!(status.group, Some(crate::status::InboxGroup::Waiting));
+        assert_eq!(status.waiting_on, Some(WaitingOn::SubStreams));
 
         // A real Needs you item on the Issue still wins over waiting.
         f.awaiting_comments = vec![AwaitingComment {
@@ -5526,6 +5615,115 @@ mod tests {
         assert_eq!(r.category, ReadinessCategory::Waiting);
         assert_eq!(r.rule, RuleId::PrAwaitingReview);
         assert_eq!(s.group, Some(InboxGroup::Waiting));
+    }
+
+    #[test]
+    fn a_waiting_stream_says_what_it_waits_on() {
+        let waiting_on = |pull: &PullRequestSnapshot, base: Option<(u32, PullRequestState)>| {
+            let mut f = facts();
+            // The agent has looked, so its review isn't what's next.
+            f.agent_review = Some(AgentReviewFact {
+                head_sha: "c1".to_owned(),
+                approved: false,
+            });
+            f.pull_requests = vec![pull];
+            f.base_pull_request = base;
+            let status = crate::status::project(&f, None);
+            (evaluate(&f).rule, status.waiting_on)
+        };
+
+        let mut pull = pr(40);
+        pull.checks.state = ChecksState::Pending;
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrChecksPending, Some(WaitingOn::Checks))
+        );
+
+        let mut pull = pr(40);
+        pull.review_requested_from.push("ana".to_owned());
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrAwaitingReview, Some(WaitingOn::Review))
+        );
+
+        let mut pull = pr(40);
+        pull.in_merge_queue = true;
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrMergeQueued, Some(WaitingOn::Merge))
+        );
+
+        let mut pull = pr(40);
+        pull.approved_by.push("ana".to_owned());
+        pull.review_decision = Some(ReviewDecision::Approved);
+        pull.auto_merge = true;
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrAutoMerge, Some(WaitingOn::Merge))
+        );
+
+        let mut pull = pr(40);
+        pull.approved_by.push("ana".to_owned());
+        pull.review_decision = Some(ReviewDecision::Approved);
+        assert_eq!(
+            waiting_on(&pull, Some((39, PullRequestState::Open))),
+            (RuleId::PrBaseNotMerged, Some(WaitingOn::BasePullRequest))
+        );
+
+        let mut pull = pr(40);
+        pull.approved_by.push("ana".to_owned());
+        pull.review_decision = Some(ReviewDecision::Approved);
+        pull.mergeable = Mergeability::Unknown;
+        pull.merge_state = "unknown".to_owned();
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrMergeBlocked, Some(WaitingOn::GitHub))
+        );
+
+        let mut pull = pr(40);
+        pull.viewer_is_author = false;
+        pull.author = Some("ana".to_owned());
+        pull.viewer_review = Some(ReviewState::ChangesRequested);
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrWaitingForChanges, Some(WaitingOn::Author))
+        );
+        pull.viewer_review = Some(ReviewState::Approved);
+        assert_eq!(
+            waiting_on(&pull, None),
+            (RuleId::PrYouApproved, Some(WaitingOn::Author))
+        );
+
+        // Anything not waiting has nothing to wait on.
+        let mut pull = pr(40);
+        pull.checks.state = ChecksState::Failing;
+        assert_eq!(waiting_on(&pull, None), (RuleId::PrChecksFailing, None));
+    }
+
+    #[test]
+    fn every_waiting_rule_names_what_it_waits_on() {
+        // Waiting rules map to a sub-category; the others map to none.
+        for rule in [
+            RuleId::IssueBuilding,
+            RuleId::PrChecksPending,
+            RuleId::PrAwaitingReview,
+            RuleId::PrAwaitingReReview,
+            RuleId::PrMergeQueued,
+            RuleId::PrAutoMerge,
+            RuleId::PrBaseNotMerged,
+            RuleId::PrMergeBlocked,
+            RuleId::PrWaitingForChanges,
+            RuleId::PrYouApproved,
+        ] {
+            assert!(rule.waiting_on().is_some(), "{rule:?}");
+        }
+        for rule in [
+            RuleId::PrReadyToMerge,
+            RuleId::SessionWorking,
+            RuleId::Planning,
+        ] {
+            assert_eq!(rule.waiting_on(), None, "{rule:?}");
+        }
     }
 
     #[test]

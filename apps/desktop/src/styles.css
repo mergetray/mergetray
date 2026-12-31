@@ -1217,6 +1217,12 @@
   color: var(--text);
 }
 
+/* Waiting's folders sit one tree level in, under the group's name. */
+.stream-subgroup-header {
+  min-height: 28px;
+  padding-left: 26px;
+}
+
 /* A 16px box, like the nav icons, around a 13px chevron. */
 .stream-group-header .stream-group-chevron {
   width: 16px;
@@ -7930,6 +7936,44 @@ button.action-summary:hover .action-chevron {
   padding-left: var(--overview-cell-start);
 }
 .overview-table tr:last-child td {
+  border-bottom: 0;
+}
+/* Waiting splits by what it waits on: Waiting for review, CI running, and so
+   on. One full-width heading row per tbody; the whole row is the button that
+   folds the section. Its text takes .detail-section-title, the group header's
+   type, and lines up with the titles below, the chevron in the marker column. */
+.overview-table .overview-subsection th {
+  width: auto;
+  padding: 0;
+  border-bottom: 1px solid var(--border);
+}
+.overview-subsection-toggle {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 100%;
+  padding: 12px 14px 10px calc(var(--overview-cell-start) - 3px);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+/* A 16px box around a 13px chevron, like the sidebar's groups. */
+.overview-subsection-toggle .stream-group-chevron {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 1.5px;
+  color: var(--text-muted);
+}
+/* One line closes each section, like the rule between rows; the last
+   section ends at the card's own edge, folded or not. */
+.overview-table tbody:not(:last-child) tr:last-child td {
+  border-bottom: 1px solid var(--border);
+}
+.overview-table tbody:last-child tr.overview-subsection:last-child th {
   border-bottom: 0;
 }
 .overview-updated {

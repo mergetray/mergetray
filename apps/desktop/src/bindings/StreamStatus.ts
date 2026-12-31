@@ -11,6 +11,7 @@ import type { ReadSource } from "./ReadSource";
 import type { SessionActivity } from "./SessionActivity";
 import type { SessionId } from "./SessionId";
 import type { SnoozeStatus } from "./SnoozeStatus";
+import type { WaitingOn } from "./WaitingOn";
 
 export type StreamStatus = { lifecycle: LifecycleStatus, 
 /**
@@ -25,6 +26,10 @@ completion: Array<CompletionBlocker>, involvement: Involvement, involvementOverr
  * Inbox placement applies only to Yours; Team has no Inbox group.
  */
 group: InboxGroup | null, 
+/**
+ * What it waits on, when its group is Waiting.
+ */
+waitingOn: WaitingOn | null, 
 /**
  * Still being planned: it's in Planning until someone builds it or a
  * pull request is attached. Otherwise it's delivery work.

@@ -65,6 +65,7 @@ export function stream(
       involvement: "yours",
       involvementOverride: null,
       group: "idle",
+      waitingOn: null,
       planning: options.planning ?? false,
       snooze: { effective: null, own: null, inherited: [] },
       execution: [],
