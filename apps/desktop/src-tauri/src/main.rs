@@ -12,6 +12,7 @@ mod commands;
 mod hearing;
 mod linear_handoff;
 mod links;
+mod logging;
 mod notifications;
 mod panel_window;
 mod preview_canvas;
@@ -219,9 +220,8 @@ fn log_filter(rust_log: Option<&str>, debug: bool) -> tracing_subscriber::EnvFil
 /// Process-wide setup: logging, then limits every tool inherits.
 fn init_process() {
     let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter(rust_log.as_deref(), cfg!(debug_assertions)))
-        .init();
+    let debug = cfg!(debug_assertions);
+    logging::init(log_filter(rust_log.as_deref(), debug), debug);
     // Before any tool starts, so Codex and the rest inherit it.
     mergetray_core::tools::limits::raise_open_file_limit();
 }
@@ -495,6 +495,10 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::cancel_voice,
             commands::voice_sample,
             commands::open_microphone_settings,
+            commands::notification_status,
+            commands::request_notification_permission,
+            commands::send_test_notification,
+            commands::open_notification_settings,
             commands::list_models,
             commands::prompt_commands,
             commands::search_prompt_files,

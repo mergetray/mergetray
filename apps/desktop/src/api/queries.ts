@@ -553,7 +553,40 @@ export const queryKeys = {
   triggers: ["triggers"] as const,
   deliveries: (id: TriggerId) => ["deliveries", id] as const,
   voiceStatus: ["voice-status"] as const,
+  notificationStatus: ["notification-status"] as const,
 };
+
+/** Whether macOS lets MergeTray notify. Rechecked on focus, so it updates after System Settings. */
+export const useNotificationStatus = () =>
+  useQuery({
+    queryKey: queryKeys.notificationStatus,
+    queryFn: () => backend.notificationStatus(),
+    refetchOnWindowFocus: "always",
+  });
+
+export function useRequestNotificationPermission() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => backend.requestNotificationPermission(),
+    onSuccess: (status) => {
+      client.setQueryData(queryKeys.notificationStatus, status);
+    },
+  });
+}
+
+export function useSendTestNotification() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => backend.sendTestNotification(),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.notificationStatus });
+    },
+  });
+}
+
+export function useOpenNotificationSettings() {
+  return useMutation({ mutationFn: () => backend.openNotificationSettings() });
+}
 
 /** Whether Dingus's voice is set up: a key saved, and his voice. Never the key itself. */
 export function useVoiceStatus(enabled = true) {

@@ -27,4 +27,12 @@ Skins run in a sandbox with no network, files, or access to MergeTray. If a skin
 
 Under **Notifications**, turn on **Show notifications** for a macOS alert when a stream starts to need you. Unread output alone doesn't alert you; it only makes the stream bold. Select **Play a sound** if you also want a chime. Leave **Notify while MergeTray is focused** off if you only want alerts while working elsewhere.
 
-If you expected a banner, check whether the stream newly entered **Needs you** and whether MergeTray was focused at the time. To find streams already waiting for you, press **⌘J**. [Readiness, attention, and snoozing](/docs/streams/readiness-attention-and-snoozing/)
+The first time notifications are on, macOS asks whether MergeTray may send them. Select **Allow**.
+
+## When notifications don't show up
+
+Under **Notifications**, MergeTray says when macOS won't show its alerts: permission was never given or was turned off, banners are set to **None**, sounds are off, or the last notification failed. Select **Open System Settings** to fix it on MergeTray's page in **System Settings → Notifications**, then come back. Select **Send a test notification** to check right away.
+
+If the test says it was sent but no banner appeared, check whether a Focus mode is on. Failures are also written to `~/Library/Logs/MergeTray/MergeTray.log`.
+
+If you expected a banner for a stream, check whether it newly entered **Needs you** and whether MergeTray was focused at the time. To find streams already waiting for you, press **⌘J**. [Readiness, attention, and snoozing](/docs/streams/readiness-attention-and-snoozing/)

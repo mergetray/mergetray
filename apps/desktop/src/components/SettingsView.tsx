@@ -10,6 +10,7 @@ import {
   useAssistantName,
   useDispatch,
   useLaunchTelemetryStatus,
+  useRequestNotificationPermission,
   useSettings,
 } from "../api/queries";
 import type { LaunchTelemetryState } from "../api/backend";
@@ -20,6 +21,7 @@ import type { ColorVision } from "../bindings/ColorVision";
 import type { ThemeMode } from "../bindings/ThemeMode";
 import type { UpdateChannel } from "../bindings/UpdateChannel";
 import { ErrorNotice } from "./ErrorNotice";
+import { NotificationHealth } from "./NotificationHealth";
 import { Field } from "./Field";
 import { DingusSettings } from "./DingusSettings";
 import { RadioGroup } from "./RadioGroup";
@@ -213,6 +215,7 @@ function GeneralSettings() {
   const name = useAssistantName();
   const query = useSettings();
   const save = useDispatch();
+  const askPermission = useRequestNotificationPermission();
   const settings = query.data;
   const busy = save.isPending;
 
@@ -315,6 +318,11 @@ function GeneralSettings() {
                 checked={settings.notificationsEnabled}
                 onChange={(notificationsEnabled) => {
                   change({ ...settings, notificationsEnabled });
+                  // Ask macOS now, so the first real banner isn't refused.
+                  // It only prompts if MergeTray hasn't asked before.
+                  if (notificationsEnabled) {
+                    askPermission.mutate();
+                  }
                 }}
                 label="Show notifications"
                 disabled={busy}
@@ -336,6 +344,7 @@ function GeneralSettings() {
                 label="Notify while MergeTray is focused"
               />
             </fieldset>
+            <NotificationHealth soundWanted={settings.notificationSound} />
           </SettingsGroup>
           <SettingsGroup id="privacy-heading" title="Privacy" description="What MergeTray shares.">
             <PrivacySettings settings={settings} busy={busy} onChange={change} />

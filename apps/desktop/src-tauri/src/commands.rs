@@ -22,6 +22,7 @@ use mergetray_core::ids::{
     WorkflowId,
 };
 use mergetray_core::metrics::{Metrics, MetricsQuery};
+use mergetray_core::notifications::NotificationStatus;
 use mergetray_core::previews::StreamPreviews;
 use mergetray_core::pulls::{MergeMethods, PullRequest, PullRequestDraft};
 use mergetray_core::queries::{
@@ -1197,6 +1198,43 @@ pub(crate) async fn open_microphone_settings(app: AppHandle) -> Result<(), ApiEr
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
             None::<&str>,
         )
+        .map_err(|error| ApiError::internal(format!("Couldn't open System Settings: {error}")))
+}
+
+/// Whether macOS lets MergeTray notify, and the last failure. This Mac only.
+#[tauri::command]
+pub(crate) async fn notification_status() -> NotificationStatus {
+    crate::notifications::status().await
+}
+
+/// Asks macOS for permission to notify, if it hasn't been asked.
+#[tauri::command]
+pub(crate) async fn request_notification_permission() -> NotificationStatus {
+    crate::notifications::ask_if_unasked().await
+}
+
+/// Posts a test notification, with a sound if that setting is on.
+#[tauri::command]
+pub(crate) async fn send_test_notification(
+    app: AppHandle,
+    core: State<'_, SharedCore>,
+) -> Result<(), ApiError> {
+    let settings = blocking(&core, Core::settings).await?;
+    crate::notifications::send_test(&app, settings.notification_sound)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// Opens MergeTray's page in System Settings → Notifications.
+#[tauri::command]
+pub(crate) async fn open_notification_settings(app: AppHandle) -> Result<(), ApiError> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = format!(
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={}",
+        app.config().identifier
+    );
+    app.opener()
+        .open_url(url, None::<&str>)
         .map_err(|error| ApiError::internal(format!("Couldn't open System Settings: {error}")))
 }
 

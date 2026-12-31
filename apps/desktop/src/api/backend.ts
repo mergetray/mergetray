@@ -43,6 +43,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { HearingEvent } from "../bindings/HearingEvent";
 import type { VoiceEvent } from "../bindings/VoiceEvent";
 import type { VoiceStatus } from "../bindings/VoiceStatus";
+import type { NotificationStatus } from "../bindings/NotificationStatus";
 import type { Settings } from "../bindings/Settings";
 import type { DingusPrompt } from "../bindings/DingusPrompt";
 import type { DingusSkinDraft } from "../bindings/DingusSkinDraft";
@@ -320,6 +321,14 @@ export interface Backend {
   voiceSample(voice: string, onEvent: (event: VoiceEvent) => void): Promise<void>;
   /** Opens System Settings at Privacy → Microphone. */
   openMicrophoneSettings(): Promise<void>;
+  /** Whether macOS lets MergeTray notify, and the last failure. This Mac only. */
+  notificationStatus(): Promise<NotificationStatus>;
+  /** Asks macOS for permission to notify, if it hasn't been asked. */
+  requestNotificationPermission(): Promise<NotificationStatus>;
+  /** Posts a test notification now. Rejects with macOS's reason when it can't. */
+  sendTestNotification(): Promise<void>;
+  /** Opens MergeTray's page in System Settings → Notifications. */
+  openNotificationSettings(): Promise<void>;
   /** Says which stream is on screen so its pull requests are polled most often. */
   focusStream(streamId: StreamId | null, deviceId?: DeviceId): Promise<void>;
   /** Models an agent offers. Starts Codex if needed. */
