@@ -280,6 +280,8 @@ export function eventLabel(payload: EventPayload): string {
           : "Marked a code comment won't fix";
     case "changes_committed":
       return `Committed ${String(payload.files)} file${payload.files === 1 ? "" : "s"}: ${payload.title}`;
+    case "merged_locally":
+      return `Merged ${payload.branch} into ${payload.into}`;
     case "environment_pulled":
       return "Environment pulled";
     case "joined_stack":

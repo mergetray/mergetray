@@ -226,6 +226,8 @@ function StreamViewContent({
   const [focusComment, setFocusComment] = useState<{ id: string } | null>(null);
   const [creatingPr, setCreatingPr] = useState(false);
   const [committing, setCommitting] = useState(false);
+  // The main branch Commit and merge merges into, while its dialog is open.
+  const [mergingInto, setMergingInto] = useState<string | null>(null);
   const [updatingPr, setUpdatingPr] = useState(false);
   const sessionDestination =
     destination &&
@@ -857,6 +859,9 @@ function StreamViewContent({
     onCommit: () => {
       setCommitting(true);
     },
+    onCommitAndMerge: (into: string) => {
+      setMergingInto(into);
+    },
     onCreatePullRequest: () => {
       setCreatingPr(true);
     },
@@ -1095,6 +1100,17 @@ function StreamViewContent({
           staged={false}
           onClose={() => {
             setCommitting(false);
+          }}
+        />
+      )}
+      {mergingInto !== null && (
+        <CommitDialog
+          key={`commit-and-merge:${streamId}`}
+          detail={data}
+          staged={false}
+          mergeInto={mergingInto}
+          onClose={() => {
+            setMergingInto(null);
           }}
         />
       )}

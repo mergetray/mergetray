@@ -1869,6 +1869,7 @@ it("demotes right-pane primary actions when a visible approval card already owns
           primary: true,
           unavailable: null,
           provider: null,
+          caution: null,
         },
       ],
     },

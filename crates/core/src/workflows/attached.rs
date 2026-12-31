@@ -568,6 +568,7 @@ pub(crate) fn activity(
             (StreamRunState::NeedsYou, None) if run.is_manual_build() => RunActivity::ManualBuild {
                 run_id: run.id,
                 visit: run.visit,
+                review: next_review(&run),
             },
             _ => continue,
         };
@@ -583,7 +584,72 @@ pub(crate) enum RunActivity {
     /// Stopped for this reason, and needs a person.
     Stopped(String),
     /// A manual session moved this run into Build; the person says when it's ready.
-    ManualBuild { run_id: StreamRunId, visit: u32 },
+    ManualBuild {
+        run_id: StreamRunId,
+        visit: u32,
+        /// The agent review that comes next, if one does.
+        review: Option<NextReview>,
+    },
+}
+
+/// The agent review step that follows Build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NextReview {
+    /// It starts on its own once the run gets there.
+    pub automatic: bool,
+    /// Its own agent, if it names one.
+    pub provider: Option<SessionProvider>,
+}
+
+/// The agent review the run goes to next from where it is, if it does.
+pub(crate) fn next_review(run: &StreamRun) -> Option<NextReview> {
+    let next = run.target("next")?;
+    let node = run.definition.nodes.iter().find(|node| node.id == next)?;
+    let NodeBody::AgentTask {
+        purpose: Some(AgentTaskKind::LocalReview),
+        provider,
+        ..
+    } = &node.body
+    else {
+        return None;
+    };
+    Some(NextReview {
+        automatic: place(&run.definition, &next).is_some_and(|place| place.automatic),
+        provider: *provider,
+    })
+}
+
+/// How a person moves on from a Build they did in a session. Without a GitHub
+/// remote, it's named for the agent review that follows, and starts it.
+pub(crate) fn ready_for_review(
+    (run_id, visit): (StreamRunId, u32),
+    review: Option<NextReview>,
+    local_only: bool,
+    default_agent: SessionProvider,
+) -> (String, Action) {
+    let review = review.filter(|_| local_only);
+    let agent = review
+        .filter(|review| !review.automatic)
+        .map(|review| StepAgent {
+            provider: review.provider.unwrap_or(default_agent),
+            ..StepAgent::default()
+        });
+    let name = if review.is_some() {
+        "Agent review"
+    } else {
+        "Ready for review"
+    };
+    (
+        name.to_owned(),
+        Action::ContinueStreamRun {
+            run_id,
+            visit,
+            choice: StreamRunChoice::Follow {
+                port: "next".to_owned(),
+                agent,
+            },
+        },
+    )
 }
 
 /// Outcome of advancing an attached workflow from a completed build classification.
@@ -970,6 +1036,9 @@ fn attach_stage(previous: Option<&StreamRun>, tracking: Tracking) -> WorkflowSta
         None => tracking.stage,
     }
     .unwrap_or(WorkflowStage::Planning);
+    if tracking.merged_locally {
+        return WorkflowStage::Done;
+    }
     // Done without a pull request means it was never built (the old Findings
     // only), so it's planned again rather than starting at "Merged".
     if stage == WorkflowStage::Done && tracking.pull.is_none() {
@@ -1545,7 +1614,14 @@ fn apply_advance_destination(
             run.enter(&node);
         }
         Destination::Finish => {
-            run.merged(now);
+            run.merged(
+                if tracking.merged_locally {
+                    "It was merged into the main branch."
+                } else {
+                    "The pull request merged."
+                },
+                now,
+            );
             resolve_stream = ends_resolving(run);
             stopped = session;
         }
@@ -1559,6 +1635,7 @@ fn apply_advance_destination(
             stopped = session;
         }
         Destination::Reopened => run.reopened()?,
+        Destination::ReturnToBuild => run.return_to_build(now),
         Destination::TimedOut(minutes) => {
             run.time_out(minutes, now);
             stopped = session;
@@ -1674,7 +1751,34 @@ impl Core {
             detailed: None,
             decision: None,
             pull,
+            merged_locally: self.current_local_merge(run.stream_id)?.is_some(),
+            reworked: pull.is_none() && self.reworked_since_review(run)?,
         })
+    }
+
+    /// Without a GitHub remote, whether the code changed after the run's last
+    /// agent review: new commits or edits, from any session or by hand. Only
+    /// looked at where it would move the run.
+    fn reworked_since_review(&self, run: &StreamRun) -> Result<bool, CoreError> {
+        if !run.may_need_rework() {
+            return Ok(false);
+        }
+        let local = {
+            let conn = self.lock()?;
+            let stream = db::require_stream(&conn, run.stream_id)?;
+            match stream.repository_id {
+                Some(id) => db::load_repository(&conn, id)?.is_some_and(|repo| repo.repo.is_none()),
+                None => false,
+            }
+        };
+        if !local {
+            return Ok(false);
+        }
+        Ok(self
+            .local_change_probe(run.stream_id, false)
+            .ok()
+            .and_then(|probe| probe.facts)
+            .is_some_and(|code| code.review == crate::readiness::LocalReviewState::Outdated))
     }
 
     pub(crate) fn approve_workflow(
@@ -2368,11 +2472,11 @@ impl Core {
             NodeBody::Check { .. } => return self.run_check(id, run, node, pull),
             NodeBody::DirectAction { action } => {
                 let action = match action {
-                    super::DirectActionKind::MarkStreamDone => done(),
-                    super::DirectActionKind::RetireWorktree => Action::RetireEnvironment {
+                    super::DirectActionKind::MarkStreamDone => Some(done()),
+                    super::DirectActionKind::RetireWorktree => Some(Action::RetireEnvironment {
                         stream_id: run.stream_id,
                         force: false,
-                    },
+                    }),
                     super::DirectActionKind::CommentOnPullRequest
                     | super::DirectActionKind::RequestReview => {
                         return Err(CoreError::invalid(
@@ -2380,7 +2484,9 @@ impl Core {
                         ));
                     }
                 };
-                let _outcome = self.dispatch(Actor::Automation, action)?;
+                if let Some(action) = action {
+                    let _outcome = self.dispatch(Actor::Automation, action)?;
+                }
             }
             NodeBody::End { resolve_stream, .. } => {
                 if *resolve_stream {

@@ -295,6 +295,8 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
     },
     onCreatePullRequest: navigation.onCreatePullRequest,
     onUpdatePullRequest: navigation.onUpdatePullRequest,
+    onCommit: navigation.onCommit,
+    onCommitAndMerge: navigation.onCommitAndMerge,
     onOpenSession: navigation.onSessionStarted,
     onOpenStream: navigation.onSelectStream,
   };

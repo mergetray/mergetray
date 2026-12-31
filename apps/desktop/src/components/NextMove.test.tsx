@@ -135,6 +135,7 @@ it("dispatches core agent actions verbatim in NextMove without overriding provid
         onSessionStarted={() => undefined}
         onWorkflowStarted={() => undefined}
         onCommit={() => undefined}
+        onCommitAndMerge={() => undefined}
         onCreatePullRequest={() => undefined}
         onUpdatePullRequest={() => undefined}
         onMarkDone={() => undefined}
@@ -241,6 +242,7 @@ function renderStartingWorkflow(readiness: Readiness) {
         onSessionStarted={() => undefined}
         onWorkflowStarted={onWorkflowStarted}
         onCommit={() => undefined}
+        onCommitAndMerge={() => undefined}
         onCreatePullRequest={() => undefined}
         onUpdatePullRequest={() => undefined}
         onMarkDone={() => undefined}
@@ -339,6 +341,7 @@ it("offers a planned Issue Build it now, and opens the delivery stream", async (
         onSessionStarted={(id) => startedHere.push(id)}
         onWorkflowStarted={() => undefined}
         onCommit={() => undefined}
+        onCommitAndMerge={() => undefined}
         onCreatePullRequest={() => undefined}
         onUpdatePullRequest={() => undefined}
         onMarkDone={() => undefined}

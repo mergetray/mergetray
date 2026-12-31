@@ -988,6 +988,17 @@ impl Core {
                     self.commit_changes(id, stream_id, &paths, &title, &body)
                 }
             }
+            Action::MergeIntoBase { stream_id } => self.merge_into_base(id, stream_id),
+            Action::CommitAndMergeIntoBase {
+                stream_id,
+                paths,
+                title,
+                body,
+            } => self.commit_and_merge_into_base(
+                id,
+                stream_id,
+                &crate::local_merge::LocalCommit { paths, title, body },
+            ),
             Action::ClearReviewComments { stream_id } => self.clear_review_comments(id, stream_id),
             Action::SyncReviewCommentsToGithub {
                 stream_id,

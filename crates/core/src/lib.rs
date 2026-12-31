@@ -25,6 +25,7 @@ pub mod external_actions;
 pub mod handoff;
 mod lifecycle;
 pub mod links;
+mod local_merge;
 pub mod local_socket;
 pub mod metrics;
 mod module_complete;
