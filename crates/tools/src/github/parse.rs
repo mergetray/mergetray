@@ -14,7 +14,7 @@ use mergetray_types::pulls::{
 
 /// Unified single-query pull request fetch (replaces `gh pr view` + separate
 /// review GraphQL query). Variables: `owner`, `name`, `number`.
-pub(super) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body viewerCanUpdate viewerCannotUpdateReasons url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{id createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
+pub(super) const PULL_REQUEST_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number title body viewerCanUpdate viewerCannotUpdateReasons url state isDraft headRefName headRefOid baseRefName author{login avatarUrl(size:64)}reviewDecision mergeable mergeStateStatus mergedAt closedAt updatedAt autoMergeRequest{enabledAt}isInMergeQueue isMergeQueueEnabled additions deletions changedFiles files(first:100){nodes{path additions deletions}}latestReviews(first:100){nodes{author{__typename login avatarUrl(size:64)}state submittedAt commit{oid}}}latestOpinionatedReviews(first:100){nodes{author{__typename login}state submittedAt commit{oid}}}reviewRequests(first:100){nodes{requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{slug}...on EnterpriseTeam{slug}}}}headCommit:commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ...on CheckRun{name status conclusion detailsUrl checkSuite{workflowRun{workflow{name}}}}...on StatusContext{context state targetUrl}}}}}}}reviewThreads(first:100){nodes{id isResolved isOutdated path diffSide line originalLine comments(first:100){totalCount nodes{id state author{__typename login avatarUrl(size:64)}body url createdAt updatedAt viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons diffHunk pullRequestReview{id}}pageInfo{hasNextPage endCursor}}}pageInfo{hasNextPage endCursor}}timelineItems(last:40,itemTypes:[ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,REVIEW_REQUESTED_EVENT,DEPLOYED_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ...on IssueComment{id createdAt lastEditedAt body author{__typename login avatarUrl(size:64)}url viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestReview{id submittedAt state body author{__typename login avatarUrl(size:64)}url viewerDidAuthor viewerCanUpdate viewerCannotUpdateReasons}...on PullRequestCommit{commit{committedDate messageHeadline abbreviatedOid author{name user{login avatarUrl(size:64)}}}}...on MergedEvent{createdAt actor{login avatarUrl(size:64)}commit{abbreviatedOid}}...on DeployedEvent{createdAt actor{login avatarUrl(size:64)}deployment{environment latestStatus{environmentUrl}}}...on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login avatarUrl(size:64)}}...on ClosedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReopenedEvent{createdAt actor{login avatarUrl(size:64)}}...on ReadyForReviewEvent{createdAt actor{login avatarUrl(size:64)}}...on ConvertToDraftEvent{createdAt actor{login avatarUrl(size:64)}}...on ReviewRequestedEvent{createdAt actor{login avatarUrl(size:64)}requestedReviewer{__typename ...on User{login avatarUrl(size:64)}...on Bot{login avatarUrl(size:64)}...on Mannequin{login}...on Team{name}...on EnterpriseTeam{name}}}}}commits(last:3){nodes{commit{oid deployments(last:10){nodes{environment state createdAt creator{login}latestStatus{state environmentUrl createdAt}}}}}}}}rateLimit{remaining limit}}";
 
 /// Continuation query for pull requests with more than 100 review threads.
 /// Only fetches the next page of `reviewThreads` without re-fetching the PR body,
@@ -1015,7 +1015,44 @@ fn review_commit_oid(review: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_reviews(latest: &[Value], login: Option<&str>) -> Result<Reviews, String> {
+/// A review's author as `(type, login)`, or `None` for a deleted account.
+fn review_author<'a>(review: &'a Value, list: &str) -> Result<Option<(&'a str, &'a str)>, String> {
+    let author = review
+        .get("author")
+        .ok_or_else(|| format!("missing {list} author"))?;
+    if author.is_null() {
+        return Ok(None);
+    }
+    let kind = author
+        .get("__typename")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing {list} author type"))?;
+    let login = author
+        .get("login")
+        .and_then(Value::as_str)
+        .filter(|login| !login.is_empty())
+        .ok_or_else(|| format!("missing {list} author login"))?;
+    Ok(Some((kind, login)))
+}
+
+fn checked_review_state(review: &Value) -> Result<Option<ReviewState>, String> {
+    match review.get("state").and_then(Value::as_str) {
+        Some("APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "PENDING" | "DISMISSED") => {
+            Ok(review_state(review))
+        }
+        _ => Err("invalid review state".to_owned()),
+    }
+}
+
+/// `latest` is each author's newest review, comment-only ones included; it
+/// gives who commented and which reviewers are bots. `opinionated` is each
+/// author's newest approval or change request, so a reviewer who requested
+/// changes and then only commented still counts as requesting changes.
+fn parse_reviews(
+    latest: &[Value],
+    opinionated: &[Value],
+    login: Option<&str>,
+) -> Result<Reviews, String> {
     let mut approved_by = Vec::new();
     let mut commented_by = Vec::new();
     let mut changes_requested_by = Vec::new();
@@ -1025,45 +1062,21 @@ fn parse_reviews(latest: &[Value], login: Option<&str>) -> Result<Reviews, Strin
     let mut viewer_review = None;
     let mut viewer_reviewed_commit = None;
 
-    for review in latest.iter().filter(|review| !review.is_null()) {
-        let author = review.get("author").ok_or("missing latest review author")?;
-        let author_login = if author.is_null() {
-            None
-        } else {
-            let kind = author
-                .get("__typename")
-                .and_then(Value::as_str)
-                .ok_or("missing latest review author type")?;
-            let login = author
-                .get("login")
-                .and_then(Value::as_str)
-                .filter(|login| !login.is_empty())
-                .ok_or("missing latest review author login")?;
-            if kind == "Bot" {
-                bot_reviewers.push(login.to_owned());
-            }
-            Some(login)
-        };
-        match review.get("state").and_then(Value::as_str) {
-            Some("APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "PENDING" | "DISMISSED") => {}
-            _ => return Err("invalid review state".to_owned()),
-        }
-        let state = review_state(review);
-        if let Some(author_login) = author_login {
+    for review in opinionated.iter().filter(|review| !review.is_null()) {
+        let author = review_author(review, "opinionated review")?;
+        let state = checked_review_state(review)?;
+        if let Some((_, author_login)) = author {
             match state {
                 Some(ReviewState::Approved) => approved_by.push(author_login.to_owned()),
                 Some(ReviewState::ChangesRequested) => {
                     changes_requested_by.push(author_login.to_owned());
                 }
-                // Agent reviews run with `--comment` post as the viewer.
-                Some(ReviewState::Commented) if !same_login(author_login, login) => {
-                    commented_by.push(author_login.to_owned());
-                }
                 Some(ReviewState::Commented) | None => {}
             }
             if viewer_review.is_none()
                 && same_login(author_login, login)
-                && let Some(verdict) = state
+                && let Some(verdict @ (ReviewState::Approved | ReviewState::ChangesRequested)) =
+                    state
             {
                 viewer_review = Some(verdict);
                 viewer_reviewed_commit = review_commit_oid(review);
@@ -1076,6 +1089,41 @@ fn parse_reviews(latest: &[Value], login: Option<&str>) -> Result<Reviews, Strin
             if let Some(submitted_at) = optional_text(review, "submittedAt") {
                 changes_requested_at.push(submitted_at);
             }
+        }
+    }
+
+    let mut viewer_latest = None;
+    for review in latest.iter().filter(|review| !review.is_null()) {
+        let author = review_author(review, "latest review")?;
+        let state = checked_review_state(review)?;
+        let Some((kind, author_login)) = author else {
+            continue;
+        };
+        if kind == "Bot" {
+            bot_reviewers.push(author_login.to_owned());
+        }
+        if same_login(author_login, login) {
+            // `latestReviews` holds one review per author.
+            viewer_latest = Some((state, review));
+        } else if state == Some(ReviewState::Commented) {
+            // Agent reviews run with `--comment` post as the viewer, so only
+            // other people's comment reviews count as commented-by.
+            commented_by.push(author_login.to_owned());
+        }
+    }
+    if let Some((state, review)) = viewer_latest {
+        // With no verdict on file, your comment-only review is your review.
+        if viewer_review.is_none() && state == Some(ReviewState::Commented) {
+            viewer_review = Some(ReviewState::Commented);
+        }
+        // The reviewed commit is your newest submitted review's, verdict or
+        // not, so an agent's comment-only review on the head still means you
+        // reviewed it. A pending (draft) or dismissed review reviewed nothing.
+        if viewer_review.is_some()
+            && state.is_some()
+            && let Some(oid) = review_commit_oid(review)
+        {
+            viewer_reviewed_commit = Some(oid);
         }
     }
 
@@ -1172,7 +1220,11 @@ pub fn snapshot(
     let number = required_number(value)?;
     let state = pull_request_state(value)?;
     let author = nullable_author(value)?;
-    let reviews = parse_reviews(required_nodes(value, "latestReviews")?, login)?;
+    let reviews = parse_reviews(
+        required_nodes(value, "latestReviews")?,
+        required_nodes(value, "latestOpinionatedReviews")?,
+        login,
+    )?;
     let requests = parse_requests(required_nodes(value, "reviewRequests")?, viewer)?;
     let files = parse_files(value)?;
     let review_threads = parse_review_threads(value)?;
@@ -1363,6 +1415,22 @@ mod tests {
                     }
                 ]
             },
+            "latestOpinionatedReviews": {
+                "nodes": [
+                    {
+                        "author": { "__typename": "User", "login": "ana" },
+                        "state": "APPROVED",
+                        "submittedAt": "2026-10-02T12:00:00Z",
+                        "commit": { "oid": "c3" }
+                    },
+                    {
+                        "author": { "__typename": "User", "login": "bo" },
+                        "state": "CHANGES_REQUESTED",
+                        "submittedAt": "2026-10-01T12:00:00Z",
+                        "commit": { "oid": "c1" }
+                    }
+                ]
+            },
             "reviewRequests": {
                 "nodes": [
                     { "requestedReviewer": { "__typename": "User", "login": "cy" } },
@@ -1462,6 +1530,176 @@ mod tests {
         assert!(!snapshot.auto_merge);
         assert!(!snapshot.in_merge_queue);
         assert!(!snapshot.merge_queue_enabled);
+    }
+
+    #[test]
+    fn a_change_request_outlives_the_reviewer_s_later_comments() {
+        let mut value = sample();
+        // CodeRabbit requested changes on c1, then only commented on c3.
+        value["latestReviews"]["nodes"] = json!([{
+            "author": { "__typename": "Bot", "login": "coderabbitai" },
+            "state": "COMMENTED",
+            "submittedAt": "2026-10-03T12:00:00Z",
+            "commit": { "oid": "c3" }
+        }]);
+        value["latestOpinionatedReviews"]["nodes"] = json!([{
+            "author": { "__typename": "Bot", "login": "coderabbitai" },
+            "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-10-01T12:00:00Z",
+            "commit": { "oid": "c1" }
+        }]);
+        let snapshot = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(snapshot.changes_requested_by, ["coderabbitai"]);
+        assert_eq!(snapshot.changes_requested_on, ["c1"]);
+        assert_eq!(snapshot.changes_requested_at, ["2026-10-01T12:00:00Z"]);
+        assert_eq!(snapshot.commented_by, ["coderabbitai"]);
+        assert_eq!(snapshot.bot_reviewers, ["coderabbitai"]);
+        assert!(snapshot.approved_by.is_empty());
+        assert!(PULL_REQUEST_QUERY.contains(
+            "latestOpinionatedReviews(first:100){nodes{author{__typename login}state submittedAt commit{oid}}}"
+        ));
+    }
+
+    #[test]
+    fn an_approval_outlives_the_approver_s_later_comments() {
+        let mut value = sample();
+        value["latestReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "ana" },
+            "state": "COMMENTED",
+            "submittedAt": "2026-10-03T12:00:00Z",
+            "commit": { "oid": "c3" }
+        }]);
+        value["latestOpinionatedReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "ana" },
+            "state": "APPROVED",
+            "submittedAt": "2026-10-02T12:00:00Z",
+            "commit": { "oid": "c2" }
+        }]);
+        let snapshot = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(snapshot.approved_by, ["ana"]);
+        assert_eq!(snapshot.commented_by, ["ana"]);
+        assert!(snapshot.changes_requested_by.is_empty());
+        assert!(snapshot.changes_requested_on.is_empty());
+        assert!(snapshot.changes_requested_at.is_empty());
+    }
+
+    #[test]
+    fn your_verdict_outlives_your_later_comments() {
+        let mut value = sample();
+        value["latestReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "Alice" },
+            "state": "COMMENTED",
+            "submittedAt": "2026-10-03T12:00:00Z",
+            "commit": { "oid": "c3" }
+        }]);
+        value["latestOpinionatedReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "Alice" },
+            "state": "APPROVED",
+            "submittedAt": "2026-10-02T12:00:00Z",
+            "commit": { "oid": "c2" }
+        }]);
+        let snapshot = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(snapshot.viewer_review, Some(ReviewState::Approved));
+        assert_eq!(
+            snapshot.viewer_reviewed_commit.as_deref(),
+            Some("c3"),
+            "the commit is your newest review's, so an agent comment on the head counts as reviewing it"
+        );
+        assert_eq!(snapshot.approved_by, ["Alice"]);
+        assert!(
+            snapshot.commented_by.is_empty(),
+            "your own comment reviews are agent reviews"
+        );
+    }
+
+    #[test]
+    fn your_reviewed_commit_is_your_newest_review() {
+        let mut value = sample();
+        let opinionated = json!([{
+            "author": { "__typename": "User", "login": "alice" },
+            "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-10-02T12:00:00Z",
+            "commit": { "oid": "c2" }
+        }]);
+        value["latestOpinionatedReviews"]["nodes"] = opinionated.clone();
+        value["latestReviews"]["nodes"] = opinionated;
+        let stale = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(stale.viewer_reviewed_commit.as_deref(), Some("c2"));
+        assert_ne!(
+            stale.viewer_reviewed_commit.as_deref(),
+            Some(&*stale.head_sha)
+        );
+
+        // An agent review then comments as you on the head.
+        value["latestReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "alice" },
+            "state": "COMMENTED",
+            "submittedAt": "2026-10-03T12:00:00Z",
+            "commit": { "oid": "c3" }
+        }]);
+        let current = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(current.viewer_review, Some(ReviewState::ChangesRequested));
+        assert_eq!(
+            current.viewer_reviewed_commit.as_deref(),
+            Some(&*current.head_sha),
+            "reviewed this head on GitHub"
+        );
+    }
+
+    #[test]
+    fn a_pending_or_dismissed_review_doesnt_review_the_head() {
+        for state in ["PENDING", "DISMISSED"] {
+            let mut value = sample();
+            value["latestOpinionatedReviews"]["nodes"] = json!([{
+                "author": { "__typename": "User", "login": "alice" },
+                "state": "APPROVED",
+                "submittedAt": "2026-10-02T12:00:00Z",
+                "commit": { "oid": "c2" }
+            }]);
+            value["latestReviews"]["nodes"] = json!([{
+                "author": { "__typename": "User", "login": "alice" },
+                "state": state,
+                "submittedAt": null,
+                "commit": { "oid": "c3" }
+            }]);
+            let snapshot = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+            assert_eq!(
+                snapshot.viewer_review,
+                Some(ReviewState::Approved),
+                "{state}"
+            );
+            assert_eq!(
+                snapshot.viewer_reviewed_commit.as_deref(),
+                Some("c2"),
+                "{state}: nothing was submitted on the head"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_only_review_is_still_your_review() {
+        let mut value = sample();
+        value["latestReviews"]["nodes"] = json!([{
+            "author": { "__typename": "User", "login": "alice" },
+            "state": "COMMENTED",
+            "submittedAt": "2026-10-03T12:00:00Z",
+            "commit": { "oid": "c3" }
+        }]);
+        value["latestOpinionatedReviews"]["nodes"] = json!([]);
+        let snapshot = snapshot(&value, &repo(), Some(&viewer("alice", &[]))).unwrap();
+        assert_eq!(snapshot.viewer_review, Some(ReviewState::Commented));
+        assert_eq!(snapshot.viewer_reviewed_commit.as_deref(), Some("c3"));
+        assert!(snapshot.approved_by.is_empty());
+    }
+
+    #[test]
+    fn requires_latest_opinionated_reviews() {
+        let mut value = sample();
+        let _removed = value
+            .as_object_mut()
+            .unwrap()
+            .remove("latestOpinionatedReviews");
+        assert!(snapshot(&value, &repo(), None).is_err());
     }
 
     #[test]

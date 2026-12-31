@@ -333,6 +333,51 @@ it("shows a pull request follow-up quickly in the sidebar and that stream's head
   client.clear();
 });
 
+it("brings forward a refresh already waiting when a pull request follow-up starts", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  vi.useFakeTimers();
+  // A stream no other test follows up, so only this action opens its window.
+  const pullRequest: PullRequest = { ...samplePr, streamId: "c" };
+  const client = new QueryClient();
+  let fetches = 0;
+  client.setQueryData(queryKeys.stream("c"), "before");
+  const stop = new QueryObserver(client, {
+    queryKey: queryKeys.stream("c"),
+    queryFn: () => {
+      fetches += 1;
+      return Promise.resolve("after");
+    },
+    staleTime: Infinity,
+  }).subscribe(() => undefined);
+  const mutation = new MutationObserver(client, dispatchOptions(client, { quiet: true }));
+
+  // 0ms: a change waits the usual second.
+  requestStateRefresh(client);
+  // 10ms: an action on the stream's pull request starts a follow-up.
+  dispatch.mockResolvedValueOnce({
+    type: "pull_request_updated",
+    stream,
+    pullRequest,
+    repliesError: null,
+  });
+  const pushing = mutation.mutate({ type: "push_pull_request", streamId: "c" });
+  await vi.advanceTimersByTimeAsync(10);
+  await pushing;
+  fetches = 0;
+  // 20ms: the next change doesn't wait behind the second.
+  await vi.advanceTimersByTimeAsync(10);
+  requestStateRefresh(client);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetches).toBe(1);
+  // The first wait was replaced, not kept as well.
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetches).toBe(1);
+  stop();
+  client.clear();
+});
+
 it("keeps an optimistic action through delayed dispatch and revalidation, then clears it", async () => {
   vi.useFakeTimers();
   const action = { type: "set_attention", streamId: "a", change: { state: "done" } } as const;

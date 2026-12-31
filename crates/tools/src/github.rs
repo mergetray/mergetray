@@ -2618,6 +2618,7 @@ esac
                         "changedFiles": 0,
                         "files": { "nodes": [] },
                         "latestReviews": { "nodes": [] },
+                        "latestOpinionatedReviews": { "nodes": [] },
                         "reviewRequests": { "nodes": [] },
                         "headCommit": { "nodes": [{ "commit": { "statusCheckRollup": null } }] },
                         "reviewThreads": {
@@ -2782,7 +2783,7 @@ esac
             invocations[0]
         );
 
-        // Multi-page fetch: page 2 uses tiny thread-only query without body/files/timeline/deployments/latestReviews.
+        // Multi-page fetch: page 2 uses tiny thread-only query without body/files/timeline/deployments/latestReviews/latestOpinionatedReviews.
         std::fs::write(&calls_path, "")?;
         std::fs::write(&mode_path, "multi")?;
         let multi = gh.fetch_pull_request(&repo, 12, None)?;
@@ -2813,6 +2814,7 @@ esac
             "timelineItems",
             "deployments",
             "latestReviews",
+            "latestOpinionatedReviews",
             "statusCheckRollup",
             "files(",
             "title ",

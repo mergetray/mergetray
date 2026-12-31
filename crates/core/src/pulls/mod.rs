@@ -38,6 +38,8 @@ pub(crate) struct PushedHead {
     pub(crate) pushed_at: Timestamp,
     /// The head it replaced had checks, so this one should get them too.
     pub(crate) expects_checks: bool,
+    /// Waits this push holds that ended by then have been announced.
+    pub(crate) announced: Timestamp,
 }
 
 impl PushedHead {
@@ -74,7 +76,33 @@ impl PushedHead {
             pushed,
             pushed_at: now,
             expects_checks,
+            announced: now,
         }
+    }
+
+    /// When the waits this push holds end: for GitHub to report it, and for
+    /// its checks to be queued.
+    fn deadlines(&self) -> impl Iterator<Item = Timestamp> {
+        [
+            (!self.superseded.is_empty())
+                .then(|| self.pushed_at.plus_millis(PUSH_REPORT_LIMIT_MILLIS)),
+            self.expects_checks
+                .then(|| self.pushed_at.plus_millis(CHECKS_START_LIMIT_MILLIS)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Whether one of its waits ended after the last announcement and by
+    /// `now`. Nothing else changes when it does, so views need telling.
+    pub(crate) fn wait_ended(&self, now: Timestamp) -> bool {
+        self.deadlines()
+            .any(|deadline| self.announced < deadline && deadline <= now)
+    }
+
+    /// Whether every wait it holds is over, so it can be forgotten.
+    pub(crate) fn spent(&self, now: Timestamp) -> bool {
+        self.deadlines().all(|deadline| deadline <= now)
     }
 
     /// GitHub reporting `reported` means it hasn't caught up with this push.
@@ -436,6 +464,7 @@ mod tests {
             pushed: "new".to_owned(),
             pushed_at,
             expects_checks,
+            announced: pushed_at,
         };
         let none = ChecksSummary {
             state: ChecksState::None,
@@ -475,6 +504,70 @@ mod tests {
     }
 
     #[test]
+    fn a_push_announces_each_wait_ending_once_then_is_forgotten() {
+        let pushed_at = Timestamp::from_millis(1_000);
+        let push = |superseded: &[&str], expects_checks| PushedHead {
+            superseded: superseded.iter().map(|head| (*head).to_owned()).collect(),
+            pushed: "new".to_owned(),
+            pushed_at,
+            expects_checks,
+            announced: pushed_at,
+        };
+        let none = ChecksSummary {
+            state: ChecksState::None,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+            failing: Vec::new(),
+            runs: Vec::new(),
+        };
+        let checks_limit = pushed_at.plus_millis(CHECKS_START_LIMIT_MILLIS);
+        let report_limit = pushed_at.plus_millis(PUSH_REPORT_LIMIT_MILLIS);
+        // As sync does: announce an ended wait, then forget a spent push.
+        let tick = |push: &mut PushedHead, now| {
+            let ended = push.wait_ended(now);
+            if ended {
+                push.announced = now;
+            }
+            ended
+        };
+
+        // GitHub never reports the push: it waits the full ten minutes.
+        let mut unreported = push(&["old"], false);
+        assert!(!tick(&mut unreported, checks_limit));
+        assert!(!unreported.spent(report_limit.plus_millis(-1)));
+        assert!(unreported.awaited("old", report_limit.plus_millis(-1)));
+        assert!(tick(&mut unreported, report_limit));
+        assert_eq!(unreported.announced, report_limit);
+        assert!(unreported.spent(report_limit));
+        assert!(!unreported.awaited("old", report_limit));
+
+        // Both waits: each is announced once, as it ends, before it's spent.
+        let mut both = push(&["old"], true);
+        let soon = pushed_at.plus_millis(1_000);
+        assert!(!tick(&mut both, soon));
+        assert!(tick(&mut both, checks_limit));
+        assert_eq!(both.announced, checks_limit);
+        assert!(!both.spent(checks_limit));
+        assert!(!tick(&mut both, checks_limit.plus_millis(1_000)));
+        assert_eq!(both.announced, checks_limit);
+        assert!(tick(&mut both, report_limit));
+        assert_eq!(both.announced, report_limit);
+        assert!(both.spent(report_limit));
+        assert!(!tick(&mut both, report_limit.plus_millis(1_000)));
+        // Forgetting it changes nothing: it no longer holds anything back.
+        assert!(!both.awaited("old", report_limit));
+        assert!(!both.awaiting_checks("new", &none, report_limit));
+
+        // A push holding no wait is spent right away and never announced.
+        let mut nothing = push(&[], false);
+        assert!(nothing.spent(pushed_at));
+        assert!(!tick(&mut nothing, report_limit));
+        assert!(!nothing.awaited("old", pushed_at));
+        assert!(!nothing.awaiting_checks("new", &none, pushed_at));
+    }
+
+    #[test]
     fn a_push_expects_checks_only_while_the_last_one_still_might_get_them() {
         let pushed_at = Timestamp::from_millis(1_000);
         let earlier = |expects_checks| PushedHead {
@@ -482,6 +575,7 @@ mod tests {
             pushed: "new".to_owned(),
             pushed_at,
             expects_checks,
+            announced: pushed_at,
         };
         let none = ChecksSummary {
             state: ChecksState::None,

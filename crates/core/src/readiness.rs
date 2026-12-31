@@ -977,8 +977,8 @@ fn planning_steps(facts: &Facts<'_>) -> Vec<NextStep> {
 /// Build it now builds the plan in a new Delivery sub-stream, or Open build
 /// opens the one already under way rather than starting another.
 fn issue_steps(facts: &Facts<'_>) -> Vec<NextStep> {
-    if let Some(stream_id) = facts.open_delivery {
-        return lead([step(open_build(stream_id))], true);
+    if let Some(work) = IssueWork::of(facts) {
+        return lead([step(work.open())], true);
     }
     let build = NextStep {
         unavailable: (facts.intent.is_empty() && !facts.has_title)
@@ -986,6 +986,56 @@ fn issue_steps(facts: &Facts<'_>) -> Vec<NextStep> {
         ..step(start_delivery(facts.stream_id, facts.default_agent))
     };
     lead([build], true)
+}
+
+/// Open work under an Issue, which it waits on and opens instead of
+/// building again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IssueWork {
+    /// A Delivery sub-stream of its own is building it.
+    Build(StreamId),
+    /// Some other sub-stream, at any depth, is open.
+    SubStreams(StreamId),
+}
+
+impl IssueWork {
+    /// Its own build first, then anything else open under it.
+    pub(crate) fn from_parts(
+        open_delivery: Option<StreamId>,
+        open_sub_stream: Option<StreamId>,
+    ) -> Option<Self> {
+        open_delivery
+            .map(Self::Build)
+            .or_else(|| open_sub_stream.map(Self::SubStreams))
+    }
+
+    fn of(facts: &Facts<'_>) -> Option<Self> {
+        Self::from_parts(facts.open_delivery, facts.open_sub_stream)
+    }
+
+    fn waiting_on(self) -> &'static str {
+        match self {
+            Self::Build(_) => "Waiting on its build sub-stream",
+            Self::SubStreams(_) => "Waiting on its sub-streams",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Build(_) => "Open build",
+            Self::SubStreams(_) => "Open sub-stream",
+        }
+    }
+
+    pub(crate) fn open(self) -> CallToAction {
+        match self {
+            Self::Build(stream_id) => open_build(stream_id),
+            Self::SubStreams(stream_id) => CallToAction::OpenStream {
+                name: self.label().to_owned(),
+                stream_id,
+            },
+        }
+    }
 }
 
 /// Opens the Delivery sub-stream an Issue is building in.
@@ -1679,8 +1729,11 @@ pub(crate) struct Facts<'a> {
     pub awaiting_comments: Vec<AwaitingComment>,
     /// Required sub-streams still open; closing waits for them.
     pub open_work: u32,
-    /// An Issue's newest Delivery sub-stream that isn't done yet.
+    /// An Issue's newest Delivery sub-stream, neither snoozed nor done.
     pub open_delivery: Option<StreamId>,
+    /// An Issue's open sub-stream at any depth, neither snoozed nor done:
+    /// its newest open Delivery, else its nearest open sub-stream.
+    pub open_sub_stream: Option<StreamId>,
     pub open_local_comments: u32,
     /// Open threads on the stream's pull request for agent comments closed
     /// here: posting the re-review of the fixes resolves them.
@@ -3272,13 +3325,16 @@ pub(crate) fn is_planning(facts: &Facts<'_>) -> bool {
         && (facts.has_title || !facts.intent.trim().is_empty() || !facts.sessions.is_empty())
 }
 
-/// Planning always has a next step. An Issue whose build is under way waits
-/// on that build instead.
+/// Planning always has a next step. An Issue with open work under it, its
+/// own build or any open sub-stream, waits on that work instead.
 fn planning_rule(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
-    if is_planning(facts) && facts.planning == Planning::Issue && facts.open_delivery.is_some() {
+    if is_planning(facts)
+        && facts.planning == Planning::Issue
+        && let Some(work) = IssueWork::of(facts)
+    {
         out.push(result(
             ReadinessCategory::Waiting,
-            "Waiting on its build sub-stream".to_owned(),
+            work.waiting_on().to_owned(),
             RuleId::IssueBuilding,
             ReadinessTarget::Nothing,
         ));
@@ -3475,6 +3531,7 @@ mod tests {
             "changedFiles": 1,
             "files": { "nodes": [] },
             "latestReviews": latest_reviews,
+            "latestOpinionatedReviews": latest_reviews,
             "reviewRequests": { "nodes": [] },
             "headCommit": head_commit,
             "reviewThreads": review_threads,
@@ -3668,6 +3725,7 @@ mod tests {
             awaiting_comments: Vec::new(),
             open_work: 0,
             open_delivery: None,
+            open_sub_stream: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
             rereview_threads: 0,
@@ -5366,9 +5424,26 @@ mod tests {
         assert_eq!(evaluate(&f).rule, R::SessionNeedsInput);
         f.sessions = vec![session(SessionState::Idle, 0)];
 
+        // Other open work under the Issue, a child Issue or a deeper build,
+        // keeps it waiting too, and opens that work. Its own build leads.
+        let deeper = StreamId::generate();
+        f.open_sub_stream = Some(deeper);
+        assert_eq!(next(&f), (R::IssueBuilding, labels(["*Open build"])));
+        f.open_delivery = None;
+        assert_eq!(next(&f), (R::IssueBuilding, labels(["*Open sub-stream"])));
+        assert_eq!(evaluate(&f).category, ReadinessCategory::Waiting);
+        assert_eq!(evaluate(&f).next_action, "Waiting on its sub-streams");
+        assert!(matches!(
+            evaluate(&f).actions.first().map(|step| &step.action),
+            Some(CallToAction::OpenStream { stream_id, .. }) if *stream_id == deeper
+        ));
+        let status = crate::status::project(&f, None);
+        assert_eq!(status.group, Some(crate::status::InboxGroup::Waiting));
+        assert_eq!(status.waiting_on, Some(WaitingOn::SubStreams));
+        f.open_sub_stream = None;
+
         // Once the only build is cancelled, Build it now comes back. (A
         // resolved build archives the Issue instead.)
-        f.open_delivery = None;
         assert_eq!(next(&f), (R::Planning, labels(["*Build it now"])));
         assert_eq!(evaluate(&f).category, ReadinessCategory::NeedsYou);
 
