@@ -659,6 +659,74 @@ fn split_paths(output: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether a repository-relative path is a non-code file (documentation,
+/// media/fonts, or OS metadata) that should not by itself re-trigger an
+/// automatic review loop after review already passed.
+pub(crate) fn is_non_code_path(path: &str) -> bool {
+    let file_name = Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(path);
+    let lower_name = file_name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        ".ds_store"
+            | "thumbs.db"
+            | "license"
+            | "copying"
+            | "authors"
+            | "notice"
+            | "changelog"
+            | "changes"
+            | "history"
+    ) || lower_name.starts_with("license.")
+        || lower_name.starts_with("copying.")
+    {
+        return true;
+    }
+    let Some(ext) = Path::new(file_name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "mdx"
+            | "markdown"
+            | "rst"
+            | "adoc"
+            | "asciidoc"
+            | "org"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "icns"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "pdf"
+    )
+}
+
 /// One file's part of a patch per `diff --git` header, in order. Content
 /// lines start with a space, `+` or `-`, so a header can't hide in one.
 fn split_patch(patch: &str) -> Vec<&str> {
@@ -1194,6 +1262,47 @@ impl Core {
     ) -> Result<(Option<crate::readiness::LocalChangesFact>, bool), CoreError> {
         let probe = self.local_change_probe(stream, false)?;
         Ok((probe.facts, probe.active_session))
+    }
+
+    /// Whether any path differing between `before_tree` and `after_tree` is a
+    /// code file (not excluded by `excluded_files` and not a non-code asset/doc).
+    pub(crate) fn has_code_changes_since_tree(
+        &self,
+        worktree: &Path,
+        before_tree: &str,
+        after_tree: &str,
+        excluded_files: &[String],
+    ) -> Result<bool, CoreError> {
+        let before = crate::tools::git::check_ref_arg(before_tree, "revision")?;
+        let after = crate::tools::git::check_ref_arg(after_tree, "revision")?;
+        let reader = Reader {
+            git: self.git()?,
+            worktree,
+        };
+        let output = reader
+            .command(&[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                before,
+                after,
+                "--",
+            ])
+            .run()?
+            .stdout;
+        let globs: Vec<glob::Pattern> = excluded_files
+            .iter()
+            .filter_map(|pattern| glob::Pattern::new(pattern).ok())
+            .collect();
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .any(|path| !globs.iter().any(|glob| glob.matches(path)) && !is_non_code_path(path)))
     }
 
     fn record_empty_git_observation(
@@ -2357,5 +2466,45 @@ mod tests {
             cached.outcome,
             ProbedOutcome::Error("This stream's repository was removed.".to_owned())
         );
+    }
+
+    #[test]
+    fn non_code_path_classification_distinguishes_docs_and_assets_from_code() {
+        for non_code in [
+            "README.md",
+            "docs/guide.MD",
+            "apps/docs/src/content/docs/workflows/run-a-workflow-in-a-stream.mdx",
+            "notes.rst",
+            "manual.adoc",
+            "assets/screenshot.png",
+            "media/demo.mp4",
+            "fonts/inter.woff2",
+            "docs/spec.pdf",
+            ".DS_Store",
+            "subdir/.DS_Store",
+            "Thumbs.db",
+            "LICENSE",
+            "LICENSE.txt",
+            "CHANGELOG",
+        ] {
+            assert!(is_non_code_path(non_code), "{non_code} should be non-code");
+        }
+        for code in [
+            "src/main.rs",
+            "code.ts",
+            "apps/desktop/src/App.tsx",
+            "Cargo.toml",
+            "Cargo.lock",
+            "package.json",
+            "migrations/0041_test.sql",
+            "Makefile",
+            "Dockerfile",
+            "CMakeLists.txt",
+            "requirements.txt",
+            "a.txt",
+            ".github/workflows/ci.yml",
+        ] {
+            assert!(!is_non_code_path(code), "{code} should be code");
+        }
     }
 }

@@ -345,9 +345,9 @@ pub(super) enum Destination {
     Stay,
     Move(String),
     Finish,
-    /// The code changed after its review: back to Build, done, so the new
-    /// work is reviewed, committed and merged too.
-    ReturnToBuild,
+    /// The branch changed after review passed: return to this `ReviewClean`
+    /// check step so the workflow re-evaluates and continues its review loop.
+    ReturnToReview(String),
     /// The pull request closed without merging, and the run leaves through a
     /// Closed port to this end step.
     LeaveClosed(String),
@@ -909,57 +909,120 @@ impl StreamRun {
         self.record(StreamStepStatus::Succeeded, self.planning_session_id, now);
     }
 
-    /// Whether new work would send this run back to Build: it's past Build,
-    /// in Local review, not running anything, and not at a review or a fix,
-    /// which already go round the review again. It needs a Build step that a
-    /// session did, to wait at as done.
-    pub(crate) fn may_need_rework(&self) -> bool {
-        let at_review_loop = self.cursor_node().is_some_and(|node| {
-            matches!(
-                node.body,
-                NodeBody::AgentTask {
-                    purpose: Some(
-                        crate::prompts::AgentTaskKind::LocalReview
-                            | crate::prompts::AgentTaskKind::AddressComments,
-                    ),
-                    ..
-                }
-            )
-        });
-        self.is_active()
-            && !matches!(
-                self.state(),
-                StreamRunState::Running | StreamRunState::Finished
-            )
-            && self.active_state_action().is_none()
-            && self.stage() == Some(WorkflowStage::LocalReview)
-            && !at_review_loop
-            && self.build_session().is_some()
+    /// Whether this run is calmly parked at a step after a `ReviewClean` check
+    /// in its current stage, and which check step it should return to when the
+    /// branch changes after review passed.
+    pub(crate) fn review_check_for_rework(&self) -> Option<String> {
+        if !matches!(
+            self.status,
+            RunStatus::Waiting {
+                held: false,
+                reason: WaitReason::YourTurn,
+            }
+        ) {
+            return None;
+        }
+        let cursor = self.cursor.as_deref()?;
+        let stage = self.stage()?;
+        if !self.is_post_review_step(cursor, stage) {
+            return None;
+        }
+        for node in &self.definition.nodes {
+            if place(&self.definition, &node.id).is_none_or(|p| p.stage != stage) {
+                continue;
+            }
+            let NodeBody::Check { checks } = &node.body else {
+                continue;
+            };
+            let clean_ports: Vec<&str> = checks
+                .iter()
+                .filter(|check| check.fact == super::WorkflowFact::ReviewClean)
+                .map(|check| check.id.as_str())
+                .collect();
+            if clean_ports.is_empty() {
+                continue;
+            }
+            // Guard against a custom graph where `otherwise` routes straight
+            // back to a post-review step, which would oscillate without reviewing.
+            let otherwise_reenters_post_review = self.definition.edges.iter().any(|edge| {
+                edge.from == node.id
+                    && edge.port == "otherwise"
+                    && self.is_post_review_step(&edge.to, stage)
+            });
+            if otherwise_reenters_post_review {
+                continue;
+            }
+            let starts: Vec<&str> = self
+                .definition
+                .edges
+                .iter()
+                .filter(|edge| edge.from == node.id && clean_ports.contains(&edge.port.as_str()))
+                .map(|edge| edge.to.as_str())
+                .collect();
+            if self.reaches_in_post_review(starts, cursor, stage, &node.id) {
+                return Some(node.id.clone());
+            }
+        }
+        None
     }
 
-    /// The Build step's node, and the session that last did it.
-    fn build_session(&self) -> Option<(String, SessionId)> {
-        let build = starting_node(&self.definition, WorkflowStage::Build)?;
-        let session = self
-            .steps
-            .iter()
-            .rev()
-            .find(|step| step.node_id == build)
-            .and_then(|step| step.session_id)?;
-        Some((build.to_owned(), session))
-    }
-
-    /// Goes back to Build, done by the session that built it, and waits for
-    /// the person, as after a build in a session.
-    pub(super) fn return_to_build(&mut self, now: Timestamp) {
-        let Some((build, session)) = self.build_session() else {
-            return;
+    fn is_post_review_step(&self, node_id: &str, stage: WorkflowStage) -> bool {
+        let Some(placed) = place(&self.definition, node_id) else {
+            return false;
         };
-        self.cursor = Some(build);
-        self.visit = self.visit.saturating_add(1);
-        self.started_by = StartedBy::Workflow;
-        self.record(StreamStepStatus::Succeeded, Some(session), now);
-        self.rest(self.held());
+        if placed.stage != stage || placed.starts_stage {
+            return false;
+        }
+        self.definition
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .is_some_and(|node| {
+                !matches!(
+                    node.body,
+                    NodeBody::Check { .. }
+                        | NodeBody::End { .. }
+                        | NodeBody::Planning
+                        | NodeBody::YourTurn {
+                            task: PersonTask::RespondToPullRequest,
+                        }
+                        | NodeBody::AgentTask {
+                            purpose: Some(
+                                crate::prompts::AgentTaskKind::LocalReview
+                                    | crate::prompts::AgentTaskKind::AddressComments,
+                            ),
+                            ..
+                        }
+                )
+            })
+    }
+
+    fn reaches_in_post_review(
+        &self,
+        starts: Vec<&str>,
+        target: &str,
+        stage: WorkflowStage,
+        check_id: &str,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<&str> = starts.into_iter().collect();
+        while let Some(current) = queue.pop_front() {
+            if current == check_id || !seen.insert(current) {
+                continue;
+            }
+            if !self.is_post_review_step(current, stage) {
+                continue;
+            }
+            if current == target {
+                return true;
+            }
+            for (edge, next) in self.definition.next_steps(current) {
+                if edge.port != "failed" {
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
     }
 
     /// Leaves Planning for a build that `session_id` is doing outside the
@@ -1175,9 +1238,6 @@ impl StreamRun {
         if tracking.merged_locally && tracking.pull.is_none() {
             return Ok(Destination::Finish);
         }
-        if tracking.reworked && tracking.pull.is_none() && self.may_need_rework() {
-            return Ok(Destination::ReturnToBuild);
-        }
         Ok(match tracking.pull {
             Some(PullRequestState::Merged) => Destination::Finish,
             Some(PullRequestState::Closed) if !self.asked_about_close() => self
@@ -1204,6 +1264,9 @@ impl StreamRun {
                 starting()
             }
             Some(PullRequestState::Open) if self.asked_about_close() => Destination::Reopened,
+            _ if tracking.reworked => self
+                .review_check_for_rework()
+                .map_or(Destination::Stay, Destination::ReturnToReview),
             _ => self
                 .time_limit_passed(now)?
                 .map_or(Destination::Stay, Destination::TimedOut),
@@ -1312,5 +1375,139 @@ mod tests {
             let run: StreamRun = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(serde_json::to_value(run).unwrap(), saved, "{changes}");
         }
+    }
+
+    fn semi_automatic_approved() -> ApprovedWorkflow {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = crate::CoreDeps::system(ToolPaths::resolve(), dir.path().join("worktrees"));
+        deps.chats_root = dir.path().join("chats");
+        let core = Core::open_in_memory(deps).unwrap();
+        approved(
+            &core.lock().unwrap(),
+            WorkflowId::parse("00000000-0000-7002-8000-000000000002").unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn review_check_for_rework_identifies_post_review_steps() {
+        let semi = semi_automatic_approved();
+        let now = Timestamp::from_millis(1_000);
+        let at = |cursor: &str| {
+            let mut run = StreamRun::new(StreamId::generate(), semi.clone(), Some(cursor), now);
+            run.rest(false);
+            run
+        };
+
+        assert_eq!(
+            at("open-pr").review_check_for_rework().as_deref(),
+            Some("check")
+        );
+        assert_eq!(
+            at("prepare-pr").review_check_for_rework().as_deref(),
+            Some("check")
+        );
+        assert_eq!(
+            at("update-pr").review_check_for_rework().as_deref(),
+            Some("pr-check")
+        );
+        for cursor in [
+            "planning",
+            "build",
+            "review",
+            "check",
+            "fix",
+            "respond",
+            "pr-review",
+            "pr-check",
+            "pr-fix",
+            "merged",
+        ] {
+            assert_eq!(at(cursor).review_check_for_rework(), None, "{cursor}");
+        }
+
+        let mut held = at("open-pr");
+        held.hold(STOPPED);
+        assert_eq!(held.review_check_for_rework(), None);
+
+        let mut stopped = at("open-pr");
+        stopped.needs_you("Something failed.");
+        assert_eq!(stopped.review_check_for_rework(), None);
+
+        let mut ready = at("prepare-pr");
+        ready.enter("prepare-pr");
+        assert_eq!(ready.state(), StreamRunState::Ready);
+        assert_eq!(ready.review_check_for_rework(), None);
+
+        let mut bad = semi;
+        for edge in &mut bad.definition.edges {
+            if edge.from == "check" && edge.port == "otherwise" {
+                edge.to = "open-pr".to_owned();
+            }
+        }
+        let mut run = StreamRun::new(StreamId::generate(), bad, Some("open-pr"), now);
+        run.rest(false);
+        assert_eq!(run.review_check_for_rework(), None);
+    }
+
+    #[test]
+    fn return_to_review_destination_respects_merge_and_pull_request_priority() {
+        let semi = semi_automatic_approved();
+        let now = Timestamp::from_millis(1_000);
+        let at = |cursor: &str| {
+            let mut run = StreamRun::new(StreamId::generate(), semi.clone(), Some(cursor), now);
+            run.rest(false);
+            run
+        };
+        let reworked = Tracking {
+            stage: None,
+            detailed: None,
+            decision: None,
+            pull: None,
+            merged_locally: false,
+            reworked: true,
+        };
+        let open_pr = |detailed| Tracking {
+            stage: Some(WorkflowStage::PullRequest),
+            detailed: Some(detailed),
+            pull: Some(PullRequestState::Open),
+            ..reworked
+        };
+
+        assert_eq!(
+            at("open-pr").destination(reworked, now).unwrap(),
+            Destination::ReturnToReview("check".to_owned())
+        );
+        assert_eq!(
+            at("open-pr")
+                .destination(
+                    Tracking {
+                        merged_locally: true,
+                        ..reworked
+                    },
+                    now
+                )
+                .unwrap(),
+            Destination::Finish
+        );
+        assert_eq!(
+            at("open-pr")
+                .destination(open_pr(StreamWorkflowStage::PullRequest), now)
+                .unwrap(),
+            Destination::Move("respond".to_owned())
+        );
+        assert_eq!(
+            at("update-pr")
+                .destination(open_pr(StreamWorkflowStage::Revise), now)
+                .unwrap(),
+            Destination::ReturnToReview("pr-check".to_owned())
+        );
+        assert_eq!(
+            at("update-pr")
+                .destination(open_pr(StreamWorkflowStage::PullRequest), now)
+                .unwrap(),
+            Destination::Move("respond".to_owned())
+        );
     }
 }
