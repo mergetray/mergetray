@@ -665,7 +665,7 @@ footer {
   color: var(--text);
   font-weight: 500;
 }
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .how-intro {
     gap: 12px;
   }
@@ -786,7 +786,7 @@ footer {
   scroll-margin-top: calc(var(--header-h) + 96px);
 }
 /* On narrow screens the bar is two rows: the heading, then the picker. */
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .beat {
     scroll-margin-top: calc(var(--header-h) + 150px);
   }
@@ -1068,7 +1068,18 @@ footer {
   background: #28c840;
 }
 
-/* 07 Privacy: the one payload MergeTray sends. */
+/* 07 Dingus: the promo video, in the same window frame as the app beats
+   (.app-window: its border, radius and glow) inside the usual card. The frame
+   hugs the 16:9 video; the video's width and height attributes hold the space
+   before it loads. */
+.how-figure .dingus-video video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+}
+
+/* 08 Privacy: the one payload MergeTray sends. */
 .how-figure .privacy {
   display: grid;
   gap: 14px;
@@ -1112,7 +1123,8 @@ footer {
   gap: 6px;
 }
 .privacy code,
-.beat-text code {
+.beat-text code,
+.beat-text kbd {
   font-family: var(--mono);
   font-size: 0.9em;
 }

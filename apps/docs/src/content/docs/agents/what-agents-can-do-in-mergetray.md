@@ -50,6 +50,8 @@ Dingus is calm, direct, and a little dry. He checks before he says something is 
 
 His hard limits and operating rules are built in and can't be edited. Changes apply to his next conversation, not the one already open.
 
+**Asking Dingus about a stream.** Choose **Ask Dingus** from a stream's sidebar menu (right-click or **⋮**). His chat opens with the stream as a chip in the message box, so he knows exactly which stream you mean. Type your question after it, or press Backspace at the start of the text to remove the chip. To show him files or screenshots, drop them anywhere on his chat.
+
 Dingus can also take the window where you ask. Say “open the checkout stream’s pull request” or “show me Settings → Agents”, and he opens a stream (at a tool such as **Pull Request**, **Design**, or **Sessions**, or at one of its sessions), the Overview and its lists, **Metrics**, **Automations**, a workflow, or a Settings pane. This only changes what the window shows. Regular coding agents can't move the window.
 
 When Dingus names a stream in his chat, it shows as a small card with the stream's title, its next step, and its pull request number. Cards stay current as the stream changes. Click one to open the stream. An archived stream's card says **Archived**. A deleted stream's card is crossed out and doesn't open. Any agent that writes a `mergetray://stream/<stream id>` link in its reply gets the same card.

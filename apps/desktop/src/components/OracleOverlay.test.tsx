@@ -11,10 +11,12 @@ import type { SessionState } from "../bindings/SessionState";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mockBackend } from "../api/mock";
+import { askDingus } from "../lib/askDingus";
 import { PREVIEW_FADE } from "../lib/previewBounds";
 import { useComposerVoice } from "./composerVoice";
 import { OracleOverlay } from "./OracleOverlay";
 import { TextArea } from "./TextArea";
+import { readSessionDraft, updateSessionDraft } from "./useSessionDraft";
 
 const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
@@ -1872,6 +1874,79 @@ describe("OracleOverlay", () => {
       } finally {
         editable.remove();
       }
+    });
+  });
+
+  describe("asked about a stream", () => {
+    const STREAM = "0f8e6f8c-3c1e-4a49-9d4b-1c2f3e4d5a6b";
+    const chip = `[Fix login](mergetray://stream/${STREAM}) `;
+    const composerText = () =>
+      host.querySelector<HTMLTextAreaElement>('[data-testid="new-chat-composer"] textarea')?.value;
+    const ask = () => {
+      act(() => {
+        askDingus({ id: STREAM, title: "Fix login" });
+      });
+    };
+
+    afterEach(() => {
+      updateSessionDraft("oracle:new", () => ({ draft: "", files: [], choice: null }));
+      updateSessionDraft("sess-a", () => ({ draft: "", files: [], choice: null }));
+    });
+
+    it("opens his chat with the stream as a chip in the composer, ready to type", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      renderOverlay();
+      expect(flyoutEl()).toBeNull();
+      ask();
+      expect(flyoutEl()).not.toBeNull();
+      expect(composerText()).toBe(chip);
+      expect(document.activeElement).toBe(
+        host.querySelector('[data-testid="new-chat-composer"] textarea'),
+      );
+      // Asked again about the same stream, it's there once.
+      ask();
+      expect(composerText()).toBe(chip);
+    });
+
+    it("keeps what was typed, after the chip", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      updateSessionDraft("oracle:new", (current) => ({ ...current, draft: "what's left?" }));
+      renderOverlay();
+      ask();
+      expect(composerText()).toBe(`${chip}what's left?`);
+    });
+
+    it("brings him back when he's hidden", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      localStorage.setItem("mergetray.oracleHidden", "true");
+      renderOverlay();
+      expect(host.querySelector("button.oracle-fab")).toBeNull();
+      ask();
+      expect(host.querySelector("button.oracle-fab")).not.toBeNull();
+      expect(composerText()).toBe(chip);
+    });
+
+    it("puts the chip in the conversation that's showing", () => {
+      renderOverlay();
+      ask();
+      expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+        "sess-a",
+      );
+      expect(readSessionDraft("sess-a").draft).toBe(chip);
+    });
+
+    it("goes back to the chat from Memory", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      renderOverlay();
+      act(() => {
+        host
+          .querySelector("button.oracle-fab")
+          ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      click(host.querySelector('button[aria-label="Oracle memory"]'));
+      expect(composerText()).toBeUndefined();
+      ask();
+      expect(composerText()).toBe(chip);
     });
   });
 });

@@ -6,6 +6,7 @@ import {
   queryKeys,
   restoreChangeOf,
   useArchiveStreams,
+  useAssistantName,
   useBatchDispatch,
   useDispatch,
   useSettings,
@@ -33,6 +34,7 @@ import {
 import { isNew, isUntouched, takeAppearance } from "../lib/newStream";
 import { appear, slideAcross, snapshot, type Leaving } from "../lib/poof";
 import { readStored, writeStored } from "../lib/storage";
+import { askDingus } from "../lib/askDingus";
 
 import { apiErrorOf } from "../api";
 import type { DeviceId } from "../bindings/DeviceId";
@@ -140,6 +142,7 @@ export function Sidebar(props: SidebarProps) {
   const dispatch = useDispatch();
   const queryClient = useQueryClient();
   const settings = useSettings().data;
+  const assistantName = useAssistantName();
   const splitByPhase = settings?.alphaFeatures.includes("split_attention_by_phase") === true;
   const [collapsed, setCollapsed] = useState<ReadonlySet<StreamId>>(new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(
@@ -946,6 +949,19 @@ export function Sidebar(props: SidebarProps) {
           y={menu.y}
           alignEnd={menu.alignEnd}
           count={picked.size}
+          askLabel={`Ask ${assistantName}`}
+          onAsk={
+            pickedSummaries.length !== 1 || pickedSummaries[0] === undefined
+              ? null
+              : (() => {
+                  const { id, title } = pickedSummaries[0].stream;
+                  return () => {
+                    setMenu(null);
+                    setPicked(new Set());
+                    askDingus({ id, title });
+                  };
+                })()
+          }
           pinMode={pickedUnpinned.length > 0 ? "pin" : "unpin"}
           onPin={
             pickedSummaries.length === 0 || dispatch.isPending
@@ -1241,6 +1257,8 @@ function StreamMenu({
   y,
   alignEnd,
   count,
+  askLabel,
+  onAsk,
   pinMode,
   onPin,
   canMoveToTop,
@@ -1259,6 +1277,9 @@ function StreamMenu({
   /** x is the menu's right edge rather than its left. */
   alignEnd: boolean;
   count: number;
+  askLabel: string;
+  /** Opens Dingus's chat about the one picked stream; null when several are picked. */
+  onAsk: (() => void) | null;
   pinMode: "pin" | "unpin";
   onPin: (() => void) | null;
   canMoveToTop: boolean;
@@ -1307,6 +1328,14 @@ function StreamMenu({
   const streams = count === 1 ? "stream" : `${String(count)} streams`;
   return (
     <div ref={ref} className="stream-menu" role="menu">
+      {onAsk !== null && (
+        <>
+          <button type="button" role="menuitem" className="stream-menu-item" onClick={onAsk}>
+            {askLabel}
+          </button>
+          <hr role="separator" className="my-1 w-full border-0 border-t border-[var(--border)]" />
+        </>
+      )}
       {onPin !== null && (
         <>
           <button type="button" role="menuitem" className="stream-menu-item" onClick={onPin}>

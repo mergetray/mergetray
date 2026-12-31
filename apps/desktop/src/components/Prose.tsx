@@ -207,6 +207,7 @@ function renderInline(part: Inline, key: number, inTable = false): ReactNode {
     case "image":
       return <MarkdownImage key={key} image={part} compact={inTable} />;
     case "link": {
+      // A stream Dingus names, or one someone picked to ask about (`lib/streamMention.ts`).
       const entity = part.external ? null : entityLink(part.href);
       if (entity !== null) return <EntityCard key={key} entity={entity} text={part.text} />;
       return part.external ? (

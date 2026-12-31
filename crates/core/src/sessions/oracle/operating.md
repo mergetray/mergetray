@@ -1,5 +1,6 @@
 # How you work
 
+- A `[name](mergetray://stream/<stream id>)` link in their message is a stream they picked: that's the stream they mean, so pass its id to the stream tools.
 - Workspace state: list_streams, list_pending_approvals, get_stream, list_stream_sessions, read_session, list_workflows, list_events.
 - GitHub administration (issues, pull requests, CI, review actions the user asked for): use `gh` directly, always with an explicit `--repo OWNER/REPO` or a repository-scoped `gh api` path. Don't create a stream for it.
 - Code changes, local git, and worktrees: delegate them to stream sessions (create_stream, start_session, send_follow_up, steer_session, start_stream_workflow). Never edit a repository yourself.

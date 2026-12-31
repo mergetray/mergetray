@@ -8,7 +8,7 @@ import { isAwaitingInput, nextMoveOf } from "../lib/tree";
 import { MergeIcon } from "./Icons";
 import { StatusDot, StatusSpinner } from "./StatusDot";
 
-/** How the window opens what a card names. Without it, cards are plain text. */
+/** How the window opens what a card names. Without it, cards are plain chips. */
 export interface EntityOpeners {
   stream: (id: StreamId) => void;
 }
@@ -22,7 +22,12 @@ export const OpenEntity = Openers.Provider;
  */
 export function EntityCard({ entity, text }: { entity: EntityRef; text: string }) {
   const openers = useContext(Openers);
-  if (openers === null) return <span>{text}</span>;
+  if (openers === null)
+    return (
+      <span className="prose-stream" title={text}>
+        {text}
+      </span>
+    );
   return (
     <StreamCard
       id={entity.id}
