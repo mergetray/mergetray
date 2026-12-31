@@ -262,6 +262,10 @@ fn words(text: &str) -> String {
 
 /// The most of a reply read aloud in full, in characters.
 pub(crate) const MAX_READ_CHARS: usize = 600;
+/// Spoken at the end of a reply when details were left on screen.
+pub const MORE_DETAIL_CUE: &str = "There's more detail in the chat.";
+/// Spoken when a reply had no spoken opening and only non-prose content on screen.
+pub const CHAT_DETAIL_CUE: &str = "The details are in the chat.";
 
 /// A reply short and plain enough to read aloud in full: prose only, with no
 /// table, list, code, heading, or quote, and at most [`MAX_READ_CHARS`]. Its
@@ -285,11 +289,52 @@ pub fn readable(text: &str) -> Option<String> {
     (!text.is_empty() && text.chars().count() <= MAX_READ_CHARS).then(|| text.to_owned())
 }
 
+/// What still needs to be said aloud once a message finishes: any opening
+/// `line` not already spoken while streaming, the `rest` when it is short and
+/// plain (unless it only restates `line`), or a fallback opening when there was
+/// no `<spoken>` line, followed by a brief audible cue whenever details stay on
+/// screen unread.
+#[must_use]
+pub fn remaining_speech(line: Option<&str>, line_said: bool, rest: &str) -> Vec<String> {
+    let mut say = Vec::new();
+    if !line_said && let Some(line) = line {
+        say.push(line.to_owned());
+    }
+    let reworded = line.is_some_and(|line| restates(line, rest));
+    match readable(rest) {
+        Some(_) if reworded => {}
+        Some(all) => say.push(all),
+        None if line.is_none() => {
+            let (opening, has_more) = fallback_summary(rest);
+            if let Some(opening) = opening {
+                say.push(opening);
+                if has_more {
+                    say.push(MORE_DETAIL_CUE.to_owned());
+                }
+            } else if has_more {
+                say.push(CHAT_DETAIL_CUE.to_owned());
+            }
+        }
+        None if !rest.trim().is_empty() => {
+            say.push(MORE_DETAIL_CUE.to_owned());
+        }
+        None => {}
+    }
+    say
+}
+
 /// A short line to say for a message with no spoken line: its first sentence
 /// or two, without Markdown. `None` when there's nothing to say.
 #[must_use]
 pub fn fallback(text: &str) -> Option<String> {
+    fallback_summary(text).0
+}
+
+/// Fallback opening for a message with no spoken line, and whether unread
+/// details (skipped code/headings/tables or truncated text) stayed on screen.
+fn fallback_summary(text: &str) -> (Option<String>, bool) {
     let mut fenced = false;
+    let mut skipped = false;
     let mut words = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -297,7 +342,11 @@ pub fn fallback(text: &str) -> Option<String> {
             fenced = !fenced;
             continue;
         }
-        if fenced || line.is_empty() || line.starts_with('#') || line.starts_with('|') {
+        if line.is_empty() {
+            continue;
+        }
+        if fenced || line.starts_with('#') || line.starts_with('|') {
+            skipped = true;
             continue;
         }
         let line = line.trim_start_matches('>').trim_start();
@@ -309,19 +358,24 @@ pub fn fallback(text: &str) -> Option<String> {
                 number.chars().all(|c| c.is_ascii_digit()).then_some(rest)
             })
             .unwrap_or(line);
-        words.push(plain(line));
+        let cleaned = plain(line);
+        if !cleaned.trim().is_empty() {
+            words.push(cleaned);
+        }
     }
     let joined = words.join(" ");
-    let text = first_sentences(joined.trim(), 2);
+    let trimmed = joined.trim();
+    let text = first_sentences(trimmed, 2);
     if text.is_empty() {
-        return None;
+        return (None, skipped);
     }
+    let truncated_sentences = text.len() < trimmed.len();
     if text.chars().count() <= MAX_FALLBACK_CHARS {
-        return Some(text.to_owned());
+        return (Some(text.to_owned()), skipped || truncated_sentences);
     }
     let cut: String = text.chars().take(MAX_FALLBACK_CHARS).collect();
     let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
-    Some(format!("{}…", cut.trim_end()))
+    (Some(format!("{}…", cut.trim_end())), true)
 }
 
 /// `line` without emphasis, code marks, link targets, or spoken-line tags
@@ -596,5 +650,107 @@ mod tests {
         assert!(fallback(&chat).is_some_and(|line| !line.contains('<')));
         let long = "word ".repeat(200);
         assert!(fallback(&long).is_some_and(|line| line.chars().count() <= MAX_FALLBACK_CHARS + 1));
+    }
+
+    #[test]
+    fn remaining_speech_cues_when_structured_or_long_rest_stays_on_screen() {
+        assert_eq!(
+            remaining_speech(
+                Some("Two streams need you."),
+                true,
+                "Ready:\n- Payments\n- Docs"
+            ),
+            vec![MORE_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(
+                Some("Two streams need you."),
+                false,
+                "Ready:\n- Payments\n- Docs"
+            ),
+            vec!["Two streams need you.", MORE_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(Some("Here's the summary."), true, &"word ".repeat(200)),
+            vec![MORE_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(
+                Some("Here's the table."),
+                true,
+                "| Stream | State |\n|---|---|\n| Payments | Ready |"
+            ),
+            vec![MORE_DETAIL_CUE]
+        );
+    }
+
+    #[test]
+    fn remaining_speech_skips_cue_when_the_whole_reply_was_read() {
+        assert_eq!(
+            remaining_speech(Some("Done."), true, ""),
+            Vec::<String>::new()
+        );
+        assert_eq!(remaining_speech(Some("Done."), false, ""), vec!["Done."]);
+        assert_eq!(
+            remaining_speech(Some("Two streams need you."), true, "Here's the list."),
+            vec!["Here's the list."]
+        );
+        assert_eq!(
+            remaining_speech(
+                Some("Agreed, two thinking signs at once is too many."),
+                true,
+                "Yes, remove it. Two thinking indicators at once just adds clutter."
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            remaining_speech(None, false, "**Payments** is ready. Docs needs review."),
+            vec!["Payments is ready. Docs needs review."]
+        );
+        assert_eq!(remaining_speech(None, false, ""), Vec::<String>::new());
+        assert_eq!(
+            remaining_speech(None, false, "   \n "),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn remaining_speech_handles_untagged_long_and_structured_replies() {
+        assert_eq!(
+            remaining_speech(
+                None,
+                false,
+                "## Status\n\n**Payments** is ready. `Docs` needs [review](https://x.y). Third one.\n- item"
+            ),
+            vec!["Payments is ready. Docs needs review.", MORE_DETAIL_CUE]
+        );
+        let long_prose = format!(
+            "First sentence. Second sentence. {}",
+            "More detail here. ".repeat(40)
+        );
+        assert_eq!(
+            remaining_speech(None, false, &long_prose),
+            vec!["First sentence. Second sentence.", MORE_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(None, false, "```\ncode\n```\nDone"),
+            vec!["Done", MORE_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(None, false, "  \n```rust\nfn x() {}\n```"),
+            vec![CHAT_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(
+                None,
+                false,
+                "| Stream | State |\n|---|---|\n| Payments | Ready |"
+            ),
+            vec![CHAT_DETAIL_CUE]
+        );
+        assert_eq!(
+            remaining_speech(None, false, "> Payments is ready."),
+            vec!["Payments is ready."]
+        );
     }
 }

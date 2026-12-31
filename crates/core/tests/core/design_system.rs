@@ -51,9 +51,23 @@ fn detecting_the_design_system_starts_an_agent_that_describes_the_repos_own_comp
         "Don't start a dev server of your own",
         "one component at a time",
         "`props` search parameter",
+        // The example shows the component alone, outside the app's layout,
+        // without editing the app's own files.
+        "without changing any of the app's existing files",
+        "pages/mergetray/[[...entry]].tsx",
+        "app/layout.tsx",
+        "nextjs-portal",
+        "min-h-screen",
+        // Apps whose routing could still bring the layout back.
+        "reaches this page rather than one of the app's own routes",
+        "only a `pages` folder",
     ] {
         assert!(prompt.contains(asked), "{asked} isn't in: {prompt}");
     }
+    assert!(
+        !prompt.contains("src/app/mergetray/[[...entry]]/page.tsx`, showing"),
+        "the example page is no longer an App Router page: {prompt}"
+    );
     let records = h.core.action_log(10).unwrap();
     assert!(
         records
