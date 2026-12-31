@@ -32,11 +32,11 @@ function backfillReleaseDates(notes, releaseDates) {
   );
 }
 
-// Only these known files from a successful main build reach the public site.
+// Only these known files from a promoted (or legacy) main release reach the public site.
 export async function publishUpdate(
   artifact,
   output,
-  run,
+  target,
   previous = null,
   notes = null,
   releaseDates = null,
@@ -44,9 +44,15 @@ export async function publishUpdate(
   const release = JSON.parse(
     await readFile(join(artifact, "release.json"), "utf8"),
   );
+  const expectedVersion =
+    target.version ??
+    (Number.isInteger(target.run_number) ? `0.3.${target.run_number}` : null);
+  const expectedCommit = target.commit ?? target.head_sha ?? null;
   if (
-    release.version !== `0.3.${run.run_number}` ||
-    release.commit !== run.head_sha ||
+    !expectedVersion ||
+    !expectedCommit ||
+    release.version !== expectedVersion ||
+    release.commit !== expectedCommit ||
     !/^[a-f0-9]{40}$/.test(release.commit)
   ) {
     throw new Error(
@@ -71,8 +77,8 @@ export async function publishUpdate(
   ) {
     datesByVersion.set(previous.version, previous.pub_date);
   }
-  if (run.updated_at) {
-    datesByVersion.set(release.version, run.updated_at);
+  if (target.updated_at) {
+    datesByVersion.set(release.version, target.updated_at);
   }
   await writeFile(
     join(output, "latest.json"),
@@ -83,7 +89,7 @@ export async function publishUpdate(
           previous?.version === release.version
             ? backfillReleaseDates(previous.notes, datesByVersion)
             : [
-                `${versionHeading(release.version, run.updated_at)}\n\n${notes ?? release.notes}`,
+                `${versionHeading(release.version, target.updated_at)}\n\n${notes ?? release.notes}`,
                 previous &&
                   (previous.notes.startsWith("## Version ")
                     ? backfillReleaseDates(previous.notes, datesByVersion)
@@ -91,7 +97,7 @@ export async function publishUpdate(
               ]
                 .filter(Boolean)
                 .join("\n\n"),
-        pub_date: run.updated_at,
+        pub_date: target.updated_at,
         platforms: {
           "darwin-aarch64": {
             signature,

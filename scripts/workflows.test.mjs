@@ -40,38 +40,54 @@ test("all GitHub Actions in .github/workflows are pinned to full 40-character co
   );
 });
 
-test("build-macos.yml guards signing to mergetray/mergetray main and uses the 0.3.N updater version scheme", async () => {
+test("production releases require promoting a preview (no independent build-macos.yml) and verify artifacts on Linux", async () => {
+  await assert.rejects(
+    readFile(new URL("build-macos.yml", workflowsDir), "utf8"),
+    { code: "ENOENT" },
+    "Expected build-macos.yml to be removed so production builds cannot bypass previews",
+  );
   const content = await readFile(
-    new URL("build-macos.yml", workflowsDir),
+    new URL("promote-release.yml", workflowsDir),
     "utf8",
   );
   assert.match(
     content,
-    /\n  build:\n    if: github\.repository == 'mergetray\/mergetray' && github\.ref == 'refs\/heads\/main'\n/,
-    "Expected build-macos.yml build job to guard signing to mergetray/mergetray refs/heads/main",
+    /^name: Promote preview to production$/m,
+    "Expected promote-release.yml to be named Promote preview to production",
   );
   assert.match(
     content,
-    /\n    runs-on: blacksmith-6vcpu-macos-26\n/,
-    "Expected build-macos.yml release builds to run on blacksmith-6vcpu-macos-26",
-  );
-  assert.ok(
-    !content.includes("0.2.${process.env.GITHUB_RUN_NUMBER}"),
-    "Expected build-macos.yml to stop emitting 0.2.N versions",
+    /\n  promote:\n    if: github\.repository == 'mergetray\/mergetray' && github\.ref == 'refs\/heads\/main'\n/,
+    "Expected promote-release.yml promote job to guard promotion to mergetray/mergetray refs/heads/main",
   );
   assert.match(
     content,
-    /\n          version: 0\.3\.\$\{\{ github\.run_number \}\}\n/,
-    "Expected build-macos.yml to build version 0.3.N",
+    /\n    runs-on: ubuntu-26\.04\n/,
+    "Expected promote-release.yml to promote the already-signed preview artifact on Linux without rebuilding",
   );
-  assert.equal(
-    content.match(/0\.3\.\$\{process\.env\.GITHUB_RUN_NUMBER\}/g)?.length,
-    1,
-    "Expected build-macos.yml to write the same 0.3.N version to release.json",
+  assert.doesNotMatch(
+    content,
+    /build-macos-app|TAURI_SIGNING_PRIVATE_KEY|APPLE_CERTIFICATE/,
+    "Expected promote-release.yml never to rebuild or re-sign binaries",
+  );
+  assert.match(
+    content,
+    /name: MergeTray-update-\$\{\{ steps\.select\.outputs\.version \}\}-\$\{\{ steps\.select\.outputs\.commit \}\}/,
+    "Expected promote-release.yml to encode both promoted version and commit in its update artifact name",
+  );
+  assert.match(
+    content,
+    /node scripts\/promote-release\.mjs select/,
+    "Expected promote-release.yml to select a verified preview build",
+  );
+  assert.match(
+    content,
+    /node scripts\/promote-release\.mjs prepare/,
+    "Expected promote-release.yml to verify the preview artifact signature and metadata before publishing",
   );
 });
 
-test("preview-macos.yml is manual, builds main only, and stays off the stable feed", async () => {
+test("preview-macos.yml is manual, builds main only on macOS, uploads a promotable preview artifact, and stays off the stable feed", async () => {
   const content = await readFile(
     new URL("preview-macos.yml", workflowsDir),
     "utf8",
@@ -81,12 +97,22 @@ test("preview-macos.yml is manual, builds main only, and stays off the stable fe
     content,
     /\n    if: github\.repository == 'mergetray\/mergetray' && github\.ref == 'refs\/heads\/main'\n/,
   );
+  assert.match(
+    content,
+    /\n    runs-on: blacksmith-6vcpu-macos-26\n/,
+    "Expected preview-macos.yml to build on blacksmith-6vcpu-macos-26",
+  );
   assert.match(content, /--prerelease --latest=false/);
-  // The website publishes the newest build-macos.yml run by these names.
-  assert.doesNotMatch(content, /MergeTray-update-|release\.json/);
+  assert.match(
+    content,
+    /name: MergeTray-preview-\$\{\{ steps\.version\.outputs\.version \}\}/,
+    "Expected preview-macos.yml to upload a promotable preview artifact named after its version",
+  );
+  // The website publishes only from promote-release.yml's MergeTray-update-* artifact.
+  assert.doesNotMatch(content, /MergeTray-update-/);
   const website = await readFile(new URL("website.yml", workflowsDir), "utf8");
-  assert.match(website, /workflows: \[Build macOS app\]/);
-  assert.doesNotMatch(content, /^name: Build macOS app$/m);
+  assert.match(website, /workflows: \[Promote preview to production\]/);
+  assert.doesNotMatch(content, /^name: Promote preview to production$/m);
 });
 
 test("website.yml guards Pages deployment and update publication to mergetray/mergetray", async () => {

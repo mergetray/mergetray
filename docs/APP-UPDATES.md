@@ -3,12 +3,23 @@
 See also the [local updater test harness](LOCAL-UPDATER.md) for running packaged
 updater verification locally.
 
-Manually run **Actions → Build macOS app → Run workflow** on `main` to publish
-an update. Merges do not trigger app builds. Each run checks the full gate and
-builds an Apple Silicon app with version
-`0.3.<Build macOS app workflow run number>`. The version is embedded in the app
-and the release metadata; rerunning a workflow keeps its version. Local builds
-keep their existing configuration and do not require the release signing key.
+Production releases are promoted from verified preview builds — there is no
+independent production build workflow. To ship a release:
+
+1. Manually run **Actions → Build macOS preview → Run workflow** on `main` to
+   build, sign, notarize, and publish an Apple Silicon build to the Preview
+   channel.
+2. Verify that build on the Preview channel.
+3. Manually run **Actions → Promote preview to production → Run workflow** on
+   `main` (leave `version` blank to promote the latest preview, or specify an
+   earlier unpromoted preview version).
+
+Merges do not trigger app builds. Each preview run builds an Apple Silicon app
+with the next monotonic `0.3.<N>` version above both the latest Stable release
+and the latest published preview (no `-preview` suffix in the binary, so the
+exact signed and notarized archive can be promoted byte-for-byte without
+rebuilding). Local builds keep their existing configuration and do not require
+the release signing key.
 `pnpm install:app` refuses to replace an app with a different version, including
 a CI `0.3.N` app, with the local `0.1.0` build. It checks again after building,
 before replacement. Use in-app updates for CI builds and `pnpm dev` for isolated
@@ -17,18 +28,28 @@ development; the local installer does not join the update feed.
 CI merges `tauri.updater.conf.json`, signs the Tauri updater package with
 `TAURI_SIGNING_PRIVATE_KEY` from repository Actions secrets, verifies the
 archive's extracted app with `codesign` and checks that `LICENSE`, `NOTICE`, and
-`THIRD-PARTY-LICENSES.txt` are bundled in `Contents/Resources/`, and publishes
-the signed archive (`MergeTray.app.tar.gz`, `MergeTray.app.tar.gz.sig`, and
-`release.json`) to a GitHub Release (`v0.3.N`) on `mergetray/mergetray`. Signing
-and publishing are guarded to `mergetray/mergetray` on `refs/heads/main`, so
-forks and manual dispatches of other branches are skipped and never signed or
+`THIRD-PARTY-LICENSES.txt` are bundled in `Contents/Resources/`, uploads the
+signed archive (`MergeTray.app.tar.gz`, `MergeTray.app.tar.gz.sig`, and
+`release.json`) as a 90-day Actions artifact (`MergeTray-preview-<version>`),
+and publishes it to the `preview` GitHub prerelease. Signing, publishing, and
+promotion are guarded to `mergetray/mergetray` on `refs/heads/main`, so forks
+and manual dispatches of other branches are skipped and never signed or
 published.
 
-`apps/website/updates/notes.txt` is embedded in each build artifact's
+When **Promote preview to production** (`promote-release.yml`) runs on Linux, it
+downloads the matching unexpired `MergeTray-preview-<version>` artifact from the
+successful `preview-macos.yml` run on `main`, checks that its version is newer
+than the latest Stable release and its commit is not behind Stable, verifies its
+Ed25519 minisign signature against `apps/desktop/src-tauri/tauri.updater.conf.json`,
+uploads `MergeTray-update-<version>-<commit>` for the website workflow, and
+publishes the GitHub Release (`v<version>`) targeting the preview's build commit
+with release notes collected from GitHub's compare API.
+
+`apps/website/updates/notes.txt` is embedded in each preview artifact's
 `release.json` as initial/fallback release notes. When
 `scripts/build-website.mjs` publishes a newer version than the currently live
 `https://mergetray.com/updates/latest.json`, it collects the commit subjects
-between the previous published commit and the new build commit via GitHub's
+between the previous published commit and the promoted build commit via GitHub's
 compare API and prepends them to the previous release notes in `latest.json`
 (see `scripts/publish-update.mjs`). If the previous commit does not exist in
 the current repository (HTTP 404, such as the first release from a fresh public
@@ -37,16 +58,17 @@ release notes history. Keep `notes.txt` accurate as the baseline summary when
 no prior manifest or shared git history exists.
 
 The website workflow (`.github/workflows/website.yml`) selects the newest
-successful manual `main` build, downloads its signed artifact using its
-short-lived GitHub token, checks its commit and version, and copies only the
-archive and generated manifest into GitHub Pages. Neither the signing key nor a
-GitHub token is published. Publishing a partial/expired release fails the
-workflow and leaves the deployed site in place. The website and update package
-deploy together, after the app build succeeds. This coupling avoids publishing
-a feed ahead of its package. To deploy the current site independently, manually
-dispatch **Publish website**; it reuses the latest successful `main` package.
-If that artifact has expired, first build `main` again. See
-[website and build feed](WEBSITE.md).
+successful manual **Promote preview to production** run on `main` (falling back
+to historical `build-macos.yml` runs until the first promotion completes),
+downloads its signed artifact using its short-lived GitHub token, checks its
+commit and version, and copies only the archive and generated manifest into
+GitHub Pages. Neither the signing key nor a GitHub token is published.
+Publishing a partial/expired release fails the workflow and leaves the deployed
+site in place. The website and update package deploy together, after promotion
+succeeds. This coupling avoids publishing a feed ahead of its package. To deploy
+the current site independently, manually dispatch **Publish website**; it reuses
+the latest promoted package. If that artifact has expired, build and promote a
+new preview first. See [website and build feed](WEBSITE.md).
 
 - Feed: `https://mergetray.com/updates/latest.json`
 - Package: `https://mergetray.com/updates/<full commit>/MergeTray.app.tar.gz`
@@ -110,25 +132,29 @@ fresh key on every build or commit a private key.
 
 ## Preview builds
 
-The Preview channel offers builds of `main` before they are released. It is the
-same app, with the same bundle identifier, data, and worktrees, reading a
-different feed. People choose it in Settings → General → App updates.
+The Preview channel offers builds of `main` before they are promoted to Stable.
+It is the same app, with the same bundle identifier, data, and worktrees,
+reading a different feed. People choose it in Settings → General → App updates,
+and the sidebar footer displays a **Preview** tag while on the Preview channel.
 
 Manually run **Actions → Build macOS preview → Run workflow** on `main` to
-publish one. Merges do not trigger it. It signs and notarizes exactly as a
-release does (both use `.github/actions/build-macos-app`), but skips the full
-check, which the merge queue already ran. It uploads the package and
-`latest.json` to the GitHub prerelease tagged `preview`, and never touches the
-website, the stable feed, or the latest release. The `preview` tag stays on the
-first commit published; the release notes name the current one.
+publish one. Merges do not trigger it. It signs and notarizes via
+`.github/actions/build-macos-app` and skips the full check, which the merge
+queue already ran. It uploads the package and `latest.json` to the GitHub
+prerelease tagged `preview` and stores a 90-day `MergeTray-preview-<version>`
+artifact for promotion, without touching the website, the stable feed, or the
+latest release. The `preview` tag stays on the first commit published; the
+release notes name the current one.
 
 - Feed: `https://github.com/mergetray/mergetray/releases/download/preview/latest.json`
-- Version: `0.3.<latest Build macOS app run number + 1>-preview.<N>`, starting at `1` for each target release and incrementing for each additional preview of that release
+- Version: `0.3.<max(latest stable patch, latest preview patch) + 1>`
 
-That version sorts after every stable build started so far and before the next
-one. So a preview moves on to the next release, and is never offered an older
-one. Start a new run instead of rerunning an old one: the workflow refuses to
-publish a commit older than the latest stable build or an existing newer preview.
+Because every preview carries its final clean `0.3.<N>` version, promoting a
+preview to Stable publishes the exact signed binary without rebuilding, and
+people already running that preview don't have to download or restart again.
+Stable version numbers skip unpromoted previews. Start a new preview run instead
+of rerunning an old one: the workflow refuses to publish a commit older than the
+latest stable release or an existing newer preview.
 
 Going back to Stable takes effect at the next release, because a preview has
 usually migrated the database. Fix a bad preview by fixing `main` and publishing
