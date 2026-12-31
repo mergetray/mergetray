@@ -233,6 +233,37 @@ pub enum Action {
     },
     /// Puts Dingus back on the bundled persona.
     ResetDingusPersona,
+    /// Saves a skin for Dingus, or replaces a saved one's look (`skin_id`) when refining it.
+    SaveDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+        name: String,
+        #[serde(default)]
+        description: String,
+        source: String,
+        picture: String,
+    },
+    RenameDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        name: String,
+    },
+    /// Edits what a skin was asked to be, without rewriting the skin.
+    DescribeDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+        description: String,
+    },
+    DeleteDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// Puts a saved skin on Dingus, or the wizard when `skin_id` is empty.
+    UseDingusSkin {
+        #[serde(default)]
+        skin_id: Option<crate::ids::DingusSkinId>,
+    },
+    /// Saves the skin in a shared skin file's `contents` as a new skin.
+    ImportDingusSkin {
+        contents: String,
+    },
     /// Enable or disable host remote access and optionally update its listen port.
     SetRemoteAccessConfig {
         enabled: bool,
@@ -400,6 +431,25 @@ pub enum Action {
         title: String,
         body: String,
         staged: bool,
+    },
+    /// Merge the stream's branch into the main branch of a repository with no
+    /// GitHub remote, in its main checkout: a fast-forward when it can be,
+    /// otherwise a merge commit. Refused, leaving everything as it was, when
+    /// the stream has uncommitted changes or nothing to merge, or the main
+    /// checkout isn't on the main branch, has uncommitted changes, or the
+    /// merge would conflict. Only a person can merge, and it isn't undone.
+    MergeIntoBase {
+        stream_id: StreamId,
+    },
+    /// Commit every uncommitted change in the stream's worktree with the
+    /// message given (`paths` must be all of them), then merge as
+    /// `MergeIntoBase` does. What would refuse the merge whatever was
+    /// committed refuses before committing. Only a person can do it.
+    CommitAndMergeIntoBase {
+        stream_id: StreamId,
+        paths: Vec<String>,
+        title: String,
+        body: String,
     },
     /// Comment on a line of the stream's diff. `line_text` is that line, so
     /// the comment can find it again as the code moves.
@@ -579,6 +629,11 @@ pub enum Action {
         stream_id: StreamId,
         kind: crate::domain::StreamKind,
     },
+    /// Pin or unpin the stream at the top of the sidebar.
+    SetStreamPinned {
+        stream_id: StreamId,
+        pinned: bool,
+    },
     /// Link another external source to an existing stream, such as a second
     /// issue that will be solved in the same pull request. The first issue a
     /// person links moves a stream that hasn't started work to the issue's
@@ -680,6 +735,13 @@ pub enum Action {
         #[serde(default)]
         teardown_command: Option<String>,
     },
+    /// Stop and start again the servers this stream runs, or one of them, so
+    /// a dev server that missed new files (such as new routes) serves them.
+    RestartPreview {
+        stream_id: StreamId,
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
+    },
     /// Tap, swipe, type, or press a button in the simulator a stream's server
     /// runs in.
     SimulatorInput {
@@ -703,6 +765,97 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         provider: Option<SessionProvider>,
+    },
+    /// Start an agent session that finds the components the stream's
+    /// repository already has and describes them in `.mergetray/`, so the
+    /// Design canvas can list and show them.
+    DetectDesignSystem {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        packages: Vec<String>,
+    },
+    /// Start an agent session that writes a starter set of components for the
+    /// stream's repository, for a repository without any, and describes them in
+    /// `.mergetray/` like `DetectDesignSystem`.
+    CreateDesignSystem {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+    },
+    /// Make a sketch of the stream's repository and open it in the stream.
+    CreateSketch {
+        stream_id: StreamId,
+        name: String,
+    },
+    /// Rename a sketch. Its folder keeps the key it was made with.
+    RenameSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    /// Put the repository's sketches in this order; any left out follow.
+    ReorderSketches {
+        stream_id: StreamId,
+        sketch_ids: Vec<crate::ids::SketchId>,
+    },
+    /// Delete a sketch and its drafts, wherever it's open.
+    DeleteSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// Open a sketch in the stream's worktree, saving it back from the
+    /// stream that had it open.
+    OpenSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// One gesture on a sketch open in the stream: its changes to the drafts,
+    /// written all at once or not at all. One step of undo.
+    EditDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        ops: Vec<crate::sketches::DraftOp>,
+    },
+    /// Give an id to each element in the sketch's drafts that has none, such
+    /// as one an agent added, so the canvas can select it. Not a step of undo.
+    StampDraftIds {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// Undo (or with `redo`, redo) the sketch's last gesture.
+    UndoDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        #[serde(default)]
+        redo: bool,
+    },
+    /// Turn a drawn frame into a real component in the stream's worktree,
+    /// with an instance in its place, and start an agent that writes its
+    /// design file.
+    ConvertDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        node: String,
+        name: String,
+        /// Where under `components/` it goes, such as `ui`.
+        folder: String,
+        #[serde(default)]
+        props: Vec<crate::sketches::DraftProp>,
+    },
+    /// Start an agent session that adds the design tokens a person approved
+    /// to the stream's repository's own theme (Tailwind `@theme` or config,
+    /// or CSS variables), light and dark, without changing any usage.
+    AddDesignTokens {
+        stream_id: StreamId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        provider: Option<SessionProvider>,
+        tokens: Vec<crate::design_tokens::ApprovedToken>,
     },
     /// Save what preview setup found for the stream's repository: the
     /// command that serves it, or why it can't be served.
@@ -1404,6 +1557,27 @@ impl Action {
                 "key": "[redacted]",
             })
             .to_string(),
+            // A skin's module and picture stay out of the action log; their sizes are enough.
+            Self::SaveDingusSkin {
+                skin_id,
+                name,
+                description,
+                source,
+                picture,
+            } => serde_json::json!({
+                "type": "save_dingus_skin",
+                "skinId": skin_id,
+                "name": name,
+                "description": description,
+                "sourceBytes": source.len(),
+                "pictureBytes": picture.len(),
+            })
+            .to_string(),
+            Self::ImportDingusSkin { contents } => serde_json::json!({
+                "type": "import_dingus_skin",
+                "contentsBytes": contents.len(),
+            })
+            .to_string(),
             // Typed text can be a password, so the log keeps only its length.
             Self::SimulatorInput {
                 stream_id,
@@ -1451,6 +1625,10 @@ impl Action {
             | Self::RenameDevice { .. }
             | Self::SetDingusPersona { .. }
             | Self::ResetDingusPersona
+            | Self::RenameDingusSkin { .. }
+            | Self::DescribeDingusSkin { .. }
+            | Self::DeleteDingusSkin { .. }
+            | Self::UseDingusSkin { .. }
             | Self::SetRemoteAccessConfig { .. }
             | Self::CreatePairingCode
             | Self::CancelPairingCode
@@ -1474,6 +1652,8 @@ impl Action {
             | Self::SetInvolvement { .. }
             | Self::SetAttention { .. }
             | Self::CommitChanges { .. }
+            | Self::MergeIntoBase { .. }
+            | Self::CommitAndMergeIntoBase { .. }
             | Self::AddReviewComment { .. }
             | Self::AddReviewFinding { .. }
             | Self::ReportReviewCoverage { .. }
@@ -1500,6 +1680,7 @@ impl Action {
             | Self::SetNote { .. }
             | Self::SetWorkType { .. }
             | Self::SetStreamKind { .. }
+            | Self::SetStreamPinned { .. }
             | Self::LinkSource { .. }
             | Self::UnlinkSource { .. }
             | Self::RefreshSource { .. }
@@ -1516,8 +1697,21 @@ impl Action {
             | Self::CloseTerminal { .. }
             | Self::StartPreview { .. }
             | Self::StopPreview { .. }
+            | Self::RestartPreview { .. }
             | Self::EditPageStyles { .. }
             | Self::SetUpPreview { .. }
+            | Self::DetectDesignSystem { .. }
+            | Self::CreateDesignSystem { .. }
+            | Self::CreateSketch { .. }
+            | Self::RenameSketch { .. }
+            | Self::ReorderSketches { .. }
+            | Self::DeleteSketch { .. }
+            | Self::OpenSketch { .. }
+            | Self::EditDraft { .. }
+            | Self::UndoDraft { .. }
+            | Self::StampDraftIds { .. }
+            | Self::ConvertDraft { .. }
+            | Self::AddDesignTokens { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
             | Self::CloseSetupTerminal { .. }
@@ -1653,6 +1847,16 @@ pub enum ActionOutcome {
     DingusPersonaSaved {
         persona: crate::sessions::DingusPersona,
     },
+    DingusSkinSaved {
+        skin: crate::dingus_skins::DingusSkin,
+    },
+    DingusSkinDeleted {
+        skin_id: crate::ids::DingusSkinId,
+    },
+    /// The skin Dingus wears now; none means the wizard.
+    DingusSkinChosen {
+        skin_id: Option<crate::ids::DingusSkinId>,
+    },
     RemoteAccessConfigSaved {
         config: crate::remote_access::RemoteAccessConfig,
     },
@@ -1741,6 +1945,9 @@ pub enum ActionOutcome {
     StreamKindSet {
         stream: Stream,
     },
+    StreamPinnedSet {
+        stream: Stream,
+    },
     /// The context doc's text or its waiting proposals changed.
     ContextChanged {
         stream: Stream,
@@ -1757,9 +1964,30 @@ pub enum ActionOutcome {
         stream: Stream,
         comment_id: crate::ids::ContextCommentId,
     },
+    /// The repository's sketches, after one was made, renamed, reordered,
+    /// deleted or opened. `sketch_id` is the one made, renamed or opened.
+    SketchesChanged {
+        stream_id: StreamId,
+        sketches: Vec<crate::sketches::Sketch>,
+        sketch_id: Option<crate::ids::SketchId>,
+    },
+    /// A sketch's board after a gesture (or its undo). `created` names the
+    /// layers the gesture's creating ops made, in order.
+    DraftEdited {
+        stream_id: StreamId,
+        board: Box<crate::sketches::SketchBoard>,
+        created: Vec<String>,
+    },
     ChangesCommitted {
         stream: Stream,
         sha: String,
+    },
+    /// The stream's branch is in the main branch now, at `sha`.
+    MergedIntoBase {
+        stream: Stream,
+        into: String,
+        sha: String,
+        fast_forward: bool,
     },
     PageStylesEdited {
         stream_id: StreamId,
@@ -1936,9 +2164,11 @@ impl ActionOutcome {
             | Self::InvolvementSet { stream, .. }
             | Self::AttentionSet { stream }
             | Self::ChangesCommitted { stream, .. }
+            | Self::MergedIntoBase { stream, .. }
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
             | Self::StreamKindSet { stream }
+            | Self::StreamPinnedSet { stream }
             | Self::ContextChanged { stream, .. }
             | Self::AgentContextEdited { stream, .. }
             | Self::ContextCommentsChanged { stream, .. }
@@ -1975,6 +2205,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCreated { .. }
             | Self::PairingCodeCancelled
@@ -1984,6 +2217,8 @@ impl ActionOutcome {
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SketchesChanged { .. }
+            | Self::DraftEdited { .. }
             | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
@@ -2035,6 +2270,9 @@ impl ActionOutcome {
             | Self::DeviceRenamed { .. }
             | Self::VoiceKeyChanged { .. }
             | Self::DingusPersonaSaved { .. }
+            | Self::DingusSkinSaved { .. }
+            | Self::DingusSkinDeleted { .. }
+            | Self::DingusSkinChosen { .. }
             | Self::RemoteAccessConfigSaved { .. }
             | Self::PairingCodeCancelled
             | Self::PairedDeviceRevoked { .. }
@@ -2059,11 +2297,15 @@ impl ActionOutcome {
             | Self::NoteSet { .. }
             | Self::WorkTypeSet { .. }
             | Self::StreamKindSet { .. }
+            | Self::StreamPinnedSet { .. }
             | Self::ContextChanged { .. }
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
+            | Self::MergedIntoBase { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SketchesChanged { .. }
+            | Self::DraftEdited { .. }
             | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }

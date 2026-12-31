@@ -1,5 +1,5 @@
 //! Git views of a stream's work. Diff contents are computed, never stored.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,26 @@ pub struct StreamCode {
     /// A git merge, rebase, cherry-pick, revert, sequencer, or bisect is in progress.
     #[serde(default)]
     pub operation_in_progress: bool,
+    /// Once the stream's branch has merged: where it went. Its changes are
+    /// then read against the base it merged from, not the base branch now.
+    pub merged: Option<CodeMerge>,
+}
+
+/// Where a stream's branch merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CodeMerge {
+    /// The branch it merged into, such as `main`.
+    pub into: String,
+    /// The commit it landed as, full or abbreviated, when known.
+    pub commit: Option<String>,
+}
+
+/// What a stream's changes are read against.
+pub(crate) struct BranchBase {
+    pub(crate) commit: String,
+    pub(crate) merged: Option<CodeMerge>,
 }
 
 /// The session turn a last-turn diff came from.
@@ -251,6 +271,111 @@ impl Reader<'_> {
         Ok(self.git.merge_base(self.worktree, &base, head)?)
     }
 
+    /// For a branch already in its base branch: the merge base it had right
+    /// before merging, and the commit that merged it. That's the first parent
+    /// of the base branch's earliest first-parent commit that contains `head`
+    /// (`merge_commit` when it's known and does). None for a fast-forward,
+    /// whose first parent is a branch commit.
+    fn base_before_merge(
+        &self,
+        environment: &Environment,
+        head: &str,
+        merge_commit: Option<&str>,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        let known = match merge_commit {
+            Some(rev) => self.git.resolve_commit(self.worktree, rev)?,
+            None => None,
+        };
+        let merge = match known {
+            Some(commit)
+                if commit != head && self.git.is_ancestor(self.worktree, head, &commit)? =>
+            {
+                Some(commit)
+            }
+            _ => {
+                let tip = resolve_base_ref(&self.git, self.worktree, &environment.base_ref)?;
+                let head = crate::tools::git::check_ref_arg(head, "revision")?;
+                let tip = crate::tools::git::check_ref_arg(&tip, "revision")?;
+                self.read(&[
+                    "rev-list",
+                    "--first-parent",
+                    "--ancestry-path",
+                    "--reverse",
+                    "--end-of-options",
+                    &format!("{head}..{tip}"),
+                    "--",
+                ])?
+                .lines()
+                .next()
+                .map(ToOwned::to_owned)
+            }
+        };
+        let Some(merge) = merge else {
+            return Ok(None);
+        };
+        let Some(parent) = self
+            .git
+            .resolve_commit(self.worktree, &format!("{merge}^1"))?
+        else {
+            return Ok(None);
+        };
+        let base = self.git.merge_base(self.worktree, head, &parent)?;
+        Ok((base != head).then_some((base, merge)))
+    }
+
+    /// Whether `head` has moved on from where the stream started.
+    fn moved_past_start(&self, environment: &Environment, head: &str) -> Result<bool, CoreError> {
+        Ok(!environment.base_commit.is_empty()
+            && head != environment.base_commit
+            && self
+                .git
+                .resolve_commit(self.worktree, &environment.base_commit)?
+                .is_some()
+            && self
+                .git
+                .is_ancestor(self.worktree, &environment.base_commit, head)?)
+    }
+
+    /// Whether anything was committed on the stream's branch itself, by its
+    /// reflog. Catching up with the base branch (a fast-forward pull, merge,
+    /// or rebase with nothing of its own, or a reset) commits nothing there.
+    /// False when the branch has no reflog.
+    fn committed_on_branch(&self, environment: &Environment) -> Result<bool, CoreError> {
+        if environment.branch.is_empty() {
+            return Ok(false);
+        }
+        let branch = format!("refs/heads/{}", environment.branch);
+        let branch = crate::tools::git::check_ref_arg(&branch, "branch")?;
+        let output = self
+            .command(&[
+                "reflog",
+                "show",
+                "--format=%gs",
+                "--end-of-options",
+                branch,
+                "--",
+            ])
+            .output()?;
+        Ok(output.success
+            && output.stdout.lines().any(|subject| {
+                ["commit:", "commit (", "cherry-pick:", "revert:"]
+                    .iter()
+                    .any(|kind| subject.starts_with(kind))
+            }))
+    }
+
+    /// Whether `head` is `commit` or behind it. True when `commit` is unknown
+    /// or not here to compare with.
+    fn is_in_commit(&self, head: &str, commit: &str) -> Result<bool, CoreError> {
+        if commit.is_empty() {
+            return Ok(true);
+        }
+        match self.git.resolve_commit(self.worktree, commit)? {
+            Some(commit) => Ok(self.git.is_ancestor(self.worktree, head, &commit)?),
+            None => Ok(true),
+        }
+    }
+
     /// During an in-progress merge that brings in commits from the base branch,
     /// diff the Branch lens against the incoming base commit so unrelated
     /// upstream changes stay out of the stream's diff.
@@ -321,6 +446,11 @@ impl Reader<'_> {
 
     /// Raw paths and their patches come from one Git invocation, including during edits.
     fn tracked(&self, revisions: &[&str]) -> Result<Vec<CodeFile>, CoreError> {
+        self.tracked_in(revisions, &[])
+    }
+
+    /// [`Self::tracked`] for only `paths` (every path when empty).
+    fn tracked_in(&self, revisions: &[&str], paths: &[&str]) -> Result<Vec<CodeFile>, CoreError> {
         let mut args = PATCH.to_vec();
         // Working-tree paths also drive staging, which needs both sides of a rename.
         if revisions.len() != 2 || revisions.contains(&"--cached") {
@@ -338,6 +468,7 @@ impl Reader<'_> {
         args.push("--end-of-options");
         args.extend(refs);
         args.push("--");
+        args.extend(paths.iter().copied());
         parse_tracked(&self.read(&args)?)
     }
 
@@ -643,6 +774,119 @@ fn parse_commit(record: &str) -> CodeCommit {
 }
 
 impl Core {
+    /// What the stream's changes are read against at `head`. An open stream's
+    /// branch is read against its live merge base with the base branch. Once
+    /// it merged, that base is `head` itself (or for a squash or rebase, the
+    /// same as before), so a merged stream is read against the base recorded
+    /// when it merged, or else the one GitHub's merge commit implies, or else
+    /// where the stream started. With no record and no merged pull request, a
+    /// branch its base branch contains counts as merged once it moved past
+    /// where it started with work of its own: something committed on the
+    /// branch, or the stream closed as done. Commits since a pull request merged make the stream open again.
+    pub(crate) fn branch_base(
+        &self,
+        reader: &Reader<'_>,
+        environment: &Environment,
+        head: &str,
+    ) -> Result<BranchBase, CoreError> {
+        let live = reader.base_commit(environment, head)?;
+        if environment.kind == EnvironmentKind::LocalCheckout {
+            return Ok(BranchBase {
+                commit: live,
+                merged: None,
+            });
+        }
+        let (recorded, pull, resolved) = {
+            let conn = self.lock()?;
+            (
+                crate::stream_merges::load(&conn, environment.stream_id)?,
+                crate::pulls::store::for_stream(&conn, environment.stream_id)?,
+                db::load_stream(&conn, environment.stream_id)?
+                    .and_then(|stream| stream.closure)
+                    .is_some_and(|closure| {
+                        closure.reason != Some(crate::domain::ClosureReason::Cancelled)
+                    }),
+            )
+        };
+        if let Some(merge) = recorded.filter(|merge| merge.head == head) {
+            return Ok(BranchBase {
+                commit: merge.base,
+                merged: Some(CodeMerge {
+                    into: merge.into_branch,
+                    commit: Some(merge.merge_commit),
+                }),
+            });
+        }
+        let open = BranchBase {
+            commit: live.clone(),
+            merged: None,
+        };
+        let Some(pull) =
+            pull.filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged)
+        else {
+            // No record and no merged pull request, as for a local merge made
+            // before merges were recorded: a branch its base branch now
+            // contains has merged if it has work of its own, committed on the
+            // branch or closed as done. A branch that only caught up with its
+            // base branch, before committing anything, is still open.
+            if live != head
+                || !reader.moved_past_start(environment, head)?
+                || !(resolved || reader.committed_on_branch(environment)?)
+            {
+                return Ok(open);
+            }
+            // A fast-forward landed as `head`, read from where the stream started.
+            let (commit, merge) = reader
+                .base_before_merge(environment, head, None)?
+                .unwrap_or_else(|| (environment.base_commit.clone(), head.to_owned()));
+            return Ok(BranchBase {
+                commit,
+                merged: Some(CodeMerge {
+                    into: environment
+                        .base_ref
+                        .strip_prefix("origin/")
+                        .unwrap_or(&environment.base_ref)
+                        .to_owned(),
+                    commit: Some(merge),
+                }),
+            });
+        };
+        // Work on the branch since it merged (commits after the merge, or a
+        // later base branch pulled in) is an open stream's again.
+        if !reader.is_in_commit(head, &pull.snapshot.head_sha)? {
+            return Ok(open);
+        }
+        let mut merged = CodeMerge {
+            into: pull.snapshot.base_branch.clone(),
+            commit: pull
+                .snapshot
+                .timeline
+                .iter()
+                .rev()
+                .find(|item| item.kind == crate::pulls::TimelineKind::Merged)
+                .and_then(|item| item.sha.clone()),
+        };
+        // A squash or rebase leaves the branch out of the base branch, as
+        // does a merge not fetched yet: its live merge base still holds.
+        if live != head {
+            return Ok(BranchBase {
+                commit: live,
+                merged: Some(merged),
+            });
+        }
+        let commit = match reader.base_before_merge(environment, head, merged.commit.as_deref())? {
+            Some((base, merge)) => {
+                merged.commit = merged.commit.take().or(Some(merge));
+                base
+            }
+            None => environment.base_commit.clone(),
+        };
+        Ok(BranchBase {
+            commit,
+            merged: Some(merged),
+        })
+    }
+
     /// The stream's checkout, if it has one MergeTray can read: its worktree
     /// or the local checkout, healthy. A standalone folder has no git history.
     pub(crate) fn code_checkout(
@@ -809,6 +1053,19 @@ pub(crate) struct ProbeInputs {
     pub(crate) latest_review: Option<crate::code_reviews::CodeReview>,
 }
 
+/// The stream's latest review whose comments are still shown: what its
+/// local review state is measured against.
+pub(crate) fn latest_review(
+    conn: &rusqlite::Connection,
+    stream: StreamId,
+) -> Result<Option<crate::code_reviews::CodeReview>, CoreError> {
+    use crate::code_reviews::ReviewKind;
+    Ok(crate::code_reviews::list(conn, stream)?
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == ReviewKind::Review && r.comments_cleared_at.is_none()))
+}
+
 fn outcome_to_probe(
     outcome: ProbedOutcome,
     inputs: &ProbeInputs,
@@ -855,19 +1112,26 @@ fn outcome_to_probe(
 
 impl Core {
     pub(crate) fn probe_inputs(&self, stream: StreamId) -> Result<ProbeInputs, CoreError> {
-        use crate::code_reviews::ReviewKind;
-        let conn = self.lock()?;
-        let pull = crate::pulls::store::for_stream(&conn, stream)?;
+        let (pull, merged_locally) = {
+            let conn = self.lock()?;
+            (
+                crate::pulls::store::for_stream(&conn, stream)?,
+                crate::local_merge::merged_into(&conn, stream)?,
+            )
+        };
+        // Merged through its pull request, or locally with nothing new since,
+        // its work is finished.
         let merged = pull
             .as_ref()
-            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged);
+            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged)
+            || self
+                .local_merge_still_current(stream, merged_locally)?
+                .is_some();
+        let conn = self.lock()?;
         let open = pull
             .filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
             .map(|pull| pull.snapshot);
-        let latest_review = crate::code_reviews::list(&conn, stream)?
-            .into_iter()
-            .rev()
-            .find(|r| r.kind == ReviewKind::Review && r.comments_cleared_at.is_none());
+        let latest_review = latest_review(&conn, stream)?;
         Ok(ProbeInputs {
             merged,
             open,
@@ -895,6 +1159,13 @@ impl Core {
             self.remote_hub.notify_git_changed(stream);
         }
         changed
+    }
+
+    /// Every stream's cached git observation.
+    pub(crate) fn cached_git_observations(&self) -> HashMap<StreamId, CachedGitObservation> {
+        self.local_git
+            .lock()
+            .map_or_else(|_poisoned| HashMap::new(), |cache| cache.clone())
     }
 
     pub(crate) fn cached_git_observation(&self, stream: StreamId) -> Option<CachedGitObservation> {
@@ -1196,6 +1467,43 @@ impl Core {
     }
 
     /// Reads current code from the stream's recorded environment. No fetch or writes.
+    /// Whether the stream has changes to `file` (from the repository's root)
+    /// in `environment`: since the branch left its base, committed or not, or
+    /// new. What Code's Branch view shows.
+    pub(crate) fn changed_in_stream(
+        &self,
+        environment: &Environment,
+        file: &str,
+    ) -> Result<bool, CoreError> {
+        let git = self.git()?;
+        let path = Path::new(&environment.path);
+        let reader = Reader {
+            git: self.git()?,
+            worktree: path,
+        };
+        let Some(head) = git.resolve_commit(path, "HEAD")? else {
+            return Ok(true);
+        };
+        // The Branch lens's own reads, for this one file, so a file Branch
+        // leaves out (such as one untracked with its content unchanged) isn't
+        // changed here either.
+        let merge_base = self.branch_base(&reader, environment, &head)?.commit;
+        let git_dir = git.git_dir(path)?;
+        let base = reader.branch_diff_base(environment, &git_dir, &merge_base)?;
+        let revisions = [base.as_str()];
+        let tracked = reader.tracked_in(&revisions, &[file])?;
+        let untracked = reader.paths(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            file,
+        ])?;
+        let files = reader.files(&revisions, tracked, &untracked)?;
+        Ok(files.iter().any(|each| each.path == file))
+    }
+
     pub fn stream_code(
         &self,
         stream_id: StreamId,
@@ -1216,7 +1524,10 @@ impl Core {
         let git_dir = git.git_dir(path)?;
         let operation_in_progress =
             crate::tools::git::Git::git_dir_has_operation_in_progress(&git_dir);
-        let merge_base = reader.base_commit(&environment, &head)?;
+        let BranchBase {
+            commit: merge_base,
+            merged,
+        } = self.branch_base(&reader, &environment, &head)?;
         let range = format!("{merge_base}..{head}");
         // A picked commit is read only once it's known to be in the history.
         let lens = reader.lens_revisions(&scope, &environment, &git_dir, &merge_base, &head)?;
@@ -1298,6 +1609,7 @@ impl Core {
             open_comments,
             unlisted_comments,
             operation_in_progress,
+            merged,
         }))
     }
 
@@ -1538,6 +1850,19 @@ pub(crate) struct CommittedChanges {
 }
 
 impl Core {
+    /// Every file in `worktree` that differs from HEAD, untracked ones
+    /// included.
+    pub(crate) fn uncommitted_paths(&self, worktree: &Path) -> Result<BTreeSet<String>, CoreError> {
+        let reader = Reader {
+            git: self.git()?,
+            worktree,
+        };
+        let mut changed =
+            reader.paths(&["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])?;
+        changed.extend(reader.paths(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        Ok(changed.into_iter().collect())
+    }
+
     /// Commits every uncommitted file, untracked ones included, for an action
     /// that records the commit inside its own `Core::commit` transaction.
     /// Returns `None` when there's nothing to commit. The caller holds the
@@ -1590,7 +1915,7 @@ impl Core {
     }
 
     /// The caller holds the stream's preparation guard and environment claim.
-    fn commit_paths_in(
+    pub(crate) fn commit_paths_in(
         &self,
         path: &Path,
         paths: &[String],

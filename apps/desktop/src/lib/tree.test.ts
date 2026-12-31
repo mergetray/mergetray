@@ -19,6 +19,8 @@ import {
   toggleStageState,
   buildTeamGroup,
   buildSnoozedGroup,
+  buildSidebarAttentionGroups,
+  activeAttentionGroups,
   type TrainRow,
 } from "./tree";
 import { overviewOrder } from "./overview";
@@ -422,5 +424,101 @@ describe("repository weaving", () => {
     const groups = buildForest([a, b], [localBare, remoteBare], { includeInactive: false });
     expect(groups).toHaveLength(2);
     expect(groups.map((g) => g.roots.map((n) => n.summary.stream.id))).toEqual([["a"], ["b"]]);
+  });
+});
+
+describe("pinned streams", () => {
+  it("pins root streams to the top of their repository group and pinned sub-streams above unpinned siblings", () => {
+    const recent = stream("recent", { repository: "r" });
+    recent.lastActivityAt = 500;
+    const pinnedOld = stream("pinned-old", { repository: "r", pinnedAt: 100 });
+    pinnedOld.lastActivityAt = 10;
+    const pinnedNew = stream("pinned-new", { repository: "r", pinnedAt: 200 });
+    pinnedNew.lastActivityAt = 5;
+    const firstChild = stream("child-1", { repository: "r", parent: "pinned-old" });
+    const pinnedChild = stream("child-pinned", {
+      repository: "r",
+      parent: "pinned-old",
+      pinnedAt: 150,
+    });
+    const lastChild = stream("child-2", { repository: "r", parent: "pinned-old" });
+
+    const groups = buildForest(
+      [recent, pinnedOld, pinnedNew, firstChild, pinnedChild, lastChild],
+      [],
+      { includeInactive: false },
+    );
+    const roots = groups[0]?.roots ?? [];
+    expect(roots.map((r) => r.summary.stream.id)).toEqual(["pinned-new", "pinned-old", "recent"]);
+    const pinnedOldNode = roots.find((r) => r.summary.stream.id === "pinned-old");
+    expect(pinnedOldNode?.children.map((c) => c.summary.stream.id)).toEqual([
+      "child-pinned",
+      "child-1",
+      "child-2",
+    ]);
+  });
+
+  it("places open unsnoozed pinned streams in a Pinned group at the top of Attention without duplicating them", () => {
+    const needsYou = stream("needs-you");
+    needsYou.status.group = "needs_you";
+    const pinnedIdle = stream("pinned-idle", { pinnedAt: 100 });
+    pinnedIdle.status.group = "idle";
+    const pinnedUrgent = stream("pinned-urgent", { pinnedAt: 200 });
+    pinnedUrgent.status.group = "needs_you";
+    const pinnedTeam = stream("pinned-team", { pinnedAt: 150 });
+    pinnedTeam.status.involvement = "team";
+    pinnedTeam.status.inInbox = false;
+    const pinnedSnoozed = stream("pinned-snoozed", { attention: "snoozed", pinnedAt: 300 });
+    pinnedSnoozed.status.inInbox = false;
+    const snooze = {
+      source: { id: "pinned-snoozed", title: "pinned-snoozed" },
+      scope: "stream" as const,
+      snoozedAt: 0,
+      wake: { kind: "time" as const, at: 1000 },
+    };
+    pinnedSnoozed.status.snooze = { effective: snooze, own: snooze, inherited: [] };
+    const pinnedDone = stream("pinned-done", { attention: "done", pinnedAt: 400 });
+    pinnedDone.status.inInbox = false;
+    pinnedDone.status.lifecycle.state = "done";
+
+    const all = [needsYou, pinnedIdle, pinnedUrgent, pinnedTeam, pinnedSnoozed, pinnedDone];
+    const groups = buildSidebarAttentionGroups(all, buildAttentionGroups(all));
+    expect(groups.map((g) => [g.label, sidebarOrder([g])])).toEqual([
+      ["Pinned", ["pinned-urgent", "pinned-team", "pinned-idle"]],
+      ["Needs you", ["needs-you"]],
+      ["Snoozed", ["pinned-snoozed"]],
+    ]);
+    // A Pinned group counts as attention so a phase section with pinned work stays open.
+    const onlyPinned = groups.filter((g) => g.key === "attention-pinned");
+    expect(needsAttention(onlyPinned)).toBe(true);
+  });
+
+  it("changes attentionActivity when a stream is pinned or unpinned so viewed placement updates immediately", () => {
+    const unpinned = stream("a");
+    const pinned = { ...unpinned, stream: { ...unpinned.stream, pinnedAt: 123 } };
+    expect(attentionActivity(pinned)).not.toBe(attentionActivity(unpinned));
+  });
+
+  it("excludes Team and Snoozed reference groups from activeAttentionGroups while keeping Pinned and inbox groups", () => {
+    const pinned = stream("pinned", { pinnedAt: 200 });
+    const needsYou = stream("needs-you");
+    needsYou.status.group = "needs_you";
+    const team = stream("team");
+    team.status.involvement = "team";
+    team.status.inInbox = false;
+    const snoozed = stream("snoozed", { attention: "snoozed", pinnedAt: 300 });
+    snoozed.status.inInbox = false;
+    const snooze = {
+      source: { id: "snoozed", title: "snoozed" },
+      scope: "stream" as const,
+      snoozedAt: 0,
+      wake: { kind: "time" as const, at: 1000 },
+    };
+    snoozed.status.snooze = { effective: snooze, own: snooze, inherited: [] };
+
+    const all = [pinned, needsYou, team, snoozed];
+    const groups = buildSidebarAttentionGroups(all, buildAttentionGroups(all));
+    expect(sidebarOrder(groups)).toEqual(["pinned", "needs-you", "team", "snoozed"]);
+    expect(sidebarOrder(activeAttentionGroups(groups))).toEqual(["pinned", "needs-you"]);
   });
 });

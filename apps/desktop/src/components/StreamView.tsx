@@ -1,6 +1,6 @@
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { openDialog } from "../lib/keyboardTargets";
-import { requestCodeFile } from "../lib/codeFocus";
+import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
 import { StreamWorkflow } from "./StreamWorkflow";
 import { useVisiblePullRequestUpdates } from "../lib/useVisiblePullRequestUpdates";
 import type { ReadinessTarget } from "../bindings/ReadinessTarget";
@@ -54,7 +54,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { StreamTab } from "../bindings/StreamTab";
 import type { StreamPlace } from "../bindings/StreamPlace";
 import type { StreamLink } from "../bindings/StreamLink";
-import { absoluteDate, actionLabel, relativeTime } from "../lib/format";
+import { absoluteDate, actionRecordLabel, relativeTime } from "../lib/format";
 import type { ReadSource } from "../bindings/ReadSource";
 import { rememberedTab, rememberTab } from "../lib/streamTabs";
 import { DEMO_SCENE, WEBSITE_DEMO } from "../lib/websiteDemo";
@@ -82,7 +82,7 @@ import {
   type DockedTerminal,
   type SessionSelection,
 } from "./SessionsPanel";
-import { ChevronIcon, NoteIcon, PlayIcon, BeakerIcon } from "./Icons";
+import { ChevronIcon, CloseIcon, NoteIcon, PinIcon, PlayIcon, BeakerIcon } from "./Icons";
 import type { DockviewApi } from "dockview-react";
 import {
   StreamToolDock,
@@ -112,6 +112,8 @@ export interface StreamOpening {
   streamId: StreamId;
   tab: StreamTab | null;
   sessionId: SessionId | null;
+  /** A file to show in Code, from the repository's root. */
+  file: string | null;
   seq: number;
 }
 
@@ -134,6 +136,8 @@ interface StreamViewProps {
   ) => (error: unknown) => void;
   /** Design is showing, so the app hides its sidebar; false puts it back. */
   onMaximizePreview: (maximized: boolean) => void;
+  /** Closes the stream without changing it. */
+  onDismiss: () => void;
 }
 
 const StreamCodeTab = lazy(() =>
@@ -195,6 +199,7 @@ function StreamViewContent({
   onOpenWorkflow,
   onOpenWorkflowRun,
   onMaximizePreview,
+  onDismiss,
 }: StreamViewProps) {
   const deviceId = useStreamDevice(streamId);
   const localDeviceId = useDeviceIdentity().data?.id;
@@ -224,6 +229,8 @@ function StreamViewContent({
   const [focusComment, setFocusComment] = useState<{ id: string } | null>(null);
   const [creatingPr, setCreatingPr] = useState(false);
   const [committing, setCommitting] = useState(false);
+  // The main branch Commit and merge merges into, while its dialog is open.
+  const [mergingInto, setMergingInto] = useState<string | null>(null);
   const [updatingPr, setUpdatingPr] = useState(false);
   const sessionDestination =
     destination &&
@@ -395,6 +402,13 @@ function StreamViewContent({
     };
     open.finished.then(done, done);
   }, [editingNote]);
+  // Without a GitHub remote there's no pull request to show or jump to.
+  const githubRemote = detail.data?.repository?.repository.repo !== null;
+  // Tools this stream can't show, which saving keeps for the streams that can.
+  const hiddenTools = useRef<readonly Tab[]>([]);
+  useLayoutEffect(() => {
+    hiddenTools.current = githubRemote ? [] : ["pull-request"];
+  }, [githubRemote]);
   const [, refreshTools] = useReducer((count: number) => count + 1, 0);
   // Dockview only reports changes made after subscribing.
   const watchLayout = (api: DockviewApi) => {
@@ -413,13 +427,13 @@ function StreamViewContent({
       previousTabs = tabs;
       if (structureChanged || activePanelChanged) refreshTools();
       if (structureChanged || selectionChanged || reasons.has("geometry"))
-        saveToolLayout(api, "workflow");
+        saveToolLayout(api, "workflow", hiddenTools.current);
     });
     // Undocked windows are saved with the layout too; tab changes there can
     // show or hide panels like Code without changing the main window's tab.
     const stopWindowWatch = onWindowLayoutChange(api, () => {
       refreshTools();
-      saveToolLayout(api, "workflow");
+      saveToolLayout(api, "workflow", hiddenTools.current);
     });
     layoutWatch.current = {
       dispose: () => {
@@ -458,12 +472,16 @@ function StreamViewContent({
   };
   // A link or the Oracle asked for a tool or session: show it once the dock is ready.
   const openRequested = useEffectEvent((request: StreamOpening) => {
-    if (request.sessionId !== null) {
+    if (request.file !== null) {
+      // A file shows in Code, its card open (as from a session's files).
+      showCode();
+      requestCodeFile(streamId, request.file);
+    } else if (request.sessionId !== null) {
       showSessions();
       setSelectedSession({ kind: "session", id: request.sessionId });
     } else if (request.tab === "sessions") showSessions();
     else if (request.tab === "code") showCode();
-    else if (request.tab !== null) {
+    else if (request.tab !== null && !hiddenTools.current.includes(request.tab)) {
       if (dock) revealTool(dock, { value: request.tab, label: TOOL_LABELS[request.tab] });
       selectTab(request.tab);
     }
@@ -507,6 +525,13 @@ function StreamViewContent({
     if (dock) revealLiveCode(dock);
     rememberTab(streamId, "code");
   }, [codeShownTimes, streamId, dock]);
+  // A file this stream asked Code to show isn't another stream's to open.
+  useEffect(
+    () => () => {
+      cancelCodeFile(streamId);
+    },
+    [streamId],
+  );
   useEffect(() => {
     activityTargets.delete(streamId);
     sessionTargets.delete(streamId);
@@ -585,13 +610,19 @@ function StreamViewContent({
           }
         : {}),
     },
-    {
-      value: "pull-request",
-      label: "Pull Request",
-      ...(data.pullRequest === null
-        ? {}
-        : { badge: <span className="head-count">#{data.pullRequest.snapshot.number}</span> }),
-    },
+    ...(githubRemote
+      ? [
+          {
+            value: "pull-request" as const,
+            label: "Pull Request",
+            ...(data.pullRequest === null
+              ? {}
+              : {
+                  badge: <span className="head-count">#{data.pullRequest.snapshot.number}</span>,
+                }),
+          },
+        ]
+      : []),
     { value: "workflow", label: "Workflow" },
     {
       value: "activity",
@@ -664,10 +695,12 @@ function StreamViewContent({
         break;
       case "pull_request":
       case "pull_request_comment":
-        showSection(`pr-${target.number}`, "pull-request");
+        if (githubRemote) showSection(`pr-${target.number}`, "pull-request");
         break;
       case "pull_requests":
-        showSection("section-pull-requests", "pull-request");
+        // Without a GitHub remote, the work to commit or merge is in Code.
+        if (githubRemote) showSection("section-pull-requests", "pull-request");
+        else showCode();
         break;
       case "worktree":
         setWorktreeOpen(true);
@@ -829,6 +862,9 @@ function StreamViewContent({
     onCommit: () => {
       setCommitting(true);
     },
+    onCommitAndMerge: (into: string) => {
+      setMergingInto(into);
+    },
     onCreatePullRequest: () => {
       setCreatingPr(true);
     },
@@ -861,7 +897,7 @@ function StreamViewContent({
     const restored = resetToolLayout(dock, "workflow", tabItems);
     arrangeTools(dock, restored, "context");
     // Every stream opens in what the reset shows.
-    saveResetToolLayout(dock, "workflow", restored);
+    saveResetToolLayout(dock, "workflow", restored, hiddenTools.current);
     refreshTools();
     watchLayout(dock);
   };
@@ -897,7 +933,7 @@ function StreamViewContent({
         api={dock}
         items={tabItems}
         onSaveDefault={() => {
-          if (dock) saveDefaultToolLayout(dock, "workflow");
+          if (dock) saveDefaultToolLayout(dock, "workflow", hiddenTools.current);
         }}
         onReset={resetLayout}
       />
@@ -942,7 +978,7 @@ function StreamViewContent({
                 }}
                 onShowInCode={(path) => {
                   showCode();
-                  if (path !== undefined) requestCodeFile(path);
+                  if (path !== undefined) requestCodeFile(streamId, path);
                 }}
               />
             ),
@@ -1070,6 +1106,17 @@ function StreamViewContent({
           }}
         />
       )}
+      {mergingInto !== null && (
+        <CommitDialog
+          key={`commit-and-merge:${streamId}`}
+          detail={data}
+          staged={false}
+          mergeInto={mergingInto}
+          onClose={() => {
+            setMergingInto(null);
+          }}
+        />
+      )}
       {updatingPr && (
         <UpdatePullRequestDialog
           key={`update-pr:${streamId}`}
@@ -1169,6 +1216,22 @@ function StreamViewContent({
             />
           </div>
           <div className="stream-utility-actions">
+            <IconButton
+              size="standard"
+              pressed={stream.pinnedAt !== null}
+              label={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              title={stream.pinnedAt !== null ? "Unpin stream" : "Pin stream"}
+              disabled={dispatch.isPending}
+              onClick={() => {
+                dispatch.mutate({
+                  type: "set_stream_pinned",
+                  streamId: stream.id,
+                  pinned: stream.pinnedAt === null,
+                });
+              }}
+            >
+              <PinIcon />
+            </IconButton>
             {stream.note === null && !editingNote && (
               <IconButton
                 size="standard"
@@ -1230,6 +1293,16 @@ function StreamViewContent({
                 leaveWithAttention(action);
               }}
             />
+            <IconButton
+              className="stream-dismiss"
+              variant="outline"
+              size="standard"
+              label="Close stream"
+              title="Close stream"
+              onClick={onDismiss}
+            >
+              <CloseIcon />
+            </IconButton>
           </div>
         </div>
       </header>
@@ -1729,7 +1802,7 @@ function ActionItem({
             {actorLabel(entry)}
           </span>
           <span className="action-label">
-            <span>{actionLabel(entry.kind)}</span>
+            <span>{actionRecordLabel(entry.kind, entry.arguments)}</span>
             {streamTitle !== undefined && (
               <span className="action-stream" title={streamTitle}>
                 {" · "}

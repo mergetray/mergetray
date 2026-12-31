@@ -1,7 +1,8 @@
 //! Stream diff queries use the merge base and never change the index or worktree.
 use super::*;
+use mergetray_core::pulls::PullRequestTimelineItem;
 use mergetray_core::sessions::SessionState;
-use mergetray_core::stream_code::{CodeScope, CodeStaging, DiffLineKind};
+use mergetray_core::stream_code::{CodeScope, CodeStaging, DiffLineKind, StreamCode};
 
 #[test]
 fn stream_code_scopes_include_commits_staged_unstaged_and_untracked_files() {
@@ -481,4 +482,380 @@ fn base_branch_merge_in_progress_excludes_unrelated_upstream_files_from_branch_l
     assert_eq!(finished.base_commit, upstream_tip);
     let finished_paths: Vec<&str> = finished.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(finished_paths, ["ours.ts", "shared.ts"]);
+}
+
+/// How a test plays GitHub merging the stream's branch into `main` in the clone.
+#[derive(Clone, Copy)]
+enum GitHubMerge {
+    MergeCommit,
+    /// A merge commit whose sha the pull request's timeline doesn't give, so
+    /// it's found by walking the base branch.
+    MergeCommitUntracked,
+    Squash,
+    Rebase,
+}
+
+/// A stream whose branch merged `main` in midway (as when fixing conflicts),
+/// then merged on GitHub with `method`. Returns the Branch lens and the merge
+/// commit.
+fn merged_on_github(name: &str, method: GitHubMerge) -> (StreamCode, String) {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, name);
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let feature = commit(&path, "Add feature");
+    // Main moves on, and the branch takes it in before merging.
+    std::fs::write(fixture.clone.join("upstream.txt"), "upstream\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let _upstream = commit(&fixture.clone, "Upstream work");
+    git(&path, &["merge", "-q", "--no-edit", "main"]);
+    let pull = h.open_pr(stream, "Feature").unwrap();
+    let branch = git_output(&path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    match method {
+        GitHubMerge::MergeCommit | GitHubMerge::MergeCommitUntracked => git(
+            &fixture.clone,
+            &["merge", "-q", "--no-ff", "-m", "Merge feature", &branch],
+        ),
+        GitHubMerge::Squash => {
+            git(&fixture.clone, &["merge", "-q", "--squash", &branch]);
+            let _squashed = commit(&fixture.clone, "Feature (#1)");
+        }
+        GitHubMerge::Rebase => git(&fixture.clone, &["cherry-pick", &feature]),
+    }
+    // Later work on main stays out of the stream's diff too.
+    std::fs::write(fixture.clone.join("later.txt"), "later\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let merge_commit = git_output(&fixture.clone, &["rev-parse", "HEAD"]);
+    let _later = commit(&fixture.clone, "Later work");
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let short = merge_commit.get(..7).unwrap().to_owned();
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.state = PullRequestState::Merged;
+        pr.head_sha = head;
+        pr.timeline.push(PullRequestTimelineItem {
+            kind: TimelineKind::Merged,
+            text: "merged".to_owned(),
+            occurred_at: "2026-12-30T00:00:00Z".to_owned(),
+            sha: (!matches!(method, GitHubMerge::MergeCommitUntracked)).then_some(short),
+            ..PullRequestTimelineItem::default()
+        });
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    drop(fixture);
+    (code, merge_commit)
+}
+
+fn assert_shows_merged_work(code: &StreamCode, merge_commit: &str) {
+    let paths: Vec<&str> = code.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["feature.txt"]);
+    let merged = code.merged.as_ref().unwrap();
+    assert_eq!(merged.into, "main");
+    let sha = merged.commit.as_deref().unwrap();
+    assert!(merge_commit.starts_with(sha), "{sha} vs {merge_commit}");
+}
+
+#[test]
+fn merged_stream_with_merge_commit_shows_its_work_against_the_pre_merge_base() {
+    let (code, merge_commit) = merged_on_github("merge-commit", GitHubMerge::MergeCommit);
+    assert_shows_merged_work(&code, &merge_commit);
+}
+
+#[test]
+fn merged_stream_with_untracked_merge_commit_finds_it_on_the_base_branch() {
+    let (code, merge_commit) =
+        merged_on_github("merge-commit-untracked", GitHubMerge::MergeCommitUntracked);
+    assert_shows_merged_work(&code, &merge_commit);
+}
+
+#[test]
+fn commits_after_a_merge_commit_merge_read_as_an_open_stream() {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, "merged-then-more");
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let _feature = commit(&path, "Add feature");
+    let merged_head = git_output(&path, &["rev-parse", "HEAD"]);
+    let pull = h.open_pr(stream, "Feature").unwrap();
+    let branch = git_output(&path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &fixture.clone,
+        &["merge", "-q", "--no-ff", "-m", "Merge feature", &branch],
+    );
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.state = PullRequestState::Merged;
+        pr.head_sha = merged_head;
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
+    // Work goes on on the branch after it merged.
+    std::fs::write(path.join("follow-up.txt"), "follow-up\n").unwrap();
+    git(&path, &["add", "."]);
+    let _follow_up = commit(&path, "Follow up");
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(code.merged.is_none());
+    let paths: Vec<&str> = code.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["follow-up.txt"]);
+}
+
+#[test]
+fn local_merge_without_a_record_or_pull_request_falls_back_to_where_the_stream_started() {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, "local-unrecorded");
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let _feature = commit(&path, "Add feature");
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    // Merged into main before merges were recorded: no record, no pull request.
+    git(&fixture.clone, &["merge", "-q", "--ff-only", &head]);
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_shows_merged_work(&code, &head);
+}
+
+/// A stream whose work a tool committed without a `commit:` reflog entry
+/// (`commit-tree` and `update-ref`), merged into main by fast-forward with no
+/// record or pull request. Returns the stream, the merged head, and the clone.
+fn merged_by_a_tool(h: &Harness, name: &str) -> (StreamId, String, CloneFixture) {
+    let (stream, path, fixture) = code_stream(h, name);
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let tree = git_output(&path, &["write-tree"]);
+    let head = git_output(
+        &path,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "Add feature"],
+    );
+    let branch = git_output(&path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &path,
+        &["update-ref", &format!("refs/heads/{branch}"), &head],
+    );
+    git(&fixture.clone, &["merge", "-q", "--ff-only", &head]);
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    // Closing retires a worktree that loses nothing; uncommitted work keeps it.
+    std::fs::write(path.join("scratch.txt"), "scratch\n").unwrap();
+    (stream, head, fixture)
+}
+
+fn branch_paths(code: &StreamCode) -> Vec<&str> {
+    let mut paths: Vec<&str> = code.files.iter().map(|file| file.path.as_str()).collect();
+    paths.sort_unstable();
+    paths
+}
+
+#[test]
+fn tool_made_local_merge_of_a_stream_closed_as_done_shows_its_work() {
+    let h = harness();
+    let (stream, head, _fixture) = merged_by_a_tool(&h, "tool-merged-done");
+    let open = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    // Nothing on the branch says it committed, so until it's done it reads as open.
+    assert!(open.merged.is_none());
+    assert_eq!(branch_paths(&open), ["scratch.txt"]);
+    let _done = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Done,
+        })
+        .unwrap();
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(branch_paths(&code), ["feature.txt", "scratch.txt"]);
+    let merged = code.merged.unwrap();
+    assert_eq!(merged.into, "main");
+    assert_eq!(merged.commit.as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn tool_made_local_merge_of_a_cancelled_stream_reads_as_open() {
+    let h = harness();
+    let (stream, _head, _fixture) = merged_by_a_tool(&h, "tool-merged-cancelled");
+    let _cancelled = h
+        .dispatch(Action::SetAttention {
+            stream_id: stream,
+            change: AttentionChange::Cancelled,
+        })
+        .unwrap();
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(code.merged.is_none());
+    assert_eq!(branch_paths(&code), ["scratch.txt"]);
+}
+
+#[test]
+fn branch_with_no_commits_caught_up_with_a_newer_main_stays_open() {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, "caught-up");
+    std::fs::write(fixture.clone.join("upstream.txt"), "upstream\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let _upstream = commit(&fixture.clone, "Upstream work");
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    // As an agent pulling main before starting work.
+    git(&path, &["merge", "-q", "--ff-only", "origin/main"]);
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(code.merged.is_none());
+    assert!(code.files.is_empty());
+}
+
+#[test]
+fn open_stream_whose_base_branch_moved_on_has_no_merge_line() {
+    let h = harness();
+    let (stream, _path, fixture) = code_stream(&h, "open-behind");
+    // No commits of its own: main moving on doesn't make it merged.
+    std::fs::write(fixture.clone.join("upstream.txt"), "upstream\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let _upstream = commit(&fixture.clone, "Upstream work");
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(code.merged.is_none());
+    assert!(code.files.is_empty());
+}
+
+#[test]
+fn merged_stream_with_squash_shows_its_work() {
+    let (code, merge_commit) = merged_on_github("squash", GitHubMerge::Squash);
+    assert_shows_merged_work(&code, &merge_commit);
+}
+
+#[test]
+fn merged_stream_with_rebase_shows_its_work() {
+    let (code, merge_commit) = merged_on_github("rebase", GitHubMerge::Rebase);
+    assert_shows_merged_work(&code, &merge_commit);
+}
+
+#[test]
+fn open_stream_has_no_merge_line() {
+    let h = harness();
+    let (stream, path, _fixture) = code_stream(&h, "open");
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let _feature = commit(&path, "Add feature");
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert!(code.merged.is_none());
+    assert_eq!(code.files.len(), 1);
+}
+
+#[test]
+fn fast_forward_merge_shows_its_work_against_the_recorded_base() {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, "fast-forward");
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let _feature = commit(&path, "Add feature");
+    // Main moves on, and the branch takes it in before merging.
+    std::fs::write(fixture.clone.join("upstream.txt"), "upstream\n").unwrap();
+    git(&fixture.clone, &["add", "."]);
+    let _upstream = commit(&fixture.clone, "Upstream work");
+    git(&path, &["merge", "-q", "--no-edit", "main"]);
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    let branch = git_output(&path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    // The local merge reads main before moving it, then records the merge.
+    let before = git_output(&fixture.clone, &["rev-parse", "main"]);
+    git(&fixture.clone, &["merge", "-q", "--ff-only", &branch]);
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    h.core
+        .record_stream_merge_for_tests(stream, &head, &before, &head, "main")
+        .unwrap();
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    assert_shows_merged_work(&code, &head);
+}
+
+#[test]
+fn fast_forward_merge_without_a_record_falls_back_to_where_the_stream_started() {
+    let h = harness();
+    let (stream, path, fixture) = code_stream(&h, "fast-forward-unrecorded");
+    std::fs::write(path.join("feature.txt"), "feature\n").unwrap();
+    git(&path, &["add", "."]);
+    let _feature = commit(&path, "Add feature");
+    let pull = h.open_pr(stream, "Feature").unwrap();
+    let head = git_output(&path, &["rev-parse", "HEAD"]);
+    // Someone pushed the branch straight to main: GitHub calls it merged.
+    git(&fixture.clone, &["merge", "-q", "--ff-only", &head]);
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    h.github.update_pull_request(pull.snapshot.number, |pr| {
+        pr.state = PullRequestState::Merged;
+    });
+    let _refreshed = h
+        .dispatch(Action::RefreshPullRequest {
+            pull_request_id: pull.id,
+        })
+        .unwrap();
+    let code = h
+        .core
+        .stream_code(stream, CodeScope::Branch)
+        .unwrap()
+        .unwrap();
+    let paths: Vec<&str> = code.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["feature.txt"]);
+    assert_eq!(code.merged.unwrap().into, "main");
 }

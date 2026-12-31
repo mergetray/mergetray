@@ -870,7 +870,11 @@ impl Core {
             self.check_retire_hard_blockers(environment, &repository, &clone, health.as_ref())?;
         self.close_or_reject_running_terminals(actor, stream_id, repository.id, force)?;
         match health {
-            None => self.stop_headless_agents(&environment)?,
+            None => {
+                self.stop_headless_agents(&environment)?;
+                // The folder stays, but whoever uses it next may open these sketches over it.
+                self.save_sketches_before_removal(Path::new(&environment.path), force)?;
+            }
             Some(EnvironmentHealth::Ready) => {
                 let path = Path::new(&environment.path);
                 if !force {

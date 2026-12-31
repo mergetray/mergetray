@@ -125,6 +125,7 @@ beforeEach(() => {
     openComments: 0,
     unlistedComments: [],
     operationInProgress: false,
+    merged: null,
   };
 });
 

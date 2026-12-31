@@ -14,6 +14,7 @@ use crate::pulls::{
 };
 use crate::readiness::{
     self, CallToAction, Facts, Readiness, ReadinessCategory, ReadinessTarget, RuleId, StreamRef,
+    WaitingOn,
 };
 use crate::reading::ReadSource;
 use crate::sessions::{SessionProvider, SessionState};
@@ -347,6 +348,8 @@ pub struct StreamStatus {
     pub involvement_override: Option<Involvement>,
     /// Inbox placement applies only to Yours; Team has no Inbox group.
     pub group: Option<InboxGroup>,
+    /// What it waits on, when its group is Waiting.
+    pub waiting_on: Option<WaitingOn>,
     /// Places it when nothing else does.
     #[serde(skip)]
     #[ts(skip)]
@@ -373,6 +376,9 @@ pub struct StreamStatus {
     #[serde(skip)]
     #[ts(skip)]
     pub(crate) winner_category: Option<ReadinessCategory>,
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) winner_rule: Option<RuleId>,
 }
 
 impl StreamStatus {
@@ -446,6 +452,18 @@ impl StreamStatus {
                 Some(ReadinessCategory::Quiet | ReadinessCategory::Done) | None => InboxGroup::Idle,
             })
         };
+        self.waiting_on = if self.group == Some(InboxGroup::Waiting) {
+            self.winner_rule.and_then(RuleId::waiting_on)
+        } else {
+            None
+        };
+        // The exhaustive match in `RuleId::waiting_on` lets a new Waiting rule
+        // land in its `None` arm; this ties a rule's category to its mapping.
+        debug_assert!(
+            self.waiting_on.is_some() || self.group != Some(InboxGroup::Waiting),
+            "{:?} waits on nothing",
+            self.winner_rule
+        );
     }
 }
 
@@ -560,6 +578,7 @@ pub(crate) fn project(
         involvement: Involvement::Yours,
         involvement_override: None,
         group: Some(InboxGroup::Idle),
+        waiting_on: None,
         planning: facts.planning != readiness::Planning::No,
         underway: if matches!(facts.attached_run, Some(RunActivity::Busy(_))) {
             Underway::Workflow
@@ -600,6 +619,7 @@ pub(crate) fn project(
         pull_request: None,
         descendants: DescendantStatus::default(),
         winner_category: Some(winner.category),
+        winner_rule: Some(winner.rule),
     };
     status.pending_actions.sort_by_key(|a| a.priority);
     status.regroup();

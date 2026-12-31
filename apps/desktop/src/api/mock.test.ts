@@ -133,3 +133,59 @@ it("records a steer with its attached files, as the core does", async () => {
     promptText("Look", ["/a.png"]),
   );
 });
+
+it("pins and unpins a stream in the mock backend and records events without duplicates", async () => {
+  const id = await createStream("Pin me", "delivery");
+  const pinned = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: true,
+  });
+  if (pinned.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(pinned.stream.pinnedAt).not.toBeNull();
+
+  // Pinning again is a no-op and preserves pinnedAt.
+  const again = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: true,
+  });
+  if (again.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(again.stream.pinnedAt).toBe(pinned.stream.pinnedAt);
+
+  const unpinned = await mockBackend.dispatch({
+    type: "set_stream_pinned",
+    streamId: id,
+    pinned: false,
+  });
+  if (unpinned.type !== "stream_pinned_set") throw new Error("Expected stream_pinned_set");
+  expect(unpinned.stream.pinnedAt).toBeNull();
+
+  const detail = await mockBackend.streamDetail(id);
+  expect(detail.summary.stream.pinnedAt).toBeNull();
+  expect(
+    detail.events.filter(({ payload }) => payload.type === "stream_pinned_changed"),
+  ).toMatchObject([{ payload: { pinned: false } }, { payload: { pinned: true } }]);
+});
+
+it("seeds replies waiting to post: Post with a clean worktree, Update PR with local changes", async () => {
+  const streams = await mockBackend.listStreams();
+  const lead = async (title: string) => {
+    const found = streams.find(({ stream }) => stream.title === title);
+    if (!found) throw new Error(`Missing ${title}`);
+    const { readiness } = (await mockBackend.streamDetail(found.stream.id)).summary;
+    return { rule: readiness.rule, step: readiness.actions[0] };
+  };
+  const post = await lead("Rename booking emails");
+  expect(post.rule).toBe("pr_review_sync_pending");
+  expect(post.step?.primary).toBe(true);
+  expect(post.step?.action).toMatchObject({
+    kind: "run_action",
+    name: "Post 1 reply to GitHub",
+    action: { type: "sync_review_comments_to_github" },
+  });
+  const update = await lead("Reword booking reminders");
+  expect(update.rule).toBe("pr_push_needed");
+  expect(update.step?.primary).toBe(true);
+  expect(update.step?.action).toEqual({ kind: "update_pull_request" });
+});

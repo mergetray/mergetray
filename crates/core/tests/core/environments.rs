@@ -451,6 +451,76 @@ fn a_terminal_runs_in_the_worktree_and_keeps_its_scrollback() {
 }
 
 #[test]
+fn local_repositories_ask_to_commit_and_merge_instead_of_opening_a_pull_request() {
+    use mergetray_core::readiness::{ReadinessTarget, RuleId};
+
+    let h = harness();
+    let dir = make_repo(None, false);
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    assert_eq!(repository.repo, None);
+    let stream = h.create("Local work", Some(repository.id), None);
+    let (environment, _) = h.ensure(stream).unwrap();
+    let path = Path::new(&environment.path);
+    let readiness = || {
+        let _probed = h.core.inspect_environment_and_probe(stream).unwrap();
+        h.core
+            .stream_detail_cached(stream)
+            .unwrap()
+            .summary
+            .readiness
+    };
+
+    std::fs::write(path.join("idea.txt"), "draft\n").unwrap();
+    let uncommitted = readiness();
+    assert_eq!(
+        (uncommitted.rule, uncommitted.next_action.as_str()),
+        (
+            RuleId::LocalReviewAvailable,
+            "Review changes before committing"
+        )
+    );
+    assert_eq!(uncommitted.target, ReadinessTarget::Worktree);
+    assert!(
+        !uncommitted
+            .buttons()
+            .contains(&mergetray_core::readiness::CallToAction::PreparePullRequest)
+    );
+
+    git(path, &["add", "idea.txt"]);
+    git(path, &["commit", "-q", "-m", "Add idea"]);
+    let committed = readiness();
+    assert_eq!(
+        (committed.rule, committed.next_action.as_str()),
+        (
+            RuleId::LocalReviewAvailable,
+            "Review changes before merging"
+        )
+    );
+    // Shorthand names an issue in the stream's own GitHub repository, which
+    // this one doesn't have.
+    for shorthand in ["#123", "123"] {
+        assert_eq!(
+            h.core
+                .resolve_source(shorthand, Some(repository.id))
+                .unwrap_err()
+                .to_string(),
+            "This repository has no GitHub remote, so name the issue's repository, like owner/repo#123, or paste its URL."
+        );
+    }
+    // With no remote, nothing can be pushed, so nothing is "not pushed".
+    let inspection = h.core.inspect_environment(stream).unwrap().unwrap();
+    assert_eq!(inspection.commits_ahead_of_base, Some(1));
+    assert_eq!(inspection.unpushed_commits, None);
+}
+
+#[test]
 fn local_repositories_register_and_create_worktrees_without_github() {
     let h = harness();
     let dir = make_repo(None, false);

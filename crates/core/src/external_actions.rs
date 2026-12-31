@@ -47,6 +47,26 @@ const BUSY_REPLY: &[u8] = br#"{"error":"MergeTray is busy handling other request
 const SOCKET_ENV: &str = "MERGETRAY_CONTROL_SOCKET";
 const TOKEN_FILE_ENV: &str = "MERGETRAY_CONTROL_TOKEN_FILE";
 const MAX_CHILDREN_PER_TURN: u32 = 25;
+/// How long `restart_preview` waits for servers to start, from when it's
+/// called: well inside the minute the stdio bridge ([`TIMEOUT`]) and agents'
+/// own clients give a tool call, so a slow start returns `pending` rather
+/// than failing the call, which an agent would retry with another restart.
+const RESTART_WAIT: Duration = Duration::from_secs(45);
+/// A server starting for less than this is a restart still under way: calling
+/// `restart_preview` again waits for it rather than restarting it again. Past
+/// it, one that never printed an address restarts.
+const RESTART_UNDER_WAY_MILLIS: i64 = 10 * 60 * 1000;
+
+/// Whether a server started at one of `starting_since` and still starting is
+/// a restart under way at `now`.
+fn restart_under_way(
+    starting_since: &[crate::time::Timestamp],
+    now: crate::time::Timestamp,
+) -> bool {
+    starting_since
+        .iter()
+        .any(|since| since.plus_millis(RESTART_UNDER_WAY_MILLIS) > now)
+}
 /// A tool result with this key holds an image (`data`, base64, and
 /// `mimeType`), which the bridge sends as MCP image content beside the rest.
 const IMAGE_KEY: &str = "mcpImage";
@@ -145,6 +165,10 @@ enum SessionRequest {
         takeaway: String,
         learned: String,
         next_step: Option<String>,
+    },
+    RestartPreview {
+        #[serde(default)]
+        server_id: Option<crate::ids::ServerId>,
     },
 }
 
@@ -482,6 +506,9 @@ impl Core {
             SessionRequest::ListChildStreams { parent_stream_id } => {
                 self.list_child_streams_tool(root_id, scope, parent_stream_id)
             }
+            SessionRequest::RestartPreview { server_id } => {
+                self.restart_preview_tool(session_id, root_id, server_id)
+            }
             SessionRequest::SaveWorkflowMemory {
                 did,
                 takeaway,
@@ -500,6 +527,71 @@ impl Core {
                 )?;
                 Ok(json!({ "saved": true }))
             }
+        }
+    }
+
+    /// `restart_preview`: restarts the stream's servers, then waits until each
+    /// prints its address and says where they are. It returns within
+    /// [`RESTART_WAIT`] so the call ends before its transport's timeout, with
+    /// `pending` while a server still starts; calling again then waits for
+    /// that restart instead of restarting it again.
+    fn restart_preview_tool(
+        &self,
+        session_id: SessionId,
+        root_id: StreamId,
+        server_id: Option<crate::ids::ServerId>,
+    ) -> Result<Value, CoreError> {
+        use crate::previews::{PreviewTarget, ServerState};
+        let called = std::time::Instant::now();
+        let targeted = || -> Result<Vec<crate::previews::ServerPreview>, CoreError> {
+            Ok(self
+                .stream_previews(root_id)?
+                .servers
+                .into_iter()
+                .filter(|preview| server_id.is_none_or(|id| preview.server.id == id))
+                .filter(|preview| !matches!(preview.state, ServerState::Stopped { .. }))
+                .collect())
+        };
+        let mut starting_since = Vec::new();
+        for preview in targeted()? {
+            if let ServerState::Starting { terminal_id } = preview.state
+                && let Some(terminal) = db::load_terminal(&*self.lock()?, terminal_id)?
+            {
+                starting_since.push(terminal.started_at);
+            }
+        }
+        let restarted = !restart_under_way(&starting_since, self.now());
+        if restarted {
+            let _outcome = self.dispatch(
+                Actor::Agent { session_id },
+                Action::RestartPreview {
+                    stream_id: root_id,
+                    server_id,
+                },
+            )?;
+        }
+        loop {
+            let servers = targeted()?;
+            let starting = servers
+                .iter()
+                .any(|preview| matches!(preview.state, ServerState::Starting { .. }));
+            if !starting || called.elapsed() >= RESTART_WAIT {
+                let said: Vec<Value> = servers
+                    .into_iter()
+                    .map(|preview| {
+                        let (state, url, simulator) = match preview.state {
+                            ServerState::Running { target: PreviewTarget::Url { url }, .. } => ("running", Some(url), None),
+                            ServerState::Running { target: PreviewTarget::Simulator { udid }, .. } => ("running", None, Some(udid)),
+                            ServerState::Starting { .. } => ("starting", None, None),
+                            ServerState::CleanupRequired { .. } => ("cleanup_required", None, None),
+                            ServerState::Stopped { .. } => ("stopped", None, None),
+                        };
+                        json!({ "serverId": preview.server.id, "name": preview.server.name, "state": state, "url": url, "simulator": simulator })
+                    })
+                    .collect();
+                return Ok(json!({ "servers": said, "restarted": restarted, "pending": starting }));
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -1105,6 +1197,17 @@ mod tests {
     use crate::sessions::ApprovalLevel;
     use crate::workflows::WorkflowHandoff;
     use ts_rs::TS;
+
+    #[test]
+    fn a_server_starting_recently_is_a_restart_still_under_way() {
+        let now = crate::time::Timestamp::from_millis(1_800_000_000_000);
+        let minutes_ago = |minutes: i64| now.plus_millis(-minutes * 60 * 1000);
+        assert!(!restart_under_way(&[], now));
+        assert!(restart_under_way(&[minutes_ago(1)], now));
+        assert!(restart_under_way(&[minutes_ago(30), minutes_ago(9)], now));
+        // One that never printed an address restarts again in time.
+        assert!(!restart_under_way(&[minutes_ago(11)], now));
+    }
 
     fn split_top_level_union(variants: &str) -> Vec<&str> {
         let mut parts = Vec::new();

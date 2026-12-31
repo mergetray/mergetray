@@ -363,9 +363,22 @@ impl Core {
         pull_store::all(&*self.lock()?)
     }
 
+    /// Every stream's summary, with the local facts its page last saw, so
+    /// the sidebar and the header agree. Runs no git.
     pub fn list_streams(&self) -> Result<Vec<StreamSummary>, CoreError> {
+        let observations = self.cached_git_observations();
+        let pushes = self.recorded_pushes()?;
         let conn = self.lock()?;
-        all_summaries(&conn, self.now())
+        let now = self.now();
+        let local_changes = cached_local_changes(&conn, observations, &pushes, now)?;
+        Ok(summaries_with_pulls(
+            &conn,
+            now,
+            None,
+            &crate::snooze::load(&conn, now)?,
+            local_changes,
+        )?
+        .0)
     }
 
     /// Returns the hidden singleton Oracle system stream detail, if created.
@@ -492,30 +505,15 @@ impl Core {
                     }
                 }
                 ProbedOutcome::Facts(probed) => {
-                    let review = crate::stream_code::local_review_state_from_trees(
-                        inputs.latest_review.as_ref(),
-                        probed.dirty,
-                        probed.head_tree.as_deref(),
-                        probed.dirty_tree.as_deref(),
+                    let facts = cached_local_fact(
+                        &probed,
+                        &inputs,
+                        current_env.as_ref(),
+                        (
+                            self.waiting_for_github(id, &inputs)?,
+                            self.waiting_for_checks(id, &inputs)?,
+                        ),
                     );
-                    let unpushed = match (&inputs.open, &current_env) {
-                        (Some(pull), Some(env)) if env.branch == pull.head_branch => {
-                            if probed.head.as_deref() == Some(pull.head_sha.as_str()) {
-                                false
-                            } else {
-                                probed.unpushed
-                            }
-                        }
-                        _ => false,
-                    };
-                    let facts = readiness::LocalChangesFact {
-                        has_commits: probed.has_commits,
-                        dirty: probed.dirty,
-                        review,
-                        unpushed,
-                        waiting_for_github: self.waiting_for_github(id, &inputs)?,
-                        waiting_for_checks: self.waiting_for_checks(id, &inputs)?,
-                    };
                     let readiness = (!active_session).then_some(Ok(facts));
                     (
                         Some(facts),
@@ -649,6 +647,7 @@ impl Core {
             &sessions,
             observed.session_activity,
             latest_run,
+            issue_work(&summaries, id),
         )?;
         Ok(StreamDetail {
             stream_workflow,
@@ -770,11 +769,20 @@ impl Core {
         input: &str,
         context_repository: Option<RepositoryId>,
     ) -> Result<IssueRef, CoreError> {
-        let default_repo = match context_repository {
-            Some(repository_id) => db::require_repository(&*self.lock()?, repository_id)?.repo,
-            None => None,
+        let (has_repository, default_repo) = match context_repository {
+            Some(repository_id) => (
+                true,
+                db::require_repository(&*self.lock()?, repository_id)?.repo,
+            ),
+            None => (false, None),
         };
-        Ok(parse_reference(input, default_repo.as_ref())?)
+        match parse_reference(input, default_repo.as_ref()) {
+            // The stream has a repository; it just isn't on GitHub.
+            Err(crate::tools::github::SourceError::NeedsRepository) if has_repository => {
+                Err(crate::tools::github::SourceError::NoGithubRemote.into())
+            }
+            parsed => Ok(parsed?),
+        }
     }
 
     /// Resolves a pasted reference into source facts, without creating anything.
@@ -910,8 +918,12 @@ impl Core {
             let range = format!("{base_commit}..{branch}");
             inspection.commits_ahead_of_base =
                 Some(git.count_commits(clone, &["--end-of-options", &range, "--"])?);
-            inspection.unpushed_commits =
-                Some(git.count_commits(clone, &[&branch, "--not", "--remotes", "--"])?);
+            // With no remote branches there's nowhere it could have been pushed.
+            inspection.unpushed_commits = if git.has_remote_refs(clone)? {
+                Some(git.count_commits(clone, &[&branch, "--not", "--remotes", "--"])?)
+            } else {
+                None
+            };
         }
         let changed = self.update_git_observation_from_inspection(
             stream_id,
@@ -1469,6 +1481,54 @@ impl StreamRuleContext {
         })
     }
 
+    /// Loads rule contexts for every stream in `stream_ids` in one batched summary pass
+    /// across the union of their whole trees, instead of running `tree_summaries` per stream.
+    pub(crate) fn load_batch(
+        conn: &Connection,
+        stream_ids: &[StreamId],
+        now: Timestamp,
+        pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+    ) -> Result<HashMap<StreamId, Self>, CoreError> {
+        if stream_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (scope, snoozes) = crate::snooze::load_trees(conn, now, stream_ids)?;
+        if scope.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (summaries, mut pulls, _) =
+            summaries_with_pulls(conn, now, Some(&scope), &snoozes, HashMap::new())?;
+        let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
+        let mut contexts = HashMap::with_capacity(wanted.len());
+        for summary in summaries {
+            let id = summary.stream.id;
+            if !wanted.contains(&id) {
+                continue;
+            }
+            let pull = pulls.remove(&id).and_then(|mut list| list.drain(..).next());
+            let waiting_for_checks =
+                pushes
+                    .get(&id)
+                    .zip(pull.as_ref())
+                    .is_some_and(|(push, pull)| {
+                        push.awaiting_checks(&pull.snapshot.head_sha, &pull.snapshot.checks, now)
+                    });
+            let _previous = contexts.insert(
+                id,
+                Self {
+                    summary,
+                    pull,
+                    waiting_for_checks,
+                },
+            );
+        }
+        Ok(contexts)
+    }
+
+    pub(crate) const fn summary(&self) -> &StreamSummary {
+        &self.summary
+    }
+
     pub(crate) const fn pull(&self) -> Option<&PullRequest> {
         self.pull.as_ref()
     }
@@ -1610,7 +1670,112 @@ fn status_occurrences(
 }
 
 fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>, CoreError> {
-    Ok(summaries_with_pulls(conn, now, None, &crate::snooze::load(conn, now)?, None)?.0)
+    Ok(summaries_with_pulls(
+        conn,
+        now,
+        None,
+        &crate::snooze::load(conn, now)?,
+        HashMap::new(),
+    )?
+    .0)
+}
+
+type LocalChanges = HashMap<StreamId, Result<readiness::LocalChangesFact, String>>;
+
+/// The local facts a cached git observation gives, as the stream page
+/// projects them against the pull request and review recorded now.
+fn cached_local_fact(
+    probed: &crate::stream_code::ProbedLocalGit,
+    inputs: &crate::stream_code::ProbeInputs,
+    environment: Option<&Environment>,
+    (waiting_for_github, waiting_for_checks): (bool, bool),
+) -> readiness::LocalChangesFact {
+    let review = crate::stream_code::local_review_state_from_trees(
+        inputs.latest_review.as_ref(),
+        probed.dirty,
+        probed.head_tree.as_deref(),
+        probed.dirty_tree.as_deref(),
+    );
+    let unpushed = match (&inputs.open, environment) {
+        (Some(pull), Some(env)) if env.branch == pull.head_branch => {
+            probed.head.as_deref() != Some(pull.head_sha.as_str()) && probed.unpushed
+        }
+        _ => false,
+    };
+    readiness::LocalChangesFact {
+        has_commits: probed.has_commits,
+        dirty: probed.dirty,
+        review,
+        unpushed,
+        waiting_for_github,
+        waiting_for_checks,
+    }
+}
+
+/// Each stream's local facts from the git cache, projected as its page does
+/// (`Core::cached_detail_observations`), for list readiness. Runs no git: a
+/// stream with no observation for its current environment stays unknown,
+/// and so does one merged locally, which only git can tell is still current.
+fn cached_local_changes(
+    conn: &Connection,
+    observations: HashMap<StreamId, crate::stream_code::CachedGitObservation>,
+    pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+    now: Timestamp,
+) -> Result<LocalChanges, CoreError> {
+    use crate::stream_code::ProbedOutcome;
+    let mut local = HashMap::new();
+    for (id, cached) in observations {
+        let environment = db::environment_for_stream(conn, id)?;
+        if cached.environment != environment {
+            continue;
+        }
+        let pull = pull_store::for_stream(conn, id)?;
+        if pull
+            .as_ref()
+            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged)
+            || crate::local_merge::merged_into(conn, id)?.is_some()
+        {
+            continue;
+        }
+        let inputs = crate::stream_code::ProbeInputs {
+            merged: false,
+            open: pull
+                .filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
+                .map(|pull| pull.snapshot),
+            latest_review: crate::stream_code::latest_review(conn, id)?,
+        };
+        // Withheld while an agent works there, as on the stream page.
+        let active_session = match &environment {
+            Some(env) if env.state == crate::domain::EnvironmentState::Active => {
+                session_store::active_session_in_environment(conn, env.id, None)?.is_some()
+            }
+            Some(_) | None => false,
+        };
+        let push = pushes.get(&id);
+        let waiting = inputs.open.as_ref().map_or((false, false), |pull| {
+            (
+                push.is_some_and(|push| push.awaited(&pull.head_sha, now)),
+                push.is_some_and(|push| push.awaiting_checks(&pull.head_sha, &pull.checks, now)),
+            )
+        });
+        let code = match cached.outcome {
+            ProbedOutcome::Empty => None,
+            ProbedOutcome::Error(error) => Some(Err(error)),
+            ProbedOutcome::BrokenBranch(error) => (!active_session).then_some(Err(error)),
+            ProbedOutcome::Facts(probed) => (!active_session).then(|| {
+                Ok(cached_local_fact(
+                    &probed,
+                    &inputs,
+                    environment.as_ref(),
+                    waiting,
+                ))
+            }),
+        };
+        if let Some(code) = code {
+            let _previous = local.insert(id, code);
+        }
+    }
+    Ok(local)
 }
 
 /// Summaries for the whole tree that contains `id`, the same as `all_summaries`
@@ -1644,7 +1809,7 @@ fn tree_summaries_with_code_and_pulls(
         now,
         Some(&tree),
         &crate::snooze::load_tree(conn, now, id)?,
-        local_changes.map(|code| (id, code)),
+        local_changes.map(|code| (id, code)).into_iter().collect(),
     )
 }
 
@@ -1672,13 +1837,11 @@ fn summaries_with_pulls(
     now: Timestamp,
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
-    local_changes: Option<(StreamId, Result<readiness::LocalChangesFact, String>)>,
+    local_changes: LocalChanges,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let mut summaries = base_summaries(conn, now, scope, snoozes)?;
     let mut inputs = ReadinessInputs::load(conn, now, scope)?;
-    if let Some((id, code)) = local_changes {
-        let _previous = inputs.local_changes.insert(id, code);
-    }
+    inputs.local_changes.extend(local_changes);
     inputs.track_progress(&summaries);
     let catalog = crate::tasks::load(conn)?;
     let occurrences = status_occurrences(conn, scope)?;
@@ -1976,7 +2139,7 @@ fn base_summaries(
     // Start the approval count at the partial pending index instead of probing it for every session.
     let mut statement = conn.prepare_cached(&format!(
         "SELECT {},
-            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed'), updated_at) AS last_activity_at,
+            COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.stream_id = streams.id AND e.kind != 'sources_read_changed' AND e.kind != 'stream_pinned_changed'), updated_at) AS last_activity_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.stream_id = streams.id
                 AND s.state IN {SESSION_WORKING_STATES}) AS working_sessions,
             COALESCE(pending.count, 0) AS pending_approvals,
@@ -2016,6 +2179,9 @@ fn base_summaries(
             attention: stream.attention,
             repository_id: stream.repository_id,
             has_repository: false,
+            local_only: false,
+            default_branch: "",
+            merged_locally: None,
             has_title: false,
             planning: readiness::Planning::No,
             intent: "",
@@ -2025,6 +2191,7 @@ fn base_summaries(
             awaiting_comments: Vec::new(),
             open_work: 0,
             open_delivery: None,
+            open_sub_stream: None,
             local_changes: None,
             open_local_comments: 0,
             fixed_review_threads: 0,
@@ -2129,10 +2296,14 @@ struct ReadinessInputs {
     agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
     /// Streams whose Workflow is at Planning.
     planning: HashSet<StreamId>,
+    /// The main branch each stream was merged into locally.
+    merged_locally: HashMap<StreamId, String>,
     /// Filled in once the stream tree is known.
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
     /// Each Issue's newest Delivery sub-stream that isn't done.
     open_deliveries: HashMap<StreamId, StreamId>,
+    /// Each Issue's open sub-stream at any depth (see `open_sub_streams`).
+    open_sub_streams: HashMap<StreamId, StreamId>,
 }
 
 /// When work last started in each stream or anywhere under it: a session
@@ -2454,16 +2625,13 @@ fn sessions_by_stream(
     } else {
         ""
     };
-    let workflow_owned_turn = crate::reading::WORKFLOW_OWNED_TURN_SQL;
     let mut statement = conn.prepare_cached(
         &format!("SELECT s.id, s.stream_id, s.state, s.provider,
             EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'),
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending'),
-            NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.status != 'in_progress'
-                AND EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
-                    AND json_extract(i.item_json, '$.type') = 'agent_message' AND json_extract(i.item_json, '$.finalAnswer') = 1
-                    AND NOT {workflow_owned_turn})
-                AND t.rowid > COALESCE((SELECT r.rowid FROM session_turns r
+            NOT EXISTS (SELECT 1 FROM session_output_read_sources src
+                WHERE src.session_id = s.id AND src.stream_id = s.stream_id AND src.workflow_owned = 0
+                AND src.turn_rowid > COALESCE((SELECT r.rowid FROM session_turns r
                     WHERE r.session_id = s.id AND r.turn_id = s.reviewed_turn_id), 0)),
             EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
                 AND json_extract(i.item_json, '$.type') = 'file_change'),
@@ -2475,7 +2643,16 @@ fn sessions_by_stream(
              SELECT 1 FROM workflow_run_session_steps step
              WHERE step.stream_id = s.stream_id AND step.session_id = s.id
              AND NOT EXISTS (SELECT 1 FROM session_turns t WHERE t.session_id = s.id AND t.turn_id != step.turn_id)))
-         ORDER BY s.stream_id, s.created_at DESC, s.id DESC"),
+         ORDER BY s.stream_id,
+             MAX(
+                 s.created_at,
+                 COALESCE(
+                     (SELECT MAX(COALESCE(t.completed_at, t.started_at))
+                      FROM session_turns t WHERE t.session_id = s.id),
+                     s.created_at
+                 )
+             ) DESC,
+             s.created_at DESC, s.id DESC"),
     )?;
     let rows = statement.query_map(rusqlite::params_from_iter(&session_scope), |row| {
         let task: Option<crate::prompts::AgentTask> = db::optional_json_column(row, 8)?;
@@ -2597,6 +2774,7 @@ impl ReadinessInputs {
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
             open_deliveries: HashMap::new(),
+            open_sub_streams: HashMap::new(),
             repositories,
             environments,
             sessions,
@@ -2606,6 +2784,7 @@ impl ReadinessInputs {
             workflow_results: pending_workflow_results(conn, scope)?,
             attached_runs: crate::workflows::attached::activity(conn, scope)?,
             planning: crate::stream_workflow::planning(conn, scope)?,
+            merged_locally: crate::local_merge::merged_by_stream(conn, scope)?,
         })
     }
 
@@ -2618,6 +2797,18 @@ impl ReadinessInputs {
             .environments
             .get(&stream.id)
             .map(|environment| environments::quick_health(environment, repository));
+        // The probe reports no changes while a local merge still covers the
+        // stream's work. New commits or edits since are work to merge again.
+        let merged_locally = self
+            .merged_locally
+            .get(&stream.id)
+            .filter(|_| {
+                !matches!(
+                    self.local_changes.get(&stream.id),
+                    Some(Ok(code)) if code.has_commits || code.dirty
+                )
+            })
+            .map(String::as_str);
         Facts {
             default_agent: self.default_agent,
             local_changes: self.local_changes.get(&stream.id).cloned(),
@@ -2631,12 +2822,16 @@ impl ReadinessInputs {
             attention: summary.effective_attention,
             repository_id: stream.repository_id,
             has_repository: repository.is_some(),
+            local_only: repository.is_some_and(|repository| repository.repo.is_none()),
+            default_branch: repository.map_or("", |repository| &repository.default_branch),
+            merged_locally,
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
             planning: if stream.kind == crate::domain::StreamKind::Issue {
                 readiness::Planning::Issue
             } else if self.planning.contains(&stream.id)
                 && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
+                && merged_locally.is_none()
             {
                 readiness::Planning::Open
             } else {
@@ -2684,6 +2879,7 @@ impl ReadinessInputs {
                 .get(&stream.id)
                 .map_or(0, |progress| progress.work.total - progress.work.done),
             open_delivery: self.open_deliveries.get(&stream.id).copied(),
+            open_sub_stream: self.open_sub_streams.get(&stream.id).copied(),
         }
     }
 
@@ -2704,11 +2900,91 @@ impl ReadinessInputs {
             .collect();
         self.progress = crate::lifecycle::tree_progress(&nodes);
         self.open_deliveries = open_deliveries(summaries);
+        self.open_sub_streams = open_sub_streams(summaries);
     }
 }
 
-/// Each Issue's newest Delivery sub-stream that isn't done. Scopes are whole
-/// trees, so an Issue's children are always among `summaries`.
+/// The open work under `issue` that it waits on, as its readiness sees it.
+pub(crate) fn issue_work(
+    summaries: &[StreamSummary],
+    issue: StreamId,
+) -> Option<readiness::IssueWork> {
+    readiness::IssueWork::from_parts(
+        open_deliveries(summaries).get(&issue).copied(),
+        open_sub_streams(summaries).get(&issue).copied(),
+    )
+}
+
+/// Each Issue's open sub-stream at any depth: one that is neither snoozed
+/// nor done, under sub-streams that aren't either, counting Issues as well
+/// as Deliveries. The newest open Delivery
+/// is the work under way, so it comes first; otherwise the nearest open
+/// sub-stream, newest first. Scopes are whole trees, so every descendant is
+/// among `summaries`.
+fn open_sub_streams(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
+    use crate::domain::StreamKind;
+    let mut children: HashMap<StreamId, Vec<&StreamSummary>> = HashMap::new();
+    for summary in summaries {
+        if let Some(parent) = summary.stream.parent_id {
+            children.entry(parent).or_default().push(summary);
+        }
+    }
+    let mut open = HashMap::new();
+    for issue in summaries
+        .iter()
+        .filter(|summary| summary.stream.kind == StreamKind::Issue)
+    {
+        // (is a Delivery, nearer, created at, id): the largest wins.
+        type Rank = (bool, std::cmp::Reverse<u32>, Timestamp, StreamId);
+        let mut best: Option<(Rank, StreamId)> = None;
+        let mut stack: Vec<(&StreamSummary, u32)> = children
+            .get(&issue.stream.id)
+            .into_iter()
+            .flatten()
+            .map(|child| (*child, 1))
+            .collect();
+        let mut seen = 0_usize;
+        while let Some((summary, depth)) = stack.pop() {
+            seen += 1;
+            if seen > summaries.len() {
+                break; // Defensive: containment must be a tree.
+            }
+            let stream = &summary.stream;
+            // A snoozed or done sub-stream is put aside with everything
+            // under it, as the rollup counts it: own-scope snoozes and
+            // cancels don't reach its children themselves.
+            if summary.effective_attention != Attention::Active {
+                continue;
+            }
+            // Deliveries rank by age alone, whatever their depth.
+            let delivery = stream.kind == StreamKind::Delivery;
+            let key = (
+                delivery,
+                std::cmp::Reverse(if delivery { 0 } else { depth }),
+                stream.created_at,
+                stream.id,
+            );
+            if best.as_ref().is_none_or(|(current, _)| key > *current) {
+                best = Some((key, stream.id));
+            }
+            stack.extend(
+                children
+                    .get(&stream.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|child| (*child, depth.saturating_add(1))),
+            );
+        }
+        if let Some((_, stream_id)) = best {
+            let _previous = open.insert(issue.stream.id, stream_id);
+        }
+    }
+    open
+}
+
+/// Each Issue's newest Delivery sub-stream that is neither snoozed nor done,
+/// by the same rule as `open_sub_streams`. Scopes are whole trees, so an
+/// Issue's children are always among `summaries`.
 fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
     use crate::domain::StreamKind;
     let issues: HashSet<StreamId> = summaries
@@ -2723,7 +2999,7 @@ fn open_deliveries(summaries: &[StreamSummary]) -> HashMap<StreamId, StreamId> {
             continue;
         };
         if child.kind != StreamKind::Delivery
-            || child.attention == Attention::Done
+            || summary.effective_attention != Attention::Active
             || !issues.contains(&parent)
         {
             continue;
@@ -4298,6 +4574,194 @@ mod tests {
         assert!(
             total_steps < 100,
             "all_summaries took {total_steps}k VM steps over 400 streams and 12,000 PR events"
+        );
+    }
+
+    fn seed_session_turn_history(conn: &Connection) {
+        conn.execute_batch(
+            r#"
+            -- 400 streams: 1..=40 active, 41..=400 done.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+            INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+            SELECT printf('00000000-0000-7000-8000-%012d', i),
+                   'Stream ' || i, 'ship it', 'user',
+                   CASE WHEN i <= 40 THEN 'active' ELSE 'done' END,
+                   i * 100, i * 100
+            FROM n;
+
+            -- 1,600 sessions (4 per stream): session 1..=40 are open on active streams; rest ended.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1600)
+            INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                                  title, brief, state, created_at, updated_at, ended_at)
+            SELECT printf('00000000-0000-7000-a000-%012d', i),
+                   printf('00000000-0000-7000-8000-%012d', (i - 1) % 400 + 1),
+                   '00000000-0000-7000-b000-000000000001',
+                   'codex', 'thread-' || i,
+                   'Session ' || i, '', 'idle',
+                   i * 10, i * 10,
+                   CASE WHEN i <= 40 THEN NULL ELSE i * 10 + 5 END
+            FROM n;
+
+            -- 10,000 turns distributed across the 1,600 sessions:
+            --   1..=9000   : completed, final answer, marked read
+            --   9001..=9400: completed, final answer, workflow-owned (unread, hidden by workflow ownership)
+            --   9401..=9500: completed, final answer, succeeded workflow on active stream (50 read, 50 unread)
+            --   9501..=9900: completed, non-final / command only (never read sources)
+            --   9901..=9960: in_progress with final answer (never read sources)
+            --   9961..=10000: completed, final answer, normal unread (40 unread)
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+            INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+            SELECT CASE
+                     WHEN i BETWEEN 9401 AND 9500 THEN printf('00000000-0000-7000-a000-%012d', (i - 9401) % 40 + 1)
+                     WHEN i BETWEEN 9961 AND 10000 THEN printf('00000000-0000-7000-a000-%012d', i - 9960)
+                     ELSE printf('00000000-0000-7000-a000-%012d', (i - 1) % 1600 + 1)
+                   END,
+                   'turn-' || i,
+                   CASE WHEN i BETWEEN 9901 AND 9960 THEN 'in_progress' ELSE 'completed' END,
+                   i * 10,
+                   CASE WHEN i BETWEEN 9901 AND 9960 THEN NULL ELSE i * 10 + 5 END
+            FROM n;
+
+            -- Items for all 10,000 turns.
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+            INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+            SELECT t.session_id,
+                   'item-' || i,
+                   'turn-' || i,
+                   i,
+                   CASE
+                     WHEN i BETWEEN 9501 AND 9700 THEN '{"type":"agent_message","text":"working","finalAnswer":false}'
+                     WHEN i BETWEEN 9701 AND 9900 THEN '{"type":"command","command":"cargo test","output":"ok","exitCode":0}'
+                     ELSE '{"type":"agent_message","text":"done","finalAnswer":true}'
+                   END,
+                   i * 10 + 4
+            FROM n
+            JOIN session_turns t ON t.turn_id = 'turn-' || i;
+
+            -- Mark 1..=9000 and 9401..=9450 read.
+            INSERT INTO read_marks (stream_id, source)
+            SELECT s.stream_id,
+                   json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)
+            FROM session_turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE CAST(substr(t.turn_id, 6) AS INTEGER) <= 9000
+               OR CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9401 AND 9450;
+
+            -- Workflow runs owning turns 9001..=9400 (failed / needsAttention / reviewed / done-stream)
+            -- and succeeded unreviewed runs on active streams for 9401..=9500 (handed back to reading).
+            INSERT INTO workflow_runs (id, workflow_id, status, stream_id, queued_at, run_json)
+            SELECT printf('00000000-0000-7000-d000-%012d', CAST(substr(t.turn_id, 6) AS INTEGER)),
+                   '00000000-0000-7000-e000-000000000001',
+                   CASE
+                     WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9001 AND 9100 THEN 'failed'
+                     ELSE 'succeeded'
+                   END,
+                   s.stream_id,
+                   1000,
+                   json_object(
+                     'definition', json_object('name', 'Routine'),
+                     'needsAttention', CASE WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9101 AND 9200 THEN json('true') ELSE json('false') END,
+                     'reviewedAt', CASE WHEN CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9201 AND 9300 THEN 2000 ELSE NULL END,
+                     'steps', json_array(json_object('sessionId', t.session_id, 'turnId', t.turn_id))
+                   )
+            FROM session_turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9001 AND 9500;
+            -- Ensure turns 9301..=9400 belong to done streams for `st.attention = 'done'`.
+            UPDATE streams SET attention = 'done'
+            WHERE id IN (
+                SELECT s.stream_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9301 AND 9400
+            ) AND id NOT IN (
+                SELECT s.stream_id FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                WHERE CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9401 AND 9500
+                   OR CAST(substr(t.turn_id, 6) AS INTEGER) BETWEEN 9961 AND 10000
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn all_summaries_avoids_scanning_session_turn_history() {
+        let mut conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        seed_session_turn_history(&conn);
+
+        let now = Timestamp::from_millis(500_000);
+        // Reference query: exact definition of unread SessionOutput sources directly from base tables.
+        let reference_unread: Vec<(StreamId, SessionId, String)> = conn
+            .prepare(&format!(
+                "SELECT s.stream_id, t.session_id, t.turn_id
+                 FROM session_turns t JOIN sessions s ON s.id = t.session_id
+                 WHERE t.status != 'in_progress'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM read_marks m
+                       WHERE m.stream_id = s.stream_id
+                         AND m.source = json_object('type', 'session_output', 'sessionId', t.session_id, 'turnId', t.turn_id)
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM session_items i
+                       WHERE i.session_id = t.session_id AND i.turn_id = t.turn_id
+                         AND json_extract(i.item_json, '$.type') = 'agent_message'
+                         AND json_extract(i.item_json, '$.finalAnswer') = 1
+                         AND NOT {}
+                   )
+                 ORDER BY t.completed_at, t.rowid",
+                crate::reading::WORKFLOW_OWNED_TURN_SQL
+            ))
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        let (unread, reading_steps) = thousands_of_steps(&mut conn, |conn| {
+            crate::reading::sources_by_stream(conn, None, true).unwrap()
+        });
+        let (all, total_steps) =
+            thousands_of_steps(&mut conn, |conn| all_summaries(conn, now).unwrap());
+
+        assert_eq!(all.len(), 400);
+        let mut expected_by_stream: HashMap<StreamId, Vec<ReadSource>> = HashMap::new();
+        for (sid, sess_id, turn_id) in reference_unread {
+            expected_by_stream
+                .entry(sid)
+                .or_default()
+                .push(ReadSource::SessionOutput {
+                    session_id: sess_id,
+                    turn_id,
+                });
+        }
+        assert_eq!(unread, expected_by_stream);
+        // At least 90 unread turns: 50 from 9451..=9500 + 40 from 9961..=10000.
+        let total_unread: usize = unread.values().map(Vec::len).sum();
+        assert!(
+            total_unread >= 90,
+            "expected >= 90 unread turns, got {total_unread}"
+        );
+
+        for check_stream in [1_u32, 10, 40, 100, 350] {
+            let sid = stream_id(check_stream);
+            let from_all = all.iter().find(|s| s.stream.id == sid).unwrap();
+            let from_tree = tree_summaries(&conn, now, sid)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.stream.id == sid)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(from_all).unwrap(),
+                serde_json::to_value(from_tree).unwrap(),
+                "all_summaries diverged from tree_summaries for stream {check_stream}"
+            );
+        }
+        assert!(
+            reading_steps < 5,
+            "reading::sources_by_stream took {reading_steps}k VM steps over 10,000 session turns"
+        );
+        assert!(
+            total_steps < 100,
+            "all_summaries took {total_steps}k VM steps over 400 streams and 10,000 session turns"
         );
     }
 }

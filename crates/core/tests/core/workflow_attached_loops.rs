@@ -775,6 +775,71 @@ fn build_it_in_the_header_is_the_workflows_build_step() {
 }
 
 #[test]
+fn repositories_without_a_github_remote_are_never_offered_pull_request_steps() {
+    let h = harness();
+    let dir = make_repo(None, false);
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    let repo = repository.id;
+    for (task, offered, stage) in [
+        (PersonTask::OpenPullRequest, "Create PR", Stage::LocalReview),
+        (
+            PersonTask::UpdatePullRequest,
+            "Update PR",
+            Stage::PullRequest,
+        ),
+    ] {
+        let workflow = approved(
+            &h,
+            repo,
+            line(vec![
+                your_turn("pr-step", task, stage, true),
+                // The Pull request stage starts at the step itself when it's there.
+                agent(
+                    "respond",
+                    "reply ok",
+                    Stage::PullRequest,
+                    stage == Stage::LocalReview,
+                    false,
+                ),
+            ]),
+        );
+        let stream = h.create("Local work", Some(repo), None);
+        attach(&h, stream, workflow).unwrap();
+        let at_planning = run(&h, stream);
+        choose(
+            &h,
+            &at_planning,
+            Choice::Move {
+                node_id: "pr-step".to_owned(),
+                agent: None,
+                start: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            run(&h, stream).cursor.as_deref(),
+            Some("pr-step"),
+            "{offered}"
+        );
+        let actions = h.detail(stream).attached_workflow.actions;
+        assert!(
+            actions.iter().all(|item| !matches!(
+                item.action,
+                CallToAction::PreparePullRequest | CallToAction::UpdatePullRequest
+            ) && !item.id.starts_with("flow:pr-step")),
+            "{offered}: {actions:?}"
+        );
+    }
+}
+
+#[test]
 fn create_pr_leaves_the_header_as_soon_as_the_pull_request_opens() {
     let h = harness();
     let fixture = h.register_clone("header-create-pr");
@@ -2125,4 +2190,712 @@ fn semi_automatic_archives_a_merged_stream_and_ends_a_session_waiting_for_input(
             .iter()
             .all(|record| record.status == ActionStatus::Succeeded)
     );
+}
+
+/// A repository with no GitHub remote, registered from a plain local clone.
+fn register_local(h: &Harness) -> (RepositoryId, TempDir) {
+    let dir = make_repo(None, false);
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    (repository.id, dir)
+}
+
+#[test]
+fn repositories_without_a_github_remote_start_with_the_repository_default_like_any_other() {
+    let h = harness();
+    let (local, _dir) = register_local(&h);
+    let name = |stream| {
+        h.detail(stream)
+            .attached_workflow
+            .run
+            .map(|run| run.definition.name)
+    };
+    let local_stream = h.create("Local", Some(local), None);
+    assert_eq!(name(local_stream).as_deref(), Some("Manual"));
+    // There's no workflow of their own: they use the shipped ones.
+    let offered: Vec<String> = h
+        .detail(local_stream)
+        .attached_workflow
+        .choices
+        .into_iter()
+        .map(|choice| choice.name)
+        .collect();
+    assert!(
+        offered.contains(&"Semi-automatic".to_owned()),
+        "{offered:?}"
+    );
+    assert!(!offered.contains(&"Local".to_owned()), "{offered:?}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk through Semi-automatic without a GitHub remote, from build to merge"
+)]
+fn semi_automatic_without_a_github_remote_finishes_once_a_person_merges() {
+    let h = harness();
+    let (repo, dir) = register_local(&h);
+    let stream = h.create("Add code", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(&h, stream, scripted_semi_automatic(&h, repo, stream)).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+
+    build(&h, stream);
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
+
+    // Reviewed, then the person's turn, where a pull request would open.
+    let waiting = work.stopped();
+    assert_eq!(
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.detail()
+    );
+    let _probed = h.core.inspect_environment_and_probe(stream).unwrap();
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.readiness.rule, RuleId::LocalReadyToCommit);
+    let header = &detail.attached_workflow.actions;
+    assert!(
+        header.iter().all(|item| !matches!(
+            item.action,
+            CallToAction::PreparePullRequest | CallToAction::UpdatePullRequest
+        )),
+        "{header:#?}"
+    );
+    assert_eq!(
+        header.first().map(|item| item.label.as_str()),
+        Some("Commit")
+    );
+
+    let _committed = h
+        .dispatch(Action::CommitChanges {
+            stream_id: stream,
+            paths: vec!["code.ts".to_owned()],
+            title: "Add code".to_owned(),
+            body: String::new(),
+            staged: false,
+        })
+        .unwrap();
+    assert!(!dir.path().join("code.ts").exists());
+
+    // Readiness asks for the merge: the header shows it once, and so does
+    // the Next card.
+    let _probed = h.core.inspect_environment_and_probe(stream).unwrap();
+    let detail = h.detail(stream);
+    assert_eq!(
+        (
+            detail.summary.readiness.rule,
+            detail.summary.readiness.next_action.as_str()
+        ),
+        (
+            RuleId::LocalReadyToMerge,
+            "Continue building or merge into main"
+        )
+    );
+    let merges = |actions: Vec<&CallToAction>| {
+        actions
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    CallToAction::RunAction { action, .. }
+                        if **action == Action::MergeIntoBase { stream_id: stream }
+                )
+            })
+            .count()
+    };
+    let header = &detail.attached_workflow.actions;
+    assert_eq!(
+        merges(header.iter().map(|item| &item.action).collect()),
+        1,
+        "{header:#?}"
+    );
+    let merge = header
+        .iter()
+        .find(|item| item.label == "Merge into main")
+        .unwrap();
+    assert!(merge.primary && merge.caution.is_some(), "{merge:?}");
+    assert_eq!(
+        merges(
+            detail
+                .summary
+                .readiness
+                .actions
+                .iter()
+                .map(|step| &step.action)
+                .collect()
+        ),
+        1
+    );
+
+    // Merging locally ends the run at Merged, as a merged pull request does.
+    let _merged = h
+        .dispatch(Action::MergeIntoBase { stream_id: stream })
+        .unwrap();
+    until(&h, stream, "the run to finish", |run| {
+        run.state() == State::Finished
+    });
+    let finished = run(&h, stream);
+    assert_eq!(finished.cursor.as_deref(), Some("merged"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("code.ts")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+    assert_eq!(h.detail(stream).summary.stream.attention, Attention::Done);
+    assert_eq!(h.log("merge_into_base")[0].actor, ActorKind::Human);
+}
+
+#[test]
+fn a_stream_merged_locally_attaches_a_workflow_at_done() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let stream = h.create("Merged already", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    let other = approved(
+        &h,
+        repo,
+        line(vec![agent(
+            "build",
+            "reply built",
+            Stage::Build,
+            true,
+            false,
+        )]),
+    );
+    std::fs::write(worktree.join("code.ts"), "one\n").unwrap();
+    git(&worktree, &["add", "code.ts"]);
+    git(&worktree, &["commit", "-q", "-m", "Add code"]);
+    let _merged = h
+        .dispatch(Action::MergeIntoBase { stream_id: stream })
+        .unwrap();
+
+    attach(&h, stream, other).unwrap();
+    let attached = run(&h, stream);
+    let cursor = attached.cursor.clone().unwrap();
+    let place = &attached.definition.attached.as_ref().unwrap().nodes[&cursor];
+    assert_eq!(place.stage, Stage::Done, "{cursor}");
+}
+
+/// What the stream offers while it waits in a Build the person did in a
+/// session: the header's workflow actions and the Next card's buttons.
+fn manual_build_buttons(h: &Harness, stream: StreamId) -> (Vec<String>, Vec<String>) {
+    let (session, _) = h
+        .start_session(stream, "reply Thinking it through")
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let _edited = h.follow_up(session.id, "edit feature.txt").unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    until(h, stream, "the run to wait in Build", |run| {
+        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
+    });
+    // The person has read what the agent did.
+    let _read = h
+        .dispatch(Action::MarkSessionReviewed {
+            session_id: session.id,
+        })
+        .unwrap();
+    // What the build left uncommitted.
+    std::fs::write(
+        PathBuf::from(h.environment(stream).path).join("feature.txt"),
+        "built\n",
+    )
+    .unwrap();
+    let _probed = h.core.inspect_environment_and_probe(stream).unwrap();
+    let detail = h.detail(stream);
+    let header = detail
+        .attached_workflow
+        .actions
+        .iter()
+        .map(|item| format!("{}{}", if item.primary { "*" } else { "" }, item.label))
+        .collect();
+    let next = detail
+        .summary
+        .readiness
+        .actions
+        .iter()
+        .map(|step| {
+            let label = match &step.action {
+                CallToAction::RunAction { name, .. } => name.clone(),
+                CallToAction::Commit => "Commit".to_owned(),
+                CallToAction::CommitAndMerge { into } => format!("Commit and merge into {into}"),
+                other => format!("{other:?}"),
+            };
+            format!("{}{label}", if step.primary { "*" } else { "" })
+        })
+        .collect();
+    (header, next)
+}
+
+#[test]
+fn a_local_build_offers_agent_review_commit_and_commit_and_merge() {
+    let h = harness();
+    let dir = make_repo(None, false);
+    // The repository's own default branch names the button.
+    git(dir.path(), &["branch", "-m", "main", "trunk"]);
+    let ActionOutcome::RepositoryRegistered { repository } = h
+        .dispatch(Action::RegisterRepository {
+            path: path_of(&dir),
+        })
+        .unwrap()
+    else {
+        panic!("expected repository");
+    };
+    assert_eq!(repository.default_branch, "trunk");
+    let stream = h.create("Feature", Some(repository.id), None);
+    assert_eq!(
+        run(&h, stream).definition.name,
+        "Manual",
+        "local repositories start with the repository's default"
+    );
+    let three = vec![
+        "*Agent review".to_owned(),
+        "Commit".to_owned(),
+        "Commit and merge into trunk".to_owned(),
+    ];
+    let (header, next) = manual_build_buttons(&h, stream);
+    let _once = buttons_once(&h, stream, "after a build in a session");
+    let readiness = h.detail(stream).summary.readiness;
+    assert_eq!(
+        readiness.next_action, "Review changes before committing",
+        "{:#?}",
+        readiness.explanation
+    );
+    assert_eq!(header, three);
+    assert_eq!(next, three);
+
+    // Agent review starts the workflow's review step.
+    let review = h
+        .detail(stream)
+        .summary
+        .readiness
+        .actions
+        .into_iter()
+        .find_map(|step| match step.action {
+            CallToAction::RunAction { name, action } if name == "Agent review" => Some(*action),
+            _ => None,
+        })
+        .unwrap();
+    let _started = h.dispatch(review).unwrap();
+    until(&h, stream, "the review to start", |run| {
+        run.cursor.as_deref() == Some("review") && run.state() == State::Running
+    });
+}
+
+#[test]
+fn a_github_build_keeps_ready_for_review_and_run_build() {
+    let h = harness();
+    let fixture = h.register_clone("github-manual-build");
+    let stream = h.create("Feature", Some(fixture.repository), None);
+    attach(
+        &h,
+        stream,
+        scripted_semi_automatic(&h, fixture.repository, stream),
+    )
+    .unwrap();
+    let (header, next) = manual_build_buttons(&h, stream);
+    assert_eq!(header, ["*Ready for review", "Run build"]);
+    assert!(
+        next.first()
+            .is_some_and(|first| first == "*Ready for review"),
+        "{next:?}"
+    );
+    assert!(
+        !next
+            .iter()
+            .any(|label| label.starts_with("Commit and merge")),
+        "{next:?}"
+    );
+}
+
+/// The header's and the Next card's buttons now, checking neither offers
+/// the same action twice.
+fn buttons_once(h: &Harness, stream: StreamId, when: &str) -> (Vec<String>, Vec<String>) {
+    let _probed = h.core.inspect_environment_and_probe(stream);
+    let detail = h.detail(stream);
+    let header: Vec<_> = detail.attached_workflow.actions.iter().collect();
+    for (index, item) in header.iter().enumerate() {
+        assert!(
+            !header
+                .iter()
+                .take(index)
+                .any(|earlier| earlier.action == item.action),
+            "{when}: the header offers {:?} twice: {header:#?}",
+            item.label
+        );
+    }
+    let next = &detail.summary.readiness.actions;
+    for (index, step) in next.iter().enumerate() {
+        assert!(
+            !next
+                .iter()
+                .take(index)
+                .any(|earlier| earlier.action == step.action),
+            "{when}: the Next card offers {:?} twice: {next:#?}",
+            step.action
+        );
+    }
+    (
+        header
+            .iter()
+            .map(|item| format!("{}{}", if item.primary { "*" } else { "" }, item.label))
+            .collect(),
+        next.iter()
+            .map(|step| {
+                format!(
+                    "{}{}",
+                    if step.primary { "*" } else { "" },
+                    cta_label(&step.action)
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn semi_automatic_without_a_github_remote_never_offers_a_button_twice() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let stream = h.create("Add code", Some(repo), None);
+    attach(&h, stream, scripted_semi_automatic(&h, repo, stream)).unwrap();
+    let worktree = PathBuf::from(h.environment(stream).path);
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    let _planning = buttons_once(&h, stream, "planning");
+
+    build(&h, stream);
+    let builder = work.agent("build");
+    let _building = buttons_once(&h, stream, "building");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+
+    // A finding: fixed, then reviewed again.
+    let first = work.agent("review");
+    let _reviewing = buttons_once(&h, stream, "reviewing");
+    let found = work.find(first, 2, Severity::Blocking);
+    work.finish_review(first);
+    let fixer = work.agent("fix");
+    let _fixing = buttons_once(&h, stream, "fixing");
+    work.change("one\nfixed\nthree\n");
+    work.update(fixer, found, CommentProgress::Resolved);
+    work.finish(fixer);
+    let second = work.agent("review");
+    work.update(second, found, CommentProgress::Resolved);
+    work.finish_review(second);
+
+    // Reviewed, at the person's turn: commit, then one merge button.
+    let waiting = work.stopped();
+    assert_eq!(
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.detail()
+    );
+    let (header, next) = buttons_once(&h, stream, "reviewed");
+    assert_eq!(
+        header.first().map(String::as_str),
+        Some("*Commit"),
+        "{header:?}"
+    );
+    assert_eq!(
+        next.first().map(String::as_str),
+        Some("*Commit"),
+        "{next:?}"
+    );
+    let _committed = h
+        .dispatch(Action::CommitChanges {
+            stream_id: stream,
+            paths: vec!["code.ts".to_owned()],
+            title: "Add code".to_owned(),
+            body: String::new(),
+            staged: false,
+        })
+        .unwrap();
+    let (header, next) = buttons_once(&h, stream, "committed");
+    assert_eq!(header, ["*Merge into main"]);
+    assert_eq!(next, ["*Merge into main"]);
+
+    let _merged = h
+        .dispatch(Action::MergeIntoBase { stream_id: stream })
+        .unwrap();
+    until(&h, stream, "the run to finish", |run| {
+        run.state() == State::Finished
+    });
+    let (header, _) = buttons_once(&h, stream, "after merge");
+    assert!(
+        !header.iter().any(|label| label.contains("Merge into")),
+        "{header:?}"
+    );
+}
+
+/// A button's text, as the header shows it.
+fn cta_label(action: &CallToAction) -> String {
+    match action {
+        CallToAction::RunAction { name, .. } | CallToAction::OpenPlace { name, .. } => name.clone(),
+        CallToAction::Commit => "Commit".to_owned(),
+        CallToAction::CommitAndMerge { into } => format!("Commit and merge into {into}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Semi-automatic in a repository with no GitHub remote, built and reviewed
+/// with no findings: waiting at the person's turn, where a pull request would
+/// open, with the build uncommitted.
+fn local_at_merge_gate(h: &Harness, repo: RepositoryId) -> (StreamId, PathBuf) {
+    let stream = h.create("Add code", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(h, stream, scripted_semi_automatic(h, repo, stream)).unwrap();
+    let work = Loop {
+        h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    build(h, stream);
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    let reviewer = work.agent("review");
+    work.finish_review(reviewer);
+    let waiting = work.stopped();
+    assert_eq!(
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.detail()
+    );
+    (stream, worktree)
+}
+
+/// The run waits at Build again, done, with the session that built it.
+fn back_at_build_done(h: &Harness, stream: StreamId) -> StreamRun {
+    until(h, stream, "the run to go back to Build", |run| {
+        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
+    });
+    let back = run(h, stream);
+    let build = back.steps.last().unwrap();
+    assert_eq!(
+        (build.node_id.as_str(), build.visit, build.status),
+        ("build", back.visit, Step::Succeeded)
+    );
+    let built_by = back
+        .steps
+        .iter()
+        .find(|step| step.node_id == "build")
+        .and_then(|step| step.session_id);
+    assert!(build.session_id.is_some() && build.session_id == built_by);
+    assert_eq!(back.detail(), None);
+    back
+}
+
+#[test]
+fn edits_at_the_merge_gate_put_the_run_back_at_build_done() {
+    let h = harness();
+    let (repo, dir) = register_local(&h);
+    let (stream, worktree) = local_at_merge_gate(&h, repo);
+
+    // A follow-up, or a person, changes the code after it was reviewed.
+    std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
+    let _back = back_at_build_done(&h, stream);
+    let three = ["*Agent review", "Commit", "Commit and merge into main"];
+    let (header, next) = buttons_once(&h, stream, "edited after commit");
+    assert_eq!(header, three);
+    assert_eq!(next, three);
+    assert_eq!(
+        h.detail(stream).summary.readiness.next_action,
+        "Review changes since the last review"
+    );
+    assert!(!dir.path().join("code.ts").exists(), "nothing merged");
+
+    // Agent review goes round again over the new work.
+    let review = h
+        .detail(stream)
+        .summary
+        .readiness
+        .actions
+        .into_iter()
+        .find_map(|step| match step.action {
+            CallToAction::RunAction { name, action } if name == "Agent review" => Some(*action),
+            _ => None,
+        })
+        .unwrap();
+    let _started = h.dispatch(review).unwrap();
+    until(&h, stream, "the review to start", |run| {
+        run.cursor.as_deref() == Some("review") && run.state() == State::Running
+    });
+}
+
+#[test]
+fn a_new_commit_at_the_merge_gate_puts_the_run_back_at_build_done() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let (stream, worktree) = local_at_merge_gate(&h, repo);
+    std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-qm", "More"]);
+    let _back = back_at_build_done(&h, stream);
+    let (header, _) = buttons_once(&h, stream, "committed after commit");
+    assert_eq!(header.first().map(String::as_str), Some("*Agent review"));
+    assert!(
+        !header.iter().any(|label| label.starts_with("Merge into")),
+        "{header:?}"
+    );
+}
+
+#[test]
+fn edits_during_the_review_are_reviewed_before_they_are_committed() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let stream = h.create("Add code", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(&h, stream, scripted_semi_automatic(&h, repo, stream)).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    build(&h, stream);
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    let reviewer = work.agent("review");
+    // The reviewer edits as well as reviewing.
+    work.change("one\ntwo\nchanged by the review\n");
+    work.finish_review(reviewer);
+
+    let back = back_at_build_done(&h, stream);
+    assert!(
+        !back.steps.iter().any(|step| step.node_id == "prepare-pr"),
+        "{:?}",
+        back.steps
+    );
+    assert_ne!(
+        git_output(&worktree, &["status", "--porcelain"]),
+        "",
+        "the edits stay uncommitted"
+    );
+}
+
+#[test]
+fn a_fix_round_still_goes_back_to_review_not_build() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let stream = h.create("Add code", Some(repo), None);
+    let worktree = PathBuf::from(h.environment(stream).path);
+    attach(&h, stream, scripted_semi_automatic(&h, repo, stream)).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    build(&h, stream);
+    let builder = work.agent("build");
+    work.change("one\ntwo\nthree\n");
+    work.finish(builder);
+    let first = work.agent("review");
+    let found = work.find(first, 2, Severity::Blocking);
+    work.finish_review(first);
+    let fixer = work.agent("fix");
+    work.change("one\nfixed\nthree\n");
+    work.update(fixer, found, CommentProgress::Resolved);
+    work.finish(fixer);
+    // The fix changed the code since the review: it's reviewed again, in the loop.
+    let second = work.agent("review");
+    work.update(second, found, CommentProgress::Resolved);
+    work.finish_review(second);
+    let waiting = work.stopped();
+    assert_eq!(
+        waiting.cursor.as_deref(),
+        Some("open-pr"),
+        "{:?}",
+        waiting.steps
+    );
+    assert!(
+        !waiting
+            .steps
+            .iter()
+            .any(|step| step.node_id == "build" && step.visit > 2)
+    );
+}
+
+/// A follow-up in the review session edited the code, as a person asked. The
+/// next review in that session, clean over those uncommitted edits, goes to
+/// Commit: what the session did before the review doesn't count against it.
+#[test]
+fn a_clean_review_after_the_reviewer_edited_goes_to_commit_not_round_again() {
+    let h = harness();
+    let (repo, _dir) = register_local(&h);
+    let (stream, worktree) = local_at_merge_gate(&h, repo);
+    let reviewer = run(&h, stream)
+        .steps
+        .iter()
+        .rev()
+        .find(|step| step.node_id == "review")
+        .and_then(|step| step.session_id)
+        .unwrap();
+
+    let _edited = h.follow_up(reviewer, "edit code.ts").unwrap();
+    let _idle = h.wait_for_state(reviewer, SessionState::Idle);
+    // The fake reports the edit; this is it on disk.
+    std::fs::write(worktree.join("code.ts"), "one\ntwo\nthree\nfour\n").unwrap();
+    let back = back_at_build_done(&h, stream);
+    let returned_at = back.steps.len();
+
+    let review = h
+        .detail(stream)
+        .summary
+        .readiness
+        .actions
+        .into_iter()
+        .find_map(|step| match step.action {
+            CallToAction::RunAction { name, action } if name == "Agent review" => Some(*action),
+            _ => None,
+        })
+        .unwrap();
+    let _started = h.dispatch(review).unwrap();
+    let work = Loop {
+        h: &h,
+        stream,
+        path: worktree.join("code.ts"),
+    };
+    let again = work.agent("review");
+    assert_eq!(again, reviewer, "the review step keeps its session");
+    work.finish_review(again);
+    let waiting = work.stopped();
+    let since: Vec<_> = waiting
+        .steps
+        .iter()
+        .skip(returned_at)
+        .map(|step| (step.node_id.as_str(), step.port.as_deref()))
+        .collect();
+    assert_eq!(
+        since,
+        [
+            ("review", Some("next")),
+            ("check", Some("clean")),
+            ("prepare-pr", Some("next")),
+        ],
+        "{:?}",
+        waiting.detail()
+    );
+    assert_eq!(waiting.cursor.as_deref(), Some("open-pr"));
+
+    // The opposite: changing the code after that review is new work.
+    std::fs::write(worktree.join("code.ts"), "changed after review\n").unwrap();
+    let _back = back_at_build_done(&h, stream);
 }

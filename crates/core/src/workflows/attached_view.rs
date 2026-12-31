@@ -26,7 +26,7 @@ use crate::ids::{ActionId, RepositoryId, WorkflowId};
 use crate::prompts::AgentTaskKind;
 use crate::pulls::{PullRequest, PullRequestState};
 use crate::queries::{SessionSummary, StreamSummary};
-use crate::readiness::{CallToAction, ReadinessCategory, RuleId};
+use crate::readiness::{CallToAction, IssueWork, ReadinessCategory, RuleId};
 use crate::service::Core;
 use crate::sessions::{SessionProvider, SessionState};
 use crate::stream_workflow::{WorkflowSessionActivity, WorkflowStage};
@@ -85,6 +85,8 @@ pub struct StreamWorkflowAction {
     pub primary: bool,
     pub unavailable: Option<String>,
     pub provider: Option<SessionProvider>,
+    /// What taking it can't undo, to confirm first.
+    pub caution: Option<String>,
 }
 
 /// A workflow this stream could use.
@@ -341,31 +343,13 @@ fn mid_sentence(label: &str) -> String {
     out
 }
 
-/// An Issue's newest Delivery sub-stream that isn't done, which Build it now
-/// opens instead of starting another.
-fn open_delivery(
-    conn: &Connection,
-    issue: crate::ids::StreamId,
-) -> Result<Option<crate::ids::StreamId>, CoreError> {
-    use rusqlite::OptionalExtension;
-    Ok(conn
-        .query_row(
-            "SELECT id FROM streams
-             WHERE parent_id = ?1 AND kind = 'delivery' AND attention <> 'done'
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [issue],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 fn push_planning_actions(
     actions: &mut Vec<StreamWorkflowAction>,
     cursor: &str,
     summary: &StreamSummary,
     default_agent: SessionProvider,
     busy: Option<String>,
-    (has_sessions, open_delivery): (bool, Option<crate::ids::StreamId>),
+    (has_sessions, issue_work): (bool, Option<IssueWork>),
 ) {
     let source = || StreamActionSource::FlowStep {
         node_id: cursor.to_owned(),
@@ -383,9 +367,10 @@ fn push_planning_actions(
     };
     // Planning goes on in the session composer, so there's no button for it.
     // An Issue never builds itself: Build it now builds the plan in a new
-    // Delivery sub-stream, or Open build opens the one already under way.
+    // Delivery sub-stream, or Open build opens the one already under way
+    // (Open sub-stream, any other open work under it).
     let issue = summary.stream.kind == crate::domain::StreamKind::Issue;
-    actions.push(match (issue, open_delivery) {
+    actions.push(match (issue, issue_work) {
         (false, _) => StreamWorkflowAction {
             id: format!("flow:{cursor}:build"),
             label: "Build it".to_owned(),
@@ -405,15 +390,17 @@ fn push_planning_actions(
             primary: false,
             unavailable,
             provider: Some(default_agent),
+            caution: None,
         },
-        (true, Some(child)) => StreamWorkflowAction {
+        (true, Some(work)) => StreamWorkflowAction {
             id: format!("flow:{cursor}:open_build"),
-            label: "Open build".to_owned(),
+            label: work.label().to_owned(),
             source: source(),
-            action: crate::readiness::open_build(child),
+            action: work.open(),
             primary: false,
             unavailable: None,
             provider: None,
+            caution: None,
         },
         (true, None) => StreamWorkflowAction {
             id: format!("flow:{cursor}:build"),
@@ -423,16 +410,75 @@ fn push_planning_actions(
             primary: false,
             unavailable,
             provider: Some(default_agent),
+            caution: None,
         },
+    });
+}
+
+/// A Build the person did in a session waits for them to say it's ready.
+fn push_manual_build_actions(
+    actions: &mut Vec<StreamWorkflowAction>,
+    (run, summary): (&StreamRun, &StreamSummary),
+    (cursor, node): (&str, &WorkflowNode),
+    busy: Option<String>,
+    (local_only, default_agent): (bool, SessionProvider),
+) {
+    let source = || StreamActionSource::FlowStep {
+        node_id: cursor.to_owned(),
+    };
+    let choose = |choice: StreamRunChoice| Action::ContinueStreamRun {
+        run_id: run.id,
+        visit: run.visit,
+        choice,
+    };
+    let provider = agent_provider(node);
+    let review = attached::next_review(run);
+    let (label, action) =
+        attached::ready_for_review((run.id, run.visit), review, local_only, default_agent);
+    let starts_review = local_only && review.is_some();
+    actions.push(StreamWorkflowAction {
+        id: format!("flow:{cursor}:ready_for_review"),
+        label: label.clone(),
+        source: source(),
+        action: run_cta(&label, action),
+        primary: false,
+        unavailable: busy.clone(),
+        provider: starts_review.then(|| {
+            review
+                .and_then(|review| review.provider)
+                .unwrap_or(default_agent)
+        }),
+        caution: None,
+    });
+    // Without a GitHub remote, the work can also be committed, or
+    // committed and merged, as readiness offers it. Building again
+    // happens in the session.
+    if local_only {
+        push_commit_actions(actions, summary, cursor, busy.as_deref());
+        return;
+    }
+    actions.push(StreamWorkflowAction {
+        id: format!("flow:{cursor}:start"),
+        label: format!("Run {}", mid_sentence(&node.label)),
+        source: source(),
+        action: run_cta(
+            &format!("Run {}", mid_sentence(&node.label)),
+            choose(StreamRunChoice::Start { agent: None }),
+        ),
+        primary: false,
+        unavailable: busy,
+        provider,
+        caution: None,
     });
 }
 
 fn push_task_step_actions(
     actions: &mut Vec<StreamWorkflowAction>,
-    run: &StreamRun,
-    cursor: &str,
-    node: &WorkflowNode,
+    (run, summary): (&StreamRun, &StreamSummary),
+    (cursor, node): (&str, &WorkflowNode),
     busy: Option<String>,
+    // Whether the repository has no GitHub remote, and the agent to use.
+    (local_only, default_agent): (bool, SessionProvider),
 ) {
     let source = || StreamActionSource::FlowStep {
         node_id: cursor.to_owned(),
@@ -452,33 +498,13 @@ fn push_task_step_actions(
     });
     let provider = agent_provider(node);
     if run.is_manual_build() {
-        actions.push(StreamWorkflowAction {
-            id: format!("flow:{cursor}:ready_for_review"),
-            label: "Ready for review".to_owned(),
-            source: source(),
-            action: run_cta(
-                "Ready for review",
-                choose(StreamRunChoice::Follow {
-                    port: "next".to_owned(),
-                    agent: None,
-                }),
-            ),
-            primary: false,
-            unavailable: busy.clone(),
-            provider: None,
-        });
-        actions.push(StreamWorkflowAction {
-            id: format!("flow:{cursor}:start"),
-            label: format!("Run {}", mid_sentence(&node.label)),
-            source: source(),
-            action: run_cta(
-                &format!("Run {}", mid_sentence(&node.label)),
-                choose(StreamRunChoice::Start { agent: None }),
-            ),
-            primary: false,
-            unavailable: busy,
-            provider,
-        });
+        push_manual_build_actions(
+            actions,
+            (run, summary),
+            (cursor, node),
+            busy,
+            (local_only, default_agent),
+        );
         return;
     }
     let start_label = if again {
@@ -494,6 +520,7 @@ fn push_task_step_actions(
         primary: false,
         unavailable: busy.clone(),
         provider,
+        caution: None,
     });
     let is_local_review = matches!(
         node.body,
@@ -526,6 +553,37 @@ fn push_task_step_actions(
             primary: false,
             unavailable: busy,
             provider: None,
+            caution: None,
+        });
+    }
+}
+
+/// Readiness's Commit, and Commit and merge, as the Next card shows them.
+fn push_commit_actions(
+    actions: &mut Vec<StreamWorkflowAction>,
+    summary: &StreamSummary,
+    cursor: &str,
+    busy: Option<&str>,
+) {
+    for step in &summary.readiness.actions {
+        let kind = if step.action == CallToAction::Commit {
+            "commit"
+        } else if matches!(step.action, CallToAction::CommitAndMerge { .. }) {
+            "commit_and_merge"
+        } else {
+            continue;
+        };
+        actions.push(StreamWorkflowAction {
+            id: format!("flow:{cursor}:{kind}"),
+            label: step.action.label(),
+            source: StreamActionSource::FlowStep {
+                node_id: cursor.to_owned(),
+            },
+            action: step.action.clone(),
+            primary: false,
+            unavailable: step.unavailable.clone().or_else(|| busy.map(str::to_owned)),
+            provider: None,
+            caution: None,
         });
     }
 }
@@ -537,7 +595,9 @@ fn push_flow_step_actions(
     default_agent: SessionProvider,
     busy_reason: Option<&str>,
     has_sessions: bool,
-    pull_open: bool,
+    // Whether the pull request is open, and, without a GitHub remote, the
+    // main branch work merges into instead.
+    (pull_open, local_main): (bool, Option<&str>),
 ) {
     let Some(cursor) = run.cursor.as_deref() else {
         return;
@@ -565,6 +625,9 @@ fn push_flow_step_actions(
                 (has_sessions, None),
             );
         }
+        // Without a GitHub remote there's no pull request to open, update,
+        // or respond to.
+        NodeBody::YourTurn { .. } if local_main.is_some() => {}
         // The runner moves past this step on its next pass. Once the pull
         // request is open, there's nothing left to create.
         NodeBody::YourTurn {
@@ -581,6 +644,7 @@ fn push_flow_step_actions(
                 primary: false,
                 unavailable: busy,
                 provider: None,
+                caution: None,
             });
         }
         NodeBody::YourTurn {
@@ -594,6 +658,7 @@ fn push_flow_step_actions(
                 primary: false,
                 unavailable: busy,
                 provider: None,
+                caution: None,
             });
         }
         NodeBody::Check { .. } => {
@@ -605,6 +670,7 @@ fn push_flow_step_actions(
                 primary: false,
                 unavailable: busy,
                 provider: None,
+                caution: None,
             });
         }
         NodeBody::YourTurn {
@@ -617,7 +683,13 @@ fn push_flow_step_actions(
         | NodeBody::Wait { .. }
         | NodeBody::Branch { .. }
         | NodeBody::HumanReview { .. } => {
-            push_task_step_actions(actions, run, cursor, node, busy);
+            push_task_step_actions(
+                actions,
+                (run, summary),
+                (cursor, node),
+                busy,
+                (local_main.is_some(), default_agent),
+            );
         }
     }
 }
@@ -678,6 +750,7 @@ fn push_state_action_items(
             primary: false,
             unavailable: busy_reason.map(str::to_owned),
             provider: agent_provider(&rule.node),
+            caution: None,
         });
     }
     Ok(())
@@ -693,6 +766,21 @@ fn is_ambient_state_action(action: &StreamWorkflowAction) -> bool {
     )
 }
 
+/// The main branch of the stream's repository when it has no GitHub remote,
+/// so its work merges locally. A stream with no repository keeps the GitHub
+/// steps, as before.
+fn local_main_branch(
+    conn: &Connection,
+    summary: &StreamSummary,
+) -> Result<Option<String>, CoreError> {
+    let Some(id) = summary.stream.repository_id else {
+        return Ok(None);
+    };
+    Ok(db::load_repository(conn, id)?
+        .filter(|repository| repository.repo.is_none())
+        .map(|repository| repository.default_branch))
+}
+
 /// The current step's actions, then matching State → Action rules. An Issue
 /// stays at Planning wherever its run is.
 fn push_step_actions(
@@ -701,7 +789,7 @@ fn push_step_actions(
     run: &StreamRun,
     summary: &StreamSummary,
     pull: Option<&PullRequest>,
-    (has_sessions, busy_reason): (bool, Option<&str>),
+    (has_sessions, busy_reason, issue_work): (bool, Option<&str>, Option<IssueWork>),
     default_agent: SessionProvider,
 ) -> Result<(), CoreError> {
     if summary.stream.kind == crate::domain::StreamKind::Issue {
@@ -712,7 +800,7 @@ fn push_step_actions(
             summary,
             default_agent,
             busy_reason.map(str::to_owned),
-            (has_sessions, open_delivery(conn, summary.stream.id)?),
+            (has_sessions, issue_work),
         );
     } else {
         // 2. Current Flow step actions (including explicit Open PR / Update PR checkpoints).
@@ -723,7 +811,10 @@ fn push_step_actions(
             default_agent,
             busy_reason,
             has_sessions,
-            pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+            (
+                pull.is_some_and(|pull| pull.snapshot.state == PullRequestState::Open),
+                local_main_branch(conn, summary)?.as_deref(),
+            ),
         );
 
         // 3. Matching State → Action rules in the workflow's saved list order.
@@ -732,49 +823,42 @@ fn push_step_actions(
     Ok(())
 }
 
+/// A session waiting for an approval or an answer.
+fn session_interrupt(sessions: &[SessionSummary]) -> Option<StreamWorkflowAction> {
+    let waiting = |state| sessions.iter().find(|s| s.session.state == state);
+    let (session, kind, label) = waiting(SessionState::WaitingForApproval)
+        .map(|s| (s, "approval", "Review approval"))
+        .or_else(|| {
+            waiting(SessionState::WaitingForInput).map(|s| (s, "input", "Answer question"))
+        })?;
+    Some(StreamWorkflowAction {
+        id: format!("interrupt:{kind}:{}", session.session.id),
+        label: label.to_owned(),
+        source: StreamActionSource::Interrupt,
+        action: CallToAction::OpenSession {
+            session_id: session.session.id,
+        },
+        primary: true,
+        unavailable: None,
+        provider: Some(session.session.provider),
+        caution: None,
+    })
+}
+
 fn build_stream_actions(
     conn: &Connection,
     summary: &StreamSummary,
     pull: Option<&PullRequest>,
-    sessions: &[SessionSummary],
+    // Its sessions, and the open work under an Issue.
+    (sessions, issue_work): (&[SessionSummary], Option<IssueWork>),
     current: Option<&StreamRun>,
     default_agent: SessionProvider,
 ) -> Result<Vec<StreamWorkflowAction>, CoreError> {
     let mut actions = Vec::new();
 
     // 1. Live runtime interrupts always take priority.
-    if let Some(session) = sessions
-        .iter()
-        .find(|s| s.session.state == SessionState::WaitingForApproval)
-    {
-        actions.push(StreamWorkflowAction {
-            id: format!("interrupt:approval:{}", session.session.id),
-            label: "Review approval".to_owned(),
-            source: StreamActionSource::Interrupt,
-            action: CallToAction::OpenSession {
-                session_id: session.session.id,
-            },
-            primary: true,
-            unavailable: None,
-            provider: Some(session.session.provider),
-        });
-        return Ok(actions);
-    }
-    if let Some(session) = sessions
-        .iter()
-        .find(|s| s.session.state == SessionState::WaitingForInput)
-    {
-        actions.push(StreamWorkflowAction {
-            id: format!("interrupt:input:{}", session.session.id),
-            label: "Answer question".to_owned(),
-            source: StreamActionSource::Interrupt,
-            action: CallToAction::OpenSession {
-                session_id: session.session.id,
-            },
-            primary: true,
-            unavailable: None,
-            provider: Some(session.session.provider),
-        });
+    if let Some(interrupt) = session_interrupt(sessions) {
+        actions.push(interrupt);
         return Ok(actions);
     }
     if summary.readiness.rule == RuleId::WorktreeBroken && summary.readiness.from_stream.is_none() {
@@ -794,6 +878,7 @@ fn build_stream_actions(
             primary: false,
             unavailable: None,
             provider: None,
+            caution: None,
         });
         if run.workflow_id != manual() && run.switch_to().is_none() {
             actions.push(StreamWorkflowAction {
@@ -810,6 +895,7 @@ fn build_stream_actions(
                 primary: false,
                 unavailable: None,
                 provider: None,
+                caution: None,
             });
         }
         return Ok(actions);
@@ -824,7 +910,7 @@ fn build_stream_actions(
         run,
         summary,
         pull,
-        (!sessions.is_empty(), busy_reason),
+        (!sessions.is_empty(), busy_reason, issue_work),
         default_agent,
     )?;
 
@@ -958,25 +1044,28 @@ fn next_step_actions(
     } else {
         actions_for_rule(conn, summary, pull, run, rule)?
     };
-    let mut steps: Vec<_> = own.into_iter().map(|action| (action, None)).collect();
+    let mut steps: Vec<_> = own.into_iter().map(|action| (action, None, None)).collect();
     if steps.is_empty() {
         steps = crate::readiness::step_buttons(&summary.readiness)
             .into_iter()
-            .map(|step| (step.action, step.unavailable))
+            .map(|step| (step.action, step.unavailable, step.caution))
             .collect();
     }
     Ok(steps
         .into_iter()
         .enumerate()
-        .map(|(index, (action, unavailable))| StreamWorkflowAction {
-            id: format!("next:{rule}:{index}"),
-            label: action.label(),
-            source: StreamActionSource::NextStep { rule },
-            action,
-            primary: false,
-            unavailable,
-            provider: None,
-        })
+        .map(
+            |(index, (action, unavailable, caution))| StreamWorkflowAction {
+                id: format!("next:{rule}:{index}"),
+                label: action.label(),
+                source: StreamActionSource::NextStep { rule },
+                action,
+                primary: false,
+                unavailable,
+                provider: None,
+                caution,
+            },
+        )
         .collect())
 }
 
@@ -990,25 +1079,35 @@ fn lead_with_next_step(
     run: Option<&StreamRun>,
 ) -> Result<Vec<StreamWorkflowAction>, CoreError> {
     let readiness = &summary.readiness;
+    // Waiting on a reviewer, asking them again is still something to do.
+    let asks_again = readiness.rule == RuleId::PrAwaitingReReview
+        && readiness.actions.iter().any(|step| step.does_step);
     // The header draws Merge itself, with the repository's merge methods.
-    if readiness.category != ReadinessCategory::NeedsYou
+    if (readiness.category != ReadinessCategory::NeedsYou && !asks_again)
         || readiness.from_stream.is_some()
         || readiness.rule == RuleId::PrReadyToMerge
     {
         return Ok(actions);
     }
     let rule = readiness.rule;
+    // A workflow action that is one of readiness's own buttons for the step
+    // does it, whatever its source: the workflow's version is kept.
+    let own = crate::readiness::step_buttons(readiness);
+    let is_own =
+        |action: &StreamWorkflowAction| own.iter().any(|step| step.action == action.action);
     let answer = if closed_pull(rule, pull).is_some() {
         None
     } else {
         actions
             .iter()
-            .position(|action| does_step(action, run, rule))
+            .position(|action| does_step(action, run, rule) || is_own(action))
     };
-    let steps = match answer {
+    let mut steps = match answer {
         Some(index) => vec![actions.remove(index)],
         None => next_step_actions(conn, summary, pull, run)?,
     };
+    // Nothing shows twice: a button already offered stays where it is.
+    steps.retain(|step| !actions.iter().any(|action| action.action == step.action));
     // After a manual build, moving on leads and reading the result is beside it.
     let moving_on = rule == RuleId::SessionFinished
         && !actions.is_empty()
@@ -1119,6 +1218,7 @@ pub(crate) fn view(
     sessions: &[SessionSummary],
     activity: Option<WorkflowSessionActivity>,
     run: Option<StreamRun>,
+    issue_work: Option<IssueWork>,
 ) -> Result<AttachedWorkflowView, CoreError> {
     let stream = &summary.stream;
     let current = run.as_ref().filter(|run| run.is_active());
@@ -1200,7 +1300,8 @@ pub(crate) fn view(
                 )
         })
         .and_then(review_suggestion);
-    let actions = build_stream_actions(conn, summary, pull, sessions, current, default_agent)?;
+    let work = (sessions, issue_work);
+    let actions = build_stream_actions(conn, summary, pull, work, current, default_agent)?;
     let actions = lead_with_next_step(conn, actions, summary, pull, current)?;
     Ok(AttachedWorkflowView {
         newer_version,

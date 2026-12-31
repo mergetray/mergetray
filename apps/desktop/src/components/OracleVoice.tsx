@@ -21,7 +21,13 @@ import {
 } from "react";
 
 import { backend } from "../api";
-import { useCheckVoiceKey, useDispatch, useLoadSession } from "../api/queries";
+import {
+  useActiveDingusSkin,
+  useAssistantName,
+  useCheckVoiceKey,
+  useDispatch,
+  useLoadSession,
+} from "../api/queries";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionState } from "../bindings/SessionState";
 import type { OracleConfig } from "../bindings/OracleConfig";
@@ -29,10 +35,13 @@ import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
 import { defaultApproval } from "../lib/approvalPreference";
+import { reportSkinFailure, skinKey } from "../lib/dingus/skinHealth";
 import { isEditableTarget, isTypingTarget } from "../lib/keyboardTargets";
 import { useSetupTools } from "../lib/useSetupTools";
 import { playChime, primeChimes } from "../lib/voice/chimes";
 import { VoiceConversation, type VoicePhase, type VoiceSnapshot } from "../lib/voice/conversation";
+import { DEFAULT_VOICE_VOLUME } from "../lib/voice/player";
+import { DEFAULT_VOICE_PAUSE } from "../lib/voice/turnDetection";
 import { AttachedFile } from "./AttachedFile";
 import { Button } from "./Button";
 import { ComposerVoiceContext, type ComposerVoice } from "./composerVoice";
@@ -40,6 +49,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import { ArrowUpIcon, ImageIcon, MicrophoneIcon, MicrophoneMutedIcon, PlusIcon } from "./Icons";
 import { Dingus } from "./Dingus";
+import { Modal } from "./Modal";
 import { defaultOracleConfig } from "./OracleSettings";
 import { useAttachments } from "./useAttachments";
 
@@ -51,7 +61,8 @@ const INTERACTIVE =
 const WORKING: readonly SessionState[] = ["starting", "working", "waiting_for_approval"];
 
 export interface OracleVoice {
-  enabled: boolean;
+  /** The assistant's name, for the voice bar's words. */
+  assistant: string;
   snapshot: VoiceSnapshot;
   conversation: VoiceConversation;
   start: () => void;
@@ -62,7 +73,8 @@ export interface OracleVoice {
   setSession: (sessionId: SessionId | null) => void;
   /** A session voice started from a new chat, for the panel to show. */
   started: SessionId | null;
-  onOpenSettings: () => void;
+  /** Takes the person to the OpenAI key field in Settings. */
+  onAddKey: () => void;
   /** Dingus's stream, which attached files upload to; null until it has loaded. */
   streamId: StreamId | null;
   /** The files that go with the next spoken turn (`snapshot.files`). */
@@ -122,9 +134,6 @@ function createConversation(
   setStarted: (id: SessionId) => void,
 ): VoiceConversation {
   return new VoiceConversation({
-    warm: () => backend.voiceWarm(),
-    prepareAck: (words) => backend.voicePrepareAck(words),
-    cancelAck: () => backend.voiceCancelAck(),
     primeChimes,
     chime: playChime,
     listen: (onEvent) => backend.voiceListen(onEvent),
@@ -159,17 +168,14 @@ function createConversation(
 }
 
 export function OracleVoiceProvider({
-  enabled,
   settings,
   detail,
-  onOpenSettings,
+  onAddKey,
   children,
 }: {
-  /** The "Voice for Dingus" alpha feature is on. */
-  enabled: boolean;
   settings: Settings;
   detail: StreamDetail | null;
-  onOpenSettings: () => void;
+  onAddKey: () => void;
   children: ReactNode;
 }) {
   const checkKey = useCheckVoiceKey();
@@ -190,6 +196,14 @@ export function OracleVoiceProvider({
   });
   const [conversation] = useState(() => createConversation(latest, setStarted));
   const snapshot = useSyncExternalStore(conversation.subscribe, conversation.getSnapshot);
+  const volume = config.voice?.volumePercent ?? DEFAULT_VOICE_VOLUME;
+  useEffect(() => {
+    conversation.setVolume(volume);
+  }, [conversation, volume]);
+  const pause = config.voice?.pause ?? DEFAULT_VOICE_PAUSE;
+  useEffect(() => {
+    conversation.setPause(pause);
+  }, [conversation, pause]);
 
   // A chat voice just started stays the conversation until the panel shows another one.
   const conversationId = sessionId ?? started;
@@ -210,10 +224,7 @@ export function OracleVoiceProvider({
     );
   }, [conversation, session]);
 
-  // Off with the feature, and when the panel's owner goes away (Dingus hidden, or quitting).
-  useEffect(() => {
-    if (!enabled) conversation.stop();
-  }, [conversation, enabled]);
+  // Off when the panel's owner goes away (Dingus hidden, or quitting).
   useEffect(
     () => () => {
       conversation.stop();
@@ -251,9 +262,10 @@ export function OracleVoiceProvider({
     if (id !== null) setStarted((current) => (current === id ? current : null));
   }, []);
 
+  const assistant = useAssistantName();
   const value = useMemo<OracleVoice>(
     () => ({
-      enabled,
+      assistant,
       snapshot,
       conversation,
       start,
@@ -261,13 +273,12 @@ export function OracleVoiceProvider({
       fromHeight,
       setSession,
       started,
-      onOpenSettings,
+      onAddKey,
       streamId,
       setFiles,
       attaching,
     }),
     [
-      enabled,
       snapshot,
       conversation,
       start,
@@ -275,16 +286,17 @@ export function OracleVoiceProvider({
       fromHeight,
       setSession,
       started,
-      onOpenSettings,
+      onAddKey,
       streamId,
       setFiles,
       attaching,
+      assistant,
     ],
   );
   const active = snapshot.phase !== "off";
   const composer = useMemo<ComposerVoice | null>(
-    () => (enabled ? { onVoice: startFrom, active } : null),
-    [enabled, startFrom, active],
+    () => ({ onVoice: startFrom, active, assistant }),
+    [startFrom, active, assistant],
   );
 
   return (
@@ -344,7 +356,19 @@ export function OracleFabVoice() {
 export function OracleFabDingus(props: ComponentProps<typeof Dingus>) {
   const voice = useOracleVoice();
   const speaking = voice?.snapshot.phase === "speaking";
-  return <Dingus {...props} mood={speaking ? "idle" : props.mood} />;
+  // He wears the skin the person chose. One that fails gives way to the wizard,
+  // and Settings says why.
+  const skin = useActiveDingusSkin();
+  return (
+    <Dingus
+      {...props}
+      mood={speaking ? "idle" : props.mood}
+      skin={skin}
+      onSkinFailed={(detail) => {
+        if (skin !== null) reportSkinFailure(skinKey(skin), detail);
+      }}
+    />
+  );
 }
 
 const PHASE_LABEL: Record<VoicePhase, string> = {
@@ -557,28 +581,15 @@ function VoiceMeter({
 /** Takes the composer's place while the mic is on, and shows why voice stopped. */
 export function OracleVoiceBar() {
   const voice = useOracleVoice();
-  if (!voice?.enabled) return null;
+  if (voice === null) return null;
   const { problem, phase } = voice.snapshot;
   if (phase !== "off") return <LiveVoiceBar voice={voice} />;
   if (problem === null) return null;
+  if (problem.kind === "no_key") return <AddKeyDialog voice={voice} />;
   return (
     <div className="oracle-voice-notice" role="alert">
-      <span className="oracle-voice-notice-text">
-        {problem.kind === "no_key" ? "Add an OpenAI API key to talk to Dingus." : problem.message}
-      </span>
+      <span className="oracle-voice-notice-text">{problem.message}</span>
       <div className="oracle-voice-notice-actions">
-        {problem.kind === "no_key" && (
-          <Button
-            size="standard"
-            variant="outline"
-            onClick={() => {
-              voice.conversation.dismiss();
-              voice.onOpenSettings();
-            }}
-          >
-            Open Settings
-          </Button>
-        )}
         {problem.kind === "microphone" && (
           <Button
             size="standard"
@@ -601,6 +612,37 @@ export function OracleVoiceBar() {
         </Button>
       </div>
     </div>
+  );
+}
+
+/** What the mic needs before it can turn on; OK goes to the key field in Settings. */
+function AddKeyDialog({ voice }: { voice: OracleVoice }) {
+  const close = () => {
+    voice.conversation.dismiss();
+  };
+  return (
+    <Modal
+      open
+      title="Add an OpenAI API key"
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close}>Cancel</Button>
+          <Button
+            variant="solid"
+            className="button-primary"
+            onClick={() => {
+              close();
+              voice.onAddKey();
+            }}
+          >
+            OK
+          </Button>
+        </>
+      }
+    >
+      <p>Voice uses OpenAI for hearing and speaking, so add an OpenAI API key to turn it on.</p>
+    </Modal>
   );
 }
 
@@ -753,7 +795,7 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
               size="standard"
               variant="solid"
               className="oracle-voice-send"
-              label="Send to Dingus now"
+              label={`Send to ${voice.assistant} now`}
               title="Send now, without speaking"
               disabled={attachments.busy}
               onClick={() => {
@@ -777,7 +819,9 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
         size="standard"
         className="oracle-voice-mic"
         label={micAction}
-        title={focused ? `${micAction} (Space)` : `${micAction} · click Dingus to use Space`}
+        title={
+          focused ? `${micAction} (Space)` : `${micAction} · click ${voice.assistant} to use Space`
+        }
         pressed={muted}
         onClick={() => {
           conversation.toggleMute();
@@ -789,22 +833,14 @@ function LiveVoiceBar({ voice }: { voice: OracleVoice }) {
       </IconButton>
       {/* The meter and the drop zone share a place: the bars fold into the zone. */}
       <div className="oracle-voice-stage">
-        {snapshot.notice !== null ? (
-          <span className="oracle-voice-label oracle-voice-warning" title={snapshot.notice}>
-            {snapshot.notice}
-          </span>
-        ) : (
-          <>
-            <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
-            <span className="sr-only" aria-live="polite">
-              {muted ? "Mic muted" : PHASE_LABEL[snapshot.phase]}
-            </span>
-          </>
-        )}
+        <VoiceMeter phase={snapshot.phase} you={you} dingus={dingus} />
+        <span className="sr-only" aria-live="polite">
+          {muted ? "Mic muted" : PHASE_LABEL[snapshot.phase]}
+        </span>
         {dropTarget && (
           <div className="oracle-voice-dropzone" role="status">
             <ImageIcon />
-            <span>Drop to show Dingus</span>
+            <span>Drop to show {voice.assistant}</span>
           </div>
         )}
       </div>

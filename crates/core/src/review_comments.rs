@@ -992,10 +992,11 @@ impl Core {
             .map_err(|_poisoned| CoreError::LockPoisoned)?;
         let pull = self.open_pull_request(stream_id)?;
         // Refuse a selection with nothing to send before asking GitHub.
-        let _selected = select_pending_github_targets(
+        let selected = select_pending_github_targets(
             stream_comments(&*self.lock()?, stream_id)?,
             comment_ids,
         )?;
+        self.refuse_fixed_replies_before_push(stream_id, &selected)?;
         // A previous attempt may have reached GitHub without recording the reply ID.
         let ticket = self.pull_observations.begin();
         let remote = self.fetch_snapshot(&pull.repo, pull.snapshot.number)?;
@@ -1089,6 +1090,30 @@ impl Core {
             )?;
             Ok(())
         })
+    }
+
+    /// GitHub shouldn't hear a comment is fixed before it has the fix.
+    /// Won't-fix notes and plain replies don't depend on it.
+    fn refuse_fixed_replies_before_push(
+        &self,
+        stream_id: StreamId,
+        selected: &[CodeComment],
+    ) -> Result<(), CoreError> {
+        if selected
+            .iter()
+            .any(|comment| comment.status == CommentStatus::Resolved)
+            // Raw: while an agent is still working is exactly when the
+            // worktree is most likely ahead of GitHub.
+            && self
+                .local_change_facts_raw(stream_id)?
+                .0
+                .is_some_and(|code| code.dirty || code.unpushed)
+        {
+            return Err(CoreError::invalid(
+                "Push your fixes first. Update PR posts these replies after the push.",
+            ));
+        }
+        Ok(())
     }
 
     fn push_comment_changes_to_github(

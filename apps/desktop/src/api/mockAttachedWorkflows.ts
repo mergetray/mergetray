@@ -347,7 +347,11 @@ export function leadWithNextStep(
       ? { kind: "open_pull_request", number: target.number, url: target.url }
       : { kind: "open_place", name: "Open Code", place: "code" };
   const step = offered.find((item) => item.primary)?.action ?? place;
+  // As in the core: an action that is one of readiness's own buttons does
+  // its step, whatever its source, so it shows once, as the workflow's.
+  const same = (a: CallToAction, b: CallToAction) => JSON.stringify(a) === JSON.stringify(b);
   const own = actions.find((item) => {
+    if (offered.some((offer) => offer.primary && same(offer.action, item.action))) return true;
     switch (item.source.kind) {
       case "state_action":
         return item.source.state === rule;
@@ -380,6 +384,7 @@ export function leadWithNextStep(
     primary: true,
     unavailable: null,
     provider: null,
+    caution: null,
   };
   return [lead, ...actions.filter((item) => item !== own)].map((item, index) => ({
     ...item,
@@ -394,6 +399,8 @@ export function createAttachedWorkflowsMock(
   isRevising: (streamId: string) => boolean,
   /** Whether an agent is working in the stream; a running step waits for it, as in the core. */
   isWorking: (streamId: string) => boolean,
+  /** Whether the stream's repository is on GitHub; without it, pull request steps offer nothing. */
+  hasGithubRemote: (streamId: string) => boolean = () => true,
 ) {
   const runs = new Map<string, StreamRun>();
   const defaults = new Map<string, string>();
@@ -687,6 +694,7 @@ export function createAttachedWorkflowsMock(
         primary: false,
         unavailable: null,
         provider: null,
+        caution: null,
       });
       // As in the core (attached_view.rs): Take over switches to Manual, and
       // neither interrupt is the main action.
@@ -703,6 +711,7 @@ export function createAttachedWorkflowsMock(
           primary: false,
           unavailable: null,
           provider: null,
+          caution: null,
         });
       return actions;
     }
@@ -724,6 +733,7 @@ export function createAttachedWorkflowsMock(
               primary: true,
               unavailable: null,
               provider: null,
+              caution: null,
             }
           : {
               id: `flow:${nodeId}:build`,
@@ -739,6 +749,7 @@ export function createAttachedWorkflowsMock(
               primary: true,
               unavailable: null,
               provider: defaultAgent,
+              caution: null,
             },
       );
       return actions;
@@ -775,10 +786,12 @@ export function createAttachedWorkflowsMock(
             primary: false,
             unavailable: null,
             provider: defaultAgent,
+            caution: null,
           });
           break;
         }
         case "your_turn": {
+          if (!hasGithubRemote(streamId)) break;
           if (currentNode.body.task === "open_pull_request") {
             actions.push({
               id: `flow:${currentNode.id}:open_pr`,
@@ -788,6 +801,7 @@ export function createAttachedWorkflowsMock(
               primary: false,
               unavailable: null,
               provider: null,
+              caution: null,
             });
           } else if (currentNode.body.task === "update_pull_request") {
             actions.push({
@@ -798,6 +812,7 @@ export function createAttachedWorkflowsMock(
               primary: false,
               unavailable: null,
               provider: null,
+              caution: null,
             });
           }
           break;
@@ -811,6 +826,7 @@ export function createAttachedWorkflowsMock(
             primary: false,
             unavailable: null,
             provider: currentNode.body.provider ?? defaultAgent,
+            caution: null,
           });
           if (
             run.definition.edges.some(
@@ -828,6 +844,7 @@ export function createAttachedWorkflowsMock(
               primary: false,
               unavailable: null,
               provider: null,
+              caution: null,
             });
           }
           break;
@@ -845,6 +862,7 @@ export function createAttachedWorkflowsMock(
             primary: false,
             unavailable: null,
             provider: null,
+            caution: null,
           });
           break;
         }
@@ -879,6 +897,7 @@ export function createAttachedWorkflowsMock(
         primary: false,
         unavailable: null,
         provider,
+        caution: null,
       });
     }
 
@@ -894,6 +913,19 @@ export function createAttachedWorkflowsMock(
   }
 
   return {
+    /** As the core does after a local merge: finished, as after a merged pull request. */
+    mergedLocally(streamId: string) {
+      const run = runs.get(streamId);
+      if (run === undefined || !isActiveRun(run)) return;
+      const done = run.definition.nodes.find((node) => node.body.kind === "end")?.id;
+      if (done !== undefined) {
+        run.cursor = done;
+        run.visit += 1;
+      }
+      run.state = "finished";
+      run.detail = "It was merged into the main branch.";
+      changed();
+    },
     has: (id: string) => WORKFLOWS.some(({ workflow }) => workflow.definition.id === id),
     get: (id: string): WorkflowView => ({
       workflow: structuredClone(savedOf(id).workflow),

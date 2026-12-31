@@ -44,8 +44,8 @@ describe("made with New stream", () => {
 });
 
 describe("isUntouched", () => {
-  const empty = (title: string, intent = "") => ({
-    summary: { stream: { title, intent, note: null } },
+  const empty = (title: string, intent = "", pinnedAt: number | null = null) => ({
+    summary: { stream: { title, intent, note: null, pinnedAt } },
     links: [],
     sessions: [],
     terminals: [],
@@ -60,5 +60,6 @@ describe("isUntouched", () => {
     // A title is enough to archive rather than discard it.
     expect(isUntouched(empty("Hello moto"))).toBe(false);
     expect(isUntouched(empty("Untitled stream", "Imports fail"))).toBe(false);
+    expect(isUntouched(empty("Untitled stream", "", 100))).toBe(false);
   });
 });

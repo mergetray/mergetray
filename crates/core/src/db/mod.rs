@@ -61,6 +61,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0030_pull_request_event_projections.sql"),
     include_str!("migrations/0031_oracle_prompt_overrides.sql"),
     include_str!("migrations/0032_spoken_queued_messages.sql"),
+    include_str!("migrations/0033_remove_voice_acknowledgements.sql"),
+    include_str!("migrations/0034_promote_voice_for_dingus.sql"),
+    include_str!("migrations/0035_session_output_read_sources.sql"),
+    include_str!("migrations/0036_dingus_skins.sql"),
+    include_str!("migrations/0037_stream_pinned.sql"),
+    include_str!("migrations/0038_sketches.sql"),
+    include_str!("migrations/0039_stream_merges.sql"),
+    include_str!("migrations/0040_pull_request_metric_changes.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -107,14 +115,13 @@ pub(crate) fn open_for_core(
     let conn = match path {
         Some(path) => {
             backup::before_migration(path)?;
-            prepare_sqlite_file(path)?;
+            prepare_sqlite_files(path)?;
             let mut conn = Connection::open(path)?;
             conn.pragma_update(None, "foreign_keys", true)?;
             conn.pragma_update(None, "busy_timeout", 5000)?;
             let _mode: String =
                 conn.pragma_update_and_check(None, "journal_mode", "wal", |row| row.get(0))?;
             migrate(&mut conn)?;
-            tighten_sqlite_files(path)?;
             conn
         }
         None => open_in_memory()?,
@@ -124,19 +131,19 @@ pub(crate) fn open_for_core(
     Ok(conn)
 }
 
-fn prepare_sqlite_file(path: &Path) -> Result<(), CoreError> {
+/// Makes the database and any files a crash left beside it private. `SQLite`
+/// gives the ones it creates later the database's own permissions.
+///
+/// Call before opening the database, never after: closing any handle to one of
+/// these files drops every lock this process holds on it, including `SQLite`'s.
+fn prepare_sqlite_files(path: &Path) -> Result<(), CoreError> {
     match crate::fs_security::create_private_file_nofollow(path) {
-        Ok(_file) => Ok(()),
+        Ok(_file) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             crate::fs_security::tighten_existing_file(path)?;
-            Ok(())
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
     }
-}
-
-fn tighten_sqlite_files(path: &Path) -> Result<(), CoreError> {
-    crate::fs_security::tighten_existing_file(path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
@@ -628,7 +635,13 @@ pub(crate) fn purge_archived_streams(
          )",
         params![&stream_ids_json],
     )?;
-    for table in ["code_reviews", "stream_links", "pull_requests", "terminals"] {
+    for table in [
+        "code_reviews",
+        "stream_links",
+        "pull_requests",
+        "terminals",
+        "stream_merges",
+    ] {
         let _deleted = conn.execute(
             &format!("DELETE FROM {table} WHERE stream_id IN (SELECT value FROM json_each(?1))"),
             params![&stream_ids_json],
@@ -803,7 +816,7 @@ pub(crate) fn delete_repository(
 
 // ---- streams -----------------------------------------------------------------
 
-pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind";
+pub(crate) const STREAM_COLUMNS: &str = "id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at, snoozed_at, note, noted_at, parent_relation, closure_reason, closed_at, closed_by, snooze_scope, woken_at, work_type, device_id, kind, pinned_at";
 
 pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
     let attention: Attention = row.get(6)?;
@@ -843,14 +856,15 @@ pub(crate) fn stream_from_row(row: &Row<'_>) -> rusqlite::Result<Stream> {
         work_type: row.get(19)?,
         device_id: row.get(20)?,
         kind: row.get(21)?,
+        pinned_at: row.get(22)?,
     })
 }
 
 pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), CoreError> {
     let _rows = conn.execute(
         "INSERT INTO streams (id, repository_id, parent_id, title, intent, origin, attention, snoozed_until, created_at, updated_at,
-             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             parent_relation, closure_reason, closed_at, closed_by, snoozed_at, snooze_scope, woken_at, work_type, device_id, kind, pinned_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             stream.id,
             stream.repository_id,
@@ -871,7 +885,8 @@ pub(crate) fn insert_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.woken_at,
             stream.work_type,
             stream.device_id,
-            stream.kind
+            stream.kind,
+            stream.pinned_at
         ],
     )?;
     Ok(())
@@ -882,7 +897,7 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
         "UPDATE streams SET title = ?2, intent = ?3, attention = ?4, snoozed_until = ?5, updated_at = ?6,
              snoozed_at = ?7, note = ?8, noted_at = ?9, repository_id = ?10, parent_id = ?11,
              parent_relation = ?12, closure_reason = ?13, closed_at = ?14, closed_by = ?15,
-             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19
+             snooze_scope = ?16, woken_at = ?17, work_type = ?18, kind = ?19, pinned_at = ?20
          WHERE id = ?1",
         params![
             stream.id,
@@ -903,7 +918,8 @@ pub(crate) fn update_stream(conn: &Connection, stream: &Stream) -> Result<(), Co
             stream.snooze_scope,
             stream.woken_at,
             stream.work_type,
-            stream.kind
+            stream.kind,
+            stream.pinned_at
         ],
     )?;
     Ok(())
@@ -1638,6 +1654,50 @@ mod tests {
         assert_eq!(scratch, 0);
     }
 
+    /// Names the database [`other_process_takes_the_database`] tries to take.
+    const TAKE_DATABASE: &str = "MERGETRAY_TEST_TAKE_DATABASE";
+
+    /// Not a check of its own: the other process in
+    /// [`an_open_database_stays_locked_against_other_processes`], since a
+    /// process never sees its own locks.
+    #[test]
+    fn other_process_takes_the_database() {
+        let Some(path) = std::env::var_os(TAKE_DATABASE) else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 0).unwrap();
+        // Leaving write-ahead logging needs the database to itself.
+        let taken: rusqlite::Result<String> =
+            conn.pragma_update_and_check(None, "journal_mode", "delete", |row| row.get(0));
+        assert_eq!(
+            taken.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+    }
+
+    /// Without its locks, the next program to open the database truncates the
+    /// `-shm` file this process has mapped, which kills it with SIGBUS.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The other process is this test binary, not a tool"
+    )]
+    fn an_open_database_stays_locked_against_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mergetray.sqlite");
+        let _conn = open(Some(&path)).unwrap();
+
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "db::tests::other_process_takes_the_database"])
+            .env(TAKE_DATABASE, &path)
+            .output()
+            .unwrap();
+
+        let output = String::from_utf8_lossy(&other.stdout);
+        assert!(output.contains("1 passed"), "{output}");
+    }
+
     /// A database file as an older build left it, at schema `version`.
     fn database_at(path: &Path, version: i64) {
         let mut conn = Connection::open(path).unwrap();
@@ -2118,6 +2178,28 @@ mod tests {
     }
 
     #[test]
+    fn migration_0034_drops_only_the_voice_for_dingus_alpha_feature() {
+        for (before, after) in [
+            (
+                r#"["expand_build_preview","voice_for_dingus","split_attention_by_phase"]"#,
+                r#"["expand_build_preview","split_attention_by_phase"]"#,
+            ),
+            (r#"["voice_for_dingus"]"#, "[]"),
+            ("[]", "[]"),
+        ] {
+            let mut conn = connection_at_version(33);
+            let _changed = conn
+                .execute("UPDATE settings SET alpha_features = ?1", [before])
+                .unwrap();
+            migrate(&mut conn).unwrap();
+            let features: String = conn
+                .query_row("SELECT alpha_features FROM settings", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(features, after, "migrating {before}");
+        }
+    }
+
+    #[test]
     fn migration_0028_marks_read_answers_reviewed() {
         /// A turn: its id, whether it gave a final answer, and whether that was read.
         type Turn = (&'static str, bool, bool);
@@ -2220,6 +2302,66 @@ mod tests {
         assert_eq!(reviewed("cursor").as_deref(), Some("t2"));
         assert_eq!(reviewed("ended"), None);
         assert_eq!(reviewed("working").as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn migration_0033_removes_dingus_quick_reactions_from_chats() {
+        let mut conn = connection_at_version(32);
+        let _stream = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES ('s', 's', '', 'user', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let _environment = conn
+            .execute(
+                "INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+                 VALUES ('s', 's', NULL, 'standalone', 's', '', '', '', 'active', 0)",
+                [],
+            )
+            .unwrap();
+        let _session = conn
+            .execute(
+                "INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                     title, brief, state, created_at, updated_at)
+                 VALUES ('s', 's', 's', 'codex', 's', '', '', 'idle', 0, 0)",
+                [],
+            )
+            .unwrap();
+        let items = [
+            (
+                "user",
+                serde_json::json!({ "type": "user_message", "text": "Check payments" }),
+            ),
+            (
+                "ack-1",
+                serde_json::json!({ "type": "acknowledgement", "text": "On it." }),
+            ),
+            (
+                "reply",
+                serde_json::json!({ "type": "agent_message", "text": "Done.", "finalAnswer": true }),
+            ),
+        ];
+        for (seq, (item_id, item)) in (1_i64..).zip(items) {
+            let _item = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                     VALUES ('s', ?1, 't1', ?2, ?3, ?2)",
+                    params![item_id, seq, item.to_string()],
+                )
+                .unwrap();
+        }
+        migrate(&mut conn).unwrap();
+        let mut kept = conn
+            .prepare("SELECT item_id FROM session_items ORDER BY seq")
+            .unwrap();
+        let kept: Vec<String> = kept
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, ["user", "reply"]);
     }
 
     #[test]
@@ -2894,5 +3036,503 @@ mod tests {
                 "SQL projection disagreed with reading::meaningful_change for {change:?}"
             );
         }
+    }
+
+    fn seed_migration_0035_fixture(conn: &Connection) {
+        conn.execute_batch(
+            r#"
+            INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+            VALUES ('stream-a', 'A', '', 'user', 'active', 0, 0),
+                   ('stream-b', 'B', '', 'user', 'done', 0, 0);
+
+            INSERT INTO environments (id, stream_id, repository_id, kind, path, branch, base_ref, base_commit, state, created_at)
+            VALUES ('env-a', 'stream-a', NULL, 'standalone', '/tmp/env-a', '', '', '', 'active', 0),
+                   ('env-b', 'stream-b', NULL, 'standalone', '/tmp/env-b', '', '', '', 'active', 0);
+
+            INSERT INTO workflows (id, definition_json, revision, state, created_at, updated_at)
+            VALUES ('wf-1', '{}', 1, 'enabled', 0, 0);
+
+            INSERT INTO sessions (id, stream_id, environment_id, provider, provider_thread_id,
+                                  title, brief, state, created_at, updated_at)
+            VALUES ('sess-a', 'stream-a', 'env-a', 'codex', 'thr-a', 'A', '', 'idle', 0, 0),
+                   ('sess-b', 'stream-b', 'env-b', 'codex', 'thr-b', 'B', '', 'idle', 0, 0);
+
+            INSERT INTO session_turns (session_id, turn_id, status, started_at, completed_at)
+            VALUES ('sess-a', 't-inprog', 'in_progress', 1, NULL),
+                   ('sess-a', 't-nonfinal', 'completed', 2, 20),
+                   ('sess-a', 't-null-ts', 'completed', 3, NULL),
+                   ('sess-a', 't-read', 'completed', 4, 40),
+                   ('sess-a', 't-unread', 'completed', 5, 50),
+                   ('sess-a', 't-wf-failed', 'completed', 6, 60),
+                   ('sess-a', 't-wf-attn', 'completed', 7, 70),
+                   ('sess-a', 't-wf-reviewed', 'completed', 8, 80),
+                   ('sess-a', 't-wf-released', 'completed', 9, 90),
+                   ('sess-b', 't-wf-done', 'completed', 10, 100);
+
+            INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+            VALUES ('sess-a', 'i1', 't-inprog', 1, '{"type":"agent_message","text":"x","finalAnswer":true}', 10),
+                   ('sess-a', 'i2', 't-nonfinal', 2, '{"type":"agent_message","text":"x","finalAnswer":false}', 20),
+                   ('sess-a', 'i3', 't-null-ts', 3, '{"type":"agent_message","text":"x","finalAnswer":true}', 30),
+                   ('sess-a', 'i4', 't-read', 4, '{"type":"agent_message","text":"x","finalAnswer":true}', 40),
+                   ('sess-a', 'i5', 't-unread', 5, '{"type":"agent_message","text":"x","finalAnswer":true}', 50),
+                   ('sess-a', 'i6', 't-wf-failed', 6, '{"type":"agent_message","text":"x","finalAnswer":true}', 60),
+                   ('sess-a', 'i7', 't-wf-attn', 7, '{"type":"agent_message","text":"x","finalAnswer":true}', 70),
+                   ('sess-a', 'i8', 't-wf-reviewed', 8, '{"type":"agent_message","text":"x","finalAnswer":true}', 80),
+                   ('sess-a', 'i9', 't-wf-released', 9, '{"type":"agent_message","text":"x","finalAnswer":true}', 90),
+                   ('sess-b', 'i10', 't-wf-done', 10, '{"type":"agent_message","text":"x","finalAnswer":true}', 100);
+
+            INSERT INTO read_marks (stream_id, source)
+            VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-read'));
+
+            INSERT INTO workflow_runs (id, workflow_id, status, stream_id, queued_at, run_json)
+            VALUES ('wr-failed', 'wf-1', 'failed', 'stream-a', 1,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-failed"}]}'),
+                   ('wr-attn', 'wf-1', 'succeeded', 'stream-a', 2,
+                    '{"needsAttention":true,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-attn"}]}'),
+                   ('wr-reviewed', 'wf-1', 'succeeded', 'stream-a', 3,
+                    '{"needsAttention":false,"reviewedAt":999,"steps":[{"sessionId":"sess-a","turnId":"t-wf-reviewed"}]}'),
+                   ('wr-released', 'wf-1', 'succeeded', 'stream-a', 4,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-a","turnId":"t-wf-released"}]}'),
+                   ('wr-done', 'wf-1', 'succeeded', 'stream-b', 5,
+                    '{"needsAttention":false,"reviewedAt":null,"steps":[{"sessionId":"sess-b","turnId":"t-wf-done"}]}');
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_0035_backfills_session_output_read_sources() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        let rows: Vec<(String, String, String, Option<i64>, bool, bool)> = conn
+            .prepare(
+                "SELECT session_id, turn_id, stream_id, completed_at, is_read, workflow_owned
+                 FROM session_output_read_sources
+                 ORDER BY completed_at, turn_rowid",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "sess-a".to_owned(),
+                    "t-null-ts".to_owned(),
+                    "stream-a".to_owned(),
+                    None,
+                    false,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-read".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(40),
+                    true,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-unread".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(50),
+                    false,
+                    false
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-failed".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(60),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-attn".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(70),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-reviewed".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(80),
+                    false,
+                    true
+                ),
+                (
+                    "sess-a".to_owned(),
+                    "t-wf-released".to_owned(),
+                    "stream-a".to_owned(),
+                    Some(90),
+                    false,
+                    false
+                ),
+                (
+                    "sess-b".to_owned(),
+                    "t-wf-done".to_owned(),
+                    "stream-b".to_owned(),
+                    Some(100),
+                    false,
+                    true
+                ),
+            ]
+        );
+    }
+
+    fn projected_session_output(
+        conn: &Connection,
+        session: &str,
+        turn: &str,
+    ) -> Option<(String, Option<i64>, bool, bool)> {
+        conn.query_row(
+            "SELECT stream_id, completed_at, is_read, workflow_owned
+             FROM session_output_read_sources
+             WHERE session_id = ?1 AND turn_id = ?2",
+            params![session, turn],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_0035_triggers_track_turns_items_and_marks() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+        let exec = |sql: &str| {
+            let _rows = conn.execute(sql, []).unwrap();
+        };
+
+        // 1. Finishing an in-progress turn with a final answer adds it; reverting removes it.
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-inprog"), None);
+        exec(
+            "UPDATE session_turns SET status = 'completed', completed_at = 110 WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-inprog"),
+            Some(("stream-a".to_owned(), Some(110), false, false))
+        );
+        exec(
+            "UPDATE session_turns SET status = 'in_progress', completed_at = NULL WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-inprog"), None);
+
+        // 2. Late final-answer item insert and multi-final-answer delete.
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+        exec(
+            "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+             VALUES ('sess-a', 'i-late-1', 't-nonfinal', 20, '{\"type\":\"agent_message\",\"text\":\"ok\",\"finalAnswer\":true}', 25),
+                    ('sess-a', 'i-late-2', 't-nonfinal', 21, '{\"type\":\"agent_message\",\"text\":\"ok2\",\"finalAnswer\":true}', 26)",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            Some(("stream-a".to_owned(), Some(20), false, false))
+        );
+        exec("DELETE FROM session_items WHERE item_id = 'i-late-1'");
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec("DELETE FROM session_items WHERE item_id = 'i-late-2'");
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+
+        // 3. Updating non-final item to final and back, plus UPSERT on an already-projected turn.
+        exec(
+            "UPDATE session_items SET item_json = '{\"type\":\"agent_message\",\"text\":\"ok\",\"finalAnswer\":true}' WHERE item_id = 'i2'",
+        );
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec(
+            "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+             VALUES ('sess-a', 'i2', 't-nonfinal', 2, '{\"type\":\"agent_message\",\"text\":\"ok2\",\"finalAnswer\":true}', 22)
+             ON CONFLICT (session_id, item_id) DO UPDATE SET item_json = excluded.item_json, completed_at = excluded.completed_at",
+        );
+        assert!(projected_session_output(&conn, "sess-a", "t-nonfinal").is_some());
+        exec(
+            "UPDATE session_items SET item_json = '{\"type\":\"agent_message\",\"text\":\"x\",\"finalAnswer\":false}' WHERE item_id = 'i2'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-nonfinal"),
+            None
+        );
+
+        // 4. Live read_marks insert & delete + pre-existing read_mark before turn completes.
+        exec(
+            "INSERT INTO read_marks (stream_id, source) VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-unread'))",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-unread"),
+            Some(("stream-a".to_owned(), Some(50), true, false))
+        );
+        exec(
+            "DELETE FROM read_marks WHERE stream_id = 'stream-a' AND source = json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-unread')",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-unread"),
+            Some(("stream-a".to_owned(), Some(50), false, false))
+        );
+        exec(
+            "INSERT INTO read_marks (stream_id, source) VALUES ('stream-a', json_object('type', 'session_output', 'sessionId', 'sess-a', 'turnId', 't-inprog'))",
+        );
+        exec(
+            "UPDATE session_turns SET status = 'completed', completed_at = 115 WHERE session_id = 'sess-a' AND turn_id = 't-inprog'",
+        );
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-inprog"),
+            Some(("stream-a".to_owned(), Some(115), true, false))
+        );
+    }
+
+    #[test]
+    fn migration_0035_triggers_track_workflows_and_deletes() {
+        let mut conn = connection_at_version(34);
+        seed_migration_0035_fixture(&conn);
+        migrate(&mut conn).unwrap();
+
+        // 1. Workflow run status/needsAttention/reviewedAt updates and delete.
+        let _rows = conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'succeeded' WHERE id = 'wr-failed'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-failed"),
+            Some(("stream-a".to_owned(), Some(60), false, false))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE workflow_runs SET run_json = json_set(run_json, '$.needsAttention', json('false'))
+                 WHERE id = 'wr-attn'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-attn"),
+            Some(("stream-a".to_owned(), Some(70), false, false))
+        );
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM workflow_runs WHERE id = 'wr-reviewed'", [])
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-a", "t-wf-reviewed"),
+            Some(("stream-a".to_owned(), Some(80), false, false))
+        );
+
+        // 2. Stream attention toggling done <-> active updates workflow_owned for workflow turns.
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, true))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE streams SET attention = 'active' WHERE id = 'stream-b'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, false))
+        );
+        let _rows = conn
+            .execute(
+                "UPDATE streams SET attention = 'done' WHERE id = 'stream-b'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            projected_session_output(&conn, "sess-b", "t-wf-done"),
+            Some(("stream-b".to_owned(), Some(100), false, true))
+        );
+
+        // 3. Deleting a session or turn removes its projected rows (even with FK OFF).
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM sessions WHERE id = 'sess-b'", [])
+            .unwrap();
+        assert_eq!(projected_session_output(&conn, "sess-b", "t-wf-done"), None);
+
+        let _rows = conn
+            .execute(
+                "DELETE FROM session_turns WHERE session_id = 'sess-a' AND turn_id = 't-unread'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(projected_session_output(&conn, "sess-a", "t-unread"), None);
+    }
+
+    fn projected_pr_metric_changes(
+        conn: &Connection,
+    ) -> Vec<(String, i64, String, String, String, i64)> {
+        conn.prepare(
+            "SELECT event_id, change_index, stream_id, pull_request_id, change_type, occurred_at
+             FROM pull_request_metric_changes
+             ORDER BY occurred_at, event_id, change_index",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_0040_backfills_and_tracks_pull_request_metric_changes() {
+        let mut conn = connection_at_version(39);
+        for stream in ["stream-a", "stream-b"] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [stream],
+                )
+                .unwrap();
+        }
+        insert_pr_changed_event(&conn, "ev-noise", "stream-a", r#"[{"type":"pushed"}]"#, 10);
+        insert_pr_changed_event(
+            &conn,
+            "ev-multi",
+            "stream-a",
+            r#"[{"type":"pushed"},{"type":"checks_failed","checks":["ci"]},{"type":"changes_requested","by":"bob"}]"#,
+            20,
+        );
+        insert_pr_changed_event(&conn, "ev-merged", "stream-b", r#"[{"type":"merged"}]"#, 30);
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(
+            projected_pr_metric_changes(&conn),
+            vec![
+                (
+                    "ev-multi".to_owned(),
+                    1,
+                    "stream-a".to_owned(),
+                    "pr-1".to_owned(),
+                    "checks_failed".to_owned(),
+                    20,
+                ),
+                (
+                    "ev-multi".to_owned(),
+                    2,
+                    "stream-a".to_owned(),
+                    "pr-1".to_owned(),
+                    "changes_requested".to_owned(),
+                    20,
+                ),
+                (
+                    "ev-merged".to_owned(),
+                    0,
+                    "stream-b".to_owned(),
+                    "pr-1".to_owned(),
+                    "merged".to_owned(),
+                    30,
+                ),
+            ]
+        );
+
+        // Live INSERT trigger projects only metric-relevant changes.
+        insert_pr_changed_event(
+            &conn,
+            "ev-live-noise",
+            "stream-a",
+            r#"[{"type":"checks_passed"},{"type":"updated"}]"#,
+            40,
+        );
+        insert_pr_changed_event(
+            &conn,
+            "ev-live-fail",
+            "stream-a",
+            r#"[{"type":"checks_failed","checks":["lint"]}]"#,
+            50,
+        );
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 4);
+
+        // Live UPDATE trigger refreshes projected rows (and clears when no longer metric-relevant).
+        let _rows = conn
+            .execute(
+                "UPDATE events SET payload_json = ?1, occurred_at = 55 WHERE id = 'ev-live-fail'",
+                [r#"{"type":"pull_request_changed","pullRequestId":"pr-2","number":2,"changes":[{"type":"merged"}]}"#],
+            )
+            .unwrap();
+        assert!(projected_pr_metric_changes(&conn).contains(&(
+            "ev-live-fail".to_owned(),
+            0,
+            "stream-a".to_owned(),
+            "pr-2".to_owned(),
+            "merged".to_owned(),
+            55,
+        )));
+        let _rows = conn
+            .execute(
+                "UPDATE events SET payload_json = ?1 WHERE id = 'ev-live-fail'",
+                [r#"{"type":"pull_request_changed","pullRequestId":"pr-2","number":2,"changes":[{"type":"pushed"}]}"#],
+            )
+            .unwrap();
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 3);
+
+        // Explicit DELETE trigger clears projected rows even with foreign_keys = OFF.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM events WHERE id = 'ev-multi'", [])
+            .unwrap();
+        assert_eq!(
+            projected_pr_metric_changes(&conn),
+            vec![(
+                "ev-merged".to_owned(),
+                0,
+                "stream-b".to_owned(),
+                "pr-1".to_owned(),
+                "merged".to_owned(),
+                30,
+            )]
+        );
+    }
+
+    #[test]
+    fn migration_0040_is_idempotent_on_version_rewind() {
+        let mut conn = open(None).unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES ('stream-a', 'stream-a', '', 'user', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        insert_pr_changed_event(&conn, "ev-m", "stream-a", r#"[{"type":"merged"}]"#, 10);
+        conn.pragma_update(None, "user_version", 39_i64).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 1);
     }
 }

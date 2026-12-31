@@ -15,11 +15,14 @@ use mergetray_core::Core;
 use mergetray_core::actions::{Action, ActionOutcome, ActionRecord};
 use mergetray_core::context::ContextVersion;
 use mergetray_core::device::DeviceIdentity;
+use mergetray_core::dingus_skins::{self, DingusSkinDraft, DingusSkins};
 use mergetray_core::error::{ApiError, CoreError};
 use mergetray_core::ids::{
-    DeviceId, RepositoryId, ServerId, SessionId, StreamId, TerminalId, TriggerId, WorkflowId,
+    DeviceId, DingusSkinId, RepositoryId, ServerId, SessionId, StreamId, TerminalId, TriggerId,
+    WorkflowId,
 };
 use mergetray_core::metrics::{Metrics, MetricsQuery};
+use mergetray_core::notifications::NotificationStatus;
 use mergetray_core::previews::StreamPreviews;
 use mergetray_core::pulls::{MergeMethods, PullRequest, PullRequestDraft};
 use mergetray_core::queries::{
@@ -527,6 +530,104 @@ fn workflow_yaml_file_name(name: &str) -> String {
     }
 }
 
+/// Dingus's skins are local: they dress this installation's Dingus.
+#[tauri::command]
+pub(crate) async fn dingus_skins(router: State<'_, RemoteRouter>) -> Result<DingusSkins, ApiError> {
+    routed(
+        &router,
+        None,
+        Request::DingusSkins,
+        |response| expect_response!(response, Response::DingusSkins(skins) => skins),
+    )
+    .await
+}
+
+/// Has the default agent write a skin. It can take minutes; nothing is saved.
+#[tauri::command]
+pub(crate) async fn generate_dingus_skin(
+    router: State<'_, RemoteRouter>,
+    description: String,
+    previous: Option<String>,
+    feedback: Option<String>,
+) -> Result<DingusSkinDraft, ApiError> {
+    routed(
+        &router,
+        None,
+        Request::GenerateDingusSkin {
+            description,
+            previous,
+            feedback,
+        },
+        |response| expect_response!(response, Response::DingusSkinDraft(draft) => draft),
+    )
+    .await
+}
+
+/// Writes a skin to a file the person picks. False when they cancel.
+#[tauri::command]
+pub(crate) async fn save_dingus_skin_file(
+    app: AppHandle,
+    core: State<'_, SharedCore>,
+    skin_id: DingusSkinId,
+) -> Result<bool, ApiError> {
+    let file = blocking(&core, move |core| core.export_dingus_skin(skin_id)).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .set_title("Export skin")
+            .set_file_name(&file.file_name)
+            .add_filter("Dingus skin", &["json"])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = selected.into_path().map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!("Invalid file path: {error}")))
+        })?;
+        std::fs::write(&path, file.contents).map_err(|error| {
+            ApiError::internal(format!("Could not write the skin file: {error}"))
+        })?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("background task failed: {error}")))?
+}
+
+/// Reads a skin file the person picks. The core checks it on import.
+#[tauri::command]
+pub(crate) async fn pick_dingus_skin_file(app: AppHandle) -> Result<Option<String>, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = app
+            .dialog()
+            .file()
+            .set_title("Import skin")
+            .add_filter("Dingus skin", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(|error| {
+            ApiError::from(CoreError::Invalid(format!("Invalid file path: {error}")))
+        })?;
+        let unreadable = |error: std::io::Error| {
+            ApiError::from(CoreError::Invalid(format!(
+                "Could not read the skin file: {error}"
+            )))
+        };
+        let size = std::fs::metadata(&path).map_err(unreadable)?.len();
+        if usize::try_from(size).map_or(true, |size| size > dingus_skins::MAX_FILE_BYTES) {
+            return Err(ApiError::from(CoreError::Invalid(
+                "That file is too large to be a skin.".to_owned(),
+            )));
+        }
+        let contents = std::fs::read_to_string(&path).map_err(unreadable)?;
+        Ok(Some(contents))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("background task failed: {error}")))?
+}
+
 #[tauri::command]
 pub(crate) async fn save_workflow_yaml(
     app: AppHandle,
@@ -999,39 +1100,6 @@ pub(crate) async fn voice_status(core: State<'_, SharedCore>) -> Result<VoiceSta
     blocking(&core, Core::voice_status).await
 }
 
-/// The mic just came on: open the connection to OpenAI ahead of the first reply.
-#[tauri::command]
-pub(crate) async fn voice_warm(core: State<'_, SharedCore>) -> Result<(), ApiError> {
-    blocking(&core, |core| {
-        core.warm_voice();
-        Ok(())
-    })
-    .await
-}
-
-/// They paused at the end of a turn: start Dingus's quick reaction on their live words.
-#[tauri::command]
-pub(crate) async fn voice_prepare_ack(
-    core: State<'_, SharedCore>,
-    words: String,
-) -> Result<(), ApiError> {
-    blocking(&core, move |core| {
-        core.prepare_ack(&words);
-        Ok(())
-    })
-    .await
-}
-
-/// They went on talking: the early reaction no longer fits.
-#[tauri::command]
-pub(crate) async fn voice_cancel_ack(core: State<'_, SharedCore>) -> Result<(), ApiError> {
-    blocking(&core, |core| {
-        core.cancel_ack();
-        Ok(())
-    })
-    .await
-}
-
 /// Starts hearing one turn; its words come over the channel. Returns a token.
 #[tauri::command]
 pub(crate) async fn voice_listen(
@@ -1130,6 +1198,43 @@ pub(crate) async fn open_microphone_settings(app: AppHandle) -> Result<(), ApiEr
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
             None::<&str>,
         )
+        .map_err(|error| ApiError::internal(format!("Couldn't open System Settings: {error}")))
+}
+
+/// Whether macOS lets MergeTray notify, and the last failure. This Mac only.
+#[tauri::command]
+pub(crate) async fn notification_status() -> NotificationStatus {
+    crate::notifications::status().await
+}
+
+/// Asks macOS for permission to notify, if it hasn't been asked.
+#[tauri::command]
+pub(crate) async fn request_notification_permission() -> NotificationStatus {
+    crate::notifications::ask_if_unasked().await
+}
+
+/// Posts a test notification, with a sound if that setting is on.
+#[tauri::command]
+pub(crate) async fn send_test_notification(
+    app: AppHandle,
+    core: State<'_, SharedCore>,
+) -> Result<(), ApiError> {
+    let settings = blocking(&core, Core::settings).await?;
+    crate::notifications::send_test(&app, settings.notification_sound)
+        .await
+        .map_err(ApiError::internal)
+}
+
+/// Opens MergeTray's page in System Settings → Notifications.
+#[tauri::command]
+pub(crate) async fn open_notification_settings(app: AppHandle) -> Result<(), ApiError> {
+    use tauri_plugin_opener::OpenerExt;
+    let url = format!(
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={}",
+        app.config().identifier
+    );
+    app.opener()
+        .open_url(url, None::<&str>)
         .map_err(|error| ApiError::internal(format!("Couldn't open System Settings: {error}")))
 }
 

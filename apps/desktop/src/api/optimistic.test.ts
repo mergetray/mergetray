@@ -20,6 +20,7 @@ const summary: StreamSummary = {
     note: null,
     workType: null,
     kind: "delivery",
+    pinnedAt: null,
     deviceId: "mock-device",
     createdAt: 0,
     updatedAt: 0,
@@ -41,6 +42,7 @@ const summary: StreamSummary = {
     involvement: "yours",
     involvementOverride: null,
     group: "idle",
+    waitingOn: null,
     planning: false,
     snooze: { effective: null, own: null, inherited: [] },
     execution: [],
@@ -180,4 +182,19 @@ it("archiving takes a stream with unread news out of the inbox, keeping it unrea
   ]);
   expect(archived.status.inInbox).toBe(false);
   expect(archived.status.unreadSources).toHaveLength(1);
+});
+
+it("applies pin and unpin optimistically for only the named stream", () => {
+  const pinned = optimisticSummary(summary, [
+    { type: "set_stream_pinned", streamId: "a", pinned: true },
+  ]);
+  expect(pinned.stream.pinnedAt).not.toBeNull();
+  const unpinned = optimisticSummary(pinned, [
+    { type: "set_stream_pinned", streamId: "a", pinned: false },
+  ]);
+  expect(unpinned.stream.pinnedAt).toBeNull();
+  const untouched = optimisticSummary(summary, [
+    { type: "set_stream_pinned", streamId: "b", pinned: true },
+  ]);
+  expect(untouched.stream.pinnedAt).toBeNull();
 });

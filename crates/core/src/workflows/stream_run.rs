@@ -23,7 +23,7 @@ use crate::sessions::SessionProvider;
 use crate::stream_workflow::{StreamWorkflowStage, Tracking, WorkflowStage};
 use crate::time::Timestamp;
 
-const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
+pub(super) const DEFAULT_TIME_LIMIT_MINUTES: u32 = 120;
 
 /// How a run that its stream's closing ended says so.
 const CLOSED: &str = "The stream was closed.";
@@ -345,6 +345,9 @@ pub(super) enum Destination {
     Stay,
     Move(String),
     Finish,
+    /// The code changed after its review: back to Build, done, so the new
+    /// work is reviewed, committed and merged too.
+    ReturnToBuild,
     /// The pull request closed without merging, and the run leaves through a
     /// Closed port to this end step.
     LeaveClosed(String),
@@ -906,6 +909,59 @@ impl StreamRun {
         self.record(StreamStepStatus::Succeeded, self.planning_session_id, now);
     }
 
+    /// Whether new work would send this run back to Build: it's past Build,
+    /// in Local review, not running anything, and not at a review or a fix,
+    /// which already go round the review again. It needs a Build step that a
+    /// session did, to wait at as done.
+    pub(crate) fn may_need_rework(&self) -> bool {
+        let at_review_loop = self.cursor_node().is_some_and(|node| {
+            matches!(
+                node.body,
+                NodeBody::AgentTask {
+                    purpose: Some(
+                        crate::prompts::AgentTaskKind::LocalReview
+                            | crate::prompts::AgentTaskKind::AddressComments,
+                    ),
+                    ..
+                }
+            )
+        });
+        self.is_active()
+            && !matches!(
+                self.state(),
+                StreamRunState::Running | StreamRunState::Finished
+            )
+            && self.active_state_action().is_none()
+            && self.stage() == Some(WorkflowStage::LocalReview)
+            && !at_review_loop
+            && self.build_session().is_some()
+    }
+
+    /// The Build step's node, and the session that last did it.
+    fn build_session(&self) -> Option<(String, SessionId)> {
+        let build = starting_node(&self.definition, WorkflowStage::Build)?;
+        let session = self
+            .steps
+            .iter()
+            .rev()
+            .find(|step| step.node_id == build)
+            .and_then(|step| step.session_id)?;
+        Some((build.to_owned(), session))
+    }
+
+    /// Goes back to Build, done by the session that built it, and waits for
+    /// the person, as after a build in a session.
+    pub(super) fn return_to_build(&mut self, now: Timestamp) {
+        let Some((build, session)) = self.build_session() else {
+            return;
+        };
+        self.cursor = Some(build);
+        self.visit = self.visit.saturating_add(1);
+        self.started_by = StartedBy::Workflow;
+        self.record(StreamStepStatus::Succeeded, Some(session), now);
+        self.rest(self.held());
+    }
+
     /// Leaves Planning for a build that `session_id` is doing outside the
     /// workflow.
     pub(super) fn enter_manual_build(
@@ -1044,8 +1100,8 @@ impl StreamRun {
     }
 
     /// Ends the run at Done because its pull request merged.
-    pub(super) fn merged(&mut self, now: Timestamp) {
-        let detail = "The pull request merged.".to_owned();
+    pub(super) fn merged(&mut self, detail: &str, now: Timestamp) {
+        let detail = detail.to_owned();
         self.end_step(StreamStepStatus::Interrupted, Some(detail.clone()), now);
         if !self
             .cursor_node()
@@ -1115,6 +1171,13 @@ impl StreamRun {
             starting_node(&self.definition, WorkflowStage::PullRequest)
                 .map_or(Destination::Stay, |node| Destination::Move(node.to_owned()))
         };
+        // Merged locally, it finishes, as it would when a pull request merges.
+        if tracking.merged_locally && tracking.pull.is_none() {
+            return Ok(Destination::Finish);
+        }
+        if tracking.reworked && tracking.pull.is_none() && self.may_need_rework() {
+            return Ok(Destination::ReturnToBuild);
+        }
         Ok(match tracking.pull {
             Some(PullRequestState::Merged) => Destination::Finish,
             Some(PullRequestState::Closed) if !self.asked_about_close() => self

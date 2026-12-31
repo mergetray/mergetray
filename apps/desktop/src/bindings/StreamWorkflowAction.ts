@@ -7,4 +7,8 @@ import type { StreamActionSource } from "./StreamActionSource";
  * One active action for a stream, consumed identically by the stream header
  * (top 1–2 + overflow) and the Workflow tab (full list).
  */
-export type StreamWorkflowAction = { id: string, label: string, source: StreamActionSource, action: CallToAction, primary: boolean, unavailable: string | null, provider: SessionProvider | null, };
+export type StreamWorkflowAction = { id: string, label: string, source: StreamActionSource, action: CallToAction, primary: boolean, unavailable: string | null, provider: SessionProvider | null, 
+/**
+ * What taking it can't undo, to confirm first.
+ */
+caution: string | null, };

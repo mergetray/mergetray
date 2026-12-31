@@ -446,6 +446,20 @@ pub(crate) fn items_for_session(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// The session's latest `limit` items, newest first.
+pub(crate) fn recent_items(
+    conn: &Connection,
+    session_id: SessionId,
+    limit: u32,
+) -> Result<Vec<SessionItem>, CoreError> {
+    let mut statement = conn.prepare(
+        "SELECT item_json FROM session_items WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![session_id, limit], |row| db::json_column(row, 0))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 // ---- approvals ---------------------------------------------------------------
 
 pub(crate) struct NewApproval<'a> {
@@ -590,12 +604,20 @@ pub(crate) fn pending_approvals(
         .map(|column| format!("a.{column}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // Each approval is listed under its session's stream, except that the
+    // Oracle's context-image requests are listed under the stream they copy
+    // into. The Oracle's other approvals stay hidden.
     let mut statement = conn.prepare(&format!(
-        "SELECT {columns}, s.stream_id, st.title
+        "SELECT {columns}, target.id, target.title
          FROM approvals a
          JOIN sessions s ON s.id = a.session_id
          JOIN streams st ON st.id = s.stream_id
-         WHERE a.status = 'pending' AND st.origin != 'oracle'
+         JOIN streams target ON target.id = CASE
+             WHEN st.origin = 'oracle' AND a.kind = 'context_image'
+                 THEN json_extract(a.rpc_request_id, '$.streamId')
+             ELSE s.stream_id
+         END
+         WHERE a.status = 'pending' AND target.origin != 'oracle'
          ORDER BY a.created_at ASC, a.id ASC"
     ))?;
     Ok(statement
@@ -819,7 +841,6 @@ pub(crate) fn outline_from_loaded(items: &[SessionItemRecord], turns: &[SessionT
                 }
             }
             SessionItem::Warning { .. }
-            | SessionItem::Acknowledgement { .. }
             | SessionItem::UserMessage { .. }
             | SessionItem::AgentMessage { .. }
             | SessionItem::Reasoning { .. }

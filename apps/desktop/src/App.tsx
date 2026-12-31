@@ -2,6 +2,7 @@ import { useGlobalKeydown } from "./lib/useGlobalKeydown";
 import { listenForZoomKeys } from "./lib/zoom";
 import { isContentEditableTarget } from "./lib/keyboardTargets";
 import { ActionFeedback } from "./components/ActionFeedback";
+import { OpenEntity, type EntityOpeners } from "./components/EntityCard";
 import { AppUpdates } from "./components/AppUpdates";
 import { overviewOrder, takeInbox, type InboxWalk } from "./lib/overview";
 import type { ReadSource } from "./bindings/ReadSource";
@@ -94,12 +95,15 @@ import { WEBSITE_DEMO } from "./lib/websiteDemo";
 import { readStored, writeStored } from "./lib/storage";
 import { archivedElsewhere } from "./lib/archivedElsewhere";
 import { handleSubmitShortcut } from "./lib/submitShortcut";
+import { requestSettingsFocus } from "./lib/settingsFocus";
 import { openedView } from "./lib/openTarget";
 import type { StreamOpening } from "./components/StreamView";
 import type { AutomateTab } from "./lib/workflow/automate";
 import {
+  activeAttentionGroups,
   buildForest,
   buildAttentionGroups,
+  buildSidebarAttentionGroups,
   neighborsOf,
   sidebarOrder,
   nextMove,
@@ -312,6 +316,17 @@ export function App() {
       setHistory((current) => pushEntry(current, next, historyKey));
     });
   };
+  // Cards for `mergetray://` links in chats open what they name, as a click in the sidebar would.
+  const entityOpeners = useMemo<EntityOpeners>(
+    () => ({
+      stream: (id) => {
+        leaveWorkflow(() => {
+          setHistory((current) => pushEntry(current, { kind: "stream", id }, historyKey));
+        });
+      },
+    }),
+    [leaveWorkflow],
+  );
 
   // Handle view shortcuts before a focused pane can consume them.
   // The mouse's side buttons also go back and forward.
@@ -359,7 +374,9 @@ export function App() {
     const options = { includeInactive: false };
     return sidebarOrder(
       grouping === "attention"
-        ? buildAttentionGroups(summaries, isNew)
+        ? activeAttentionGroups(
+            buildSidebarAttentionGroups(summaries, buildAttentionGroups(summaries, isNew)),
+          )
         : buildForest(summaries, allRepositories, options),
     );
   };
@@ -471,10 +488,11 @@ export function App() {
           if (opened.kind === "stream") {
             entry = { kind: "stream", id: opened.id };
             const { tab, sessionId } = opened;
-            // A tab or session applies once the stream shows, even the one already open.
-            if (tab !== null || sessionId !== null) {
+            const file = opened.file ?? null;
+            // A tab, session or file applies once the stream shows, even the one already open.
+            if (tab !== null || sessionId !== null || file !== null) {
               openingSeq.current += 1;
-              opening = { streamId: opened.id, tab, sessionId, seq: openingSeq.current };
+              opening = { streamId: opened.id, tab, sessionId, file, seq: openingSeq.current };
             }
           }
           setStreamOpening(opening);
@@ -711,6 +729,9 @@ export function App() {
         }}
         onLeaving={onLeaving}
         onMaximizePreview={maximizePreview}
+        onDismiss={() => {
+          navigate({ kind: "home", mode: overviewMode });
+        }}
       />
     );
   } else if (view.kind === "metrics") {
@@ -813,171 +834,174 @@ export function App() {
   }
 
   return (
-    <div
-      className={[
-        "app",
-        backend.kind !== "mock" && "app-overlay",
-        !sidebarOpen && "app-sidebar-hidden",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-    >
-      {sidebarOpen && (
-        <div className="app-chrome" data-tauri-drag-region>
-          {chrome}
-        </div>
-      )}
-      {
-        // With the sidebar hidden, the window buttons get a bar of their own across
-        // the top. It stays mounted, collapsed, so showing and hiding it can animate.
-        backend.kind !== "mock" && (
-          <div className="window-titlebar app-titlebar" data-tauri-drag-region />
-        )
-      }
-      <div className="sidebar-slot" inert={!sidebarOpen}>
-        <Sidebar
-          creatingStream={createStream.isPending}
-          repositories={allRepositories}
-          streams={streams.data ?? []}
-          {...(localDeviceId === undefined ? {} : { localDeviceId })}
-          remoteConnections={remoteConnections.data ?? []}
-          attentionGroups={attentionGroups}
-          onOrder={onSidebarOrder}
-          grouping={grouping}
-          onGrouping={(next) => {
-            setGrouping(next);
-            saveGrouping(next);
-          }}
-          selectedStreamId={view.kind === "stream" ? view.id : null}
-          homeSelected={view.kind === "home"}
-          settingsSelected={view.kind === "settings"}
-          onSettings={() => {
-            navigate({ kind: "settings", tab: settingsTab });
-          }}
-          metricsSelected={view.kind === "metrics"}
-          automationsSelected={view.kind === "automations" || view.kind === "workflow"}
-          automationAttention={(workflows.data ?? []).reduce(
-            (count, view) => count + view.attentionCount,
-            0,
-          )}
-          onAutomations={() => {
-            navigate({ kind: "automations", tab: "workflows" });
-          }}
-          onSelectStream={(id) => {
-            navigate({ kind: "stream", id });
-          }}
-          onLeaving={onLeaving}
-          onHome={() => {
-            navigate({ kind: "home", mode: overviewMode });
-          }}
-          onMetrics={() => {
-            navigate({ kind: "metrics" });
-          }}
-          onNewStream={() => {
-            openNewStream();
-          }}
-          status={
-            <div className="flex flex-col gap-2">
-              <AppUpdates compact />
-              <div className="flex items-center gap-2">
-                <span className="min-w-0 truncate">
-                  <BuildStatus />
-                </span>
+    <OpenEntity value={entityOpeners}>
+      <div
+        className={[
+          "app",
+          backend.kind !== "mock" && "app-overlay",
+          !sidebarOpen && "app-sidebar-hidden",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+      >
+        {sidebarOpen && (
+          <div className="app-chrome" data-tauri-drag-region>
+            {chrome}
+          </div>
+        )}
+        {
+          // With the sidebar hidden, the window buttons get a bar of their own across
+          // the top. It stays mounted, collapsed, so showing and hiding it can animate.
+          backend.kind !== "mock" && (
+            <div className="window-titlebar app-titlebar" data-tauri-drag-region />
+          )
+        }
+        <div className="sidebar-slot" inert={!sidebarOpen}>
+          <Sidebar
+            creatingStream={createStream.isPending}
+            repositories={allRepositories}
+            streams={streams.data ?? []}
+            {...(localDeviceId === undefined ? {} : { localDeviceId })}
+            remoteConnections={remoteConnections.data ?? []}
+            attentionGroups={attentionGroups}
+            onOrder={onSidebarOrder}
+            grouping={grouping}
+            onGrouping={(next) => {
+              setGrouping(next);
+              saveGrouping(next);
+            }}
+            selectedStreamId={view.kind === "stream" ? view.id : null}
+            homeSelected={view.kind === "home"}
+            settingsSelected={view.kind === "settings"}
+            onSettings={() => {
+              navigate({ kind: "settings", tab: settingsTab });
+            }}
+            metricsSelected={view.kind === "metrics"}
+            automationsSelected={view.kind === "automations" || view.kind === "workflow"}
+            automationAttention={(workflows.data ?? []).reduce(
+              (count, view) => count + view.attentionCount,
+              0,
+            )}
+            onAutomations={() => {
+              navigate({ kind: "automations", tab: "workflows" });
+            }}
+            onSelectStream={(id) => {
+              navigate({ kind: "stream", id });
+            }}
+            onLeaving={onLeaving}
+            onHome={() => {
+              navigate({ kind: "home", mode: overviewMode });
+            }}
+            onMetrics={() => {
+              navigate({ kind: "metrics" });
+            }}
+            onNewStream={() => {
+              openNewStream();
+            }}
+            status={
+              <div className="flex flex-col gap-2">
+                <AppUpdates compact />
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 truncate">
+                    <BuildStatus />
+                  </span>
+                </div>
               </div>
-            </div>
-          }
-          resizer={
-            <SidebarResizer
-              width={shownSidebarWidth}
-              limits={{ min: MIN_SIDEBAR_WIDTH, max: sidebarLimit }}
-              onWidth={(width, done) => {
-                setSidebarWidth(width);
-                if (done) saveSidebarWidth(width);
+            }
+            resizer={
+              <SidebarResizer
+                width={shownSidebarWidth}
+                limits={{ min: MIN_SIDEBAR_WIDTH, max: sidebarLimit }}
+                onWidth={(width, done) => {
+                  setSidebarWidth(width);
+                  if (done) saveSidebarWidth(width);
+                }}
+              />
+            }
+          />
+        </div>
+        <MainSheet sheetId={shownStream ?? (view.kind === "workflow" ? view.id : null)}>
+          {attentionError !== null && (
+            <ErrorNotice
+              error={apiErrorOf(attentionError)}
+              action={{
+                label: "Dismiss",
+                onClick: () => {
+                  setAttentionError(null);
+                },
               }}
             />
-          }
+          )}
+          {content}
+        </MainSheet>
+        {linkReport !== null && (
+          <Notice
+            tone={linkReport.ok ? "success" : "danger"}
+            className="fixed right-4 bottom-14 z-50 max-w-md shadow-lg"
+            onDismiss={() => {
+              setLinkReport(null);
+            }}
+          >
+            <p>{linkReport.message}</p>
+          </Notice>
+        )}
+
+        <ActionFeedback streams={streams.data ?? []} />
+        <OracleOverlay
+          sidebarWidth={sidebarOpen ? sidebarWidth : 0}
+          onSidebarLimit={setSidebarLimit}
+          onAddVoiceKey={() => {
+            requestSettingsFocus("openai-key");
+            navigate({ kind: "settings", tab: "dingus" });
+          }}
         />
-      </div>
-      <MainSheet sheetId={shownStream ?? (view.kind === "workflow" ? view.id : null)}>
-        {attentionError !== null && (
-          <ErrorNotice
-            error={apiErrorOf(attentionError)}
-            action={{
-              label: "Dismiss",
-              onClick: () => {
-                setAttentionError(null);
-              },
+        <VimiumMode />
+        {modal?.kind === "new-stream" && (
+          <NewStreamDialog
+            key={modal.handoff ? `${modal.handoff.identifier}:${modal.handoff.prompt}` : "manual"}
+            defaults={modal.defaults}
+            handoff={modal.handoff}
+            failed={modal.failed}
+            onClose={() => {
+              setModal(null);
+            }}
+            onCreated={(id) => {
+              setModal(null);
+              navigate({ kind: "stream", id });
             }}
           />
         )}
-        {content}
-      </MainSheet>
-      {linkReport !== null && (
-        <Notice
-          tone={linkReport.ok ? "success" : "danger"}
-          className="fixed right-4 bottom-14 z-50 max-w-md shadow-lg"
-          onDismiss={() => {
-            setLinkReport(null);
-          }}
-        >
-          <p>{linkReport.message}</p>
-        </Notice>
-      )}
-
-      <ActionFeedback streams={streams.data ?? []} />
-      <OracleOverlay
-        sidebarWidth={sidebarOpen ? sidebarWidth : 0}
-        onSidebarLimit={setSidebarLimit}
-        onOpenSettings={() => {
-          navigate({ kind: "settings", tab: "dingus" });
-        }}
-      />
-      <VimiumMode />
-      {modal?.kind === "new-stream" && (
-        <NewStreamDialog
-          key={modal.handoff ? `${modal.handoff.identifier}:${modal.handoff.prompt}` : "manual"}
-          defaults={modal.defaults}
-          handoff={modal.handoff}
-          failed={modal.failed}
-          onClose={() => {
-            setModal(null);
-          }}
-          onCreated={(id) => {
-            setModal(null);
-            navigate({ kind: "stream", id });
-          }}
-        />
-      )}
-      {modal?.kind === "quick-stream" && (
-        <QuickStreamDialog
-          defaultRepositoryId={modal.defaultRepositoryId}
-          onClose={() => {
-            setModal(null);
-          }}
-          onCreated={(id) => {
-            setModal(null);
-            navigate({ kind: "stream", id });
-          }}
-        />
-      )}
-      {modal?.kind === "register-repository" && (
-        <RegisterRepositoryDialog
-          {...(modal.initialPath === undefined ? {} : { initialPath: modal.initialPath })}
-          onClose={() => {
-            setModal(null);
-          }}
-          onRegistered={() => {
-            setModal(null);
-            // Before the first stream, stay on the welcome steps.
-            navigate(
-              streams.data?.length === 0
-                ? { kind: "home" }
-                : { kind: "settings", tab: "repositories" },
-            );
-          }}
-        />
-      )}
-    </div>
+        {modal?.kind === "quick-stream" && (
+          <QuickStreamDialog
+            defaultRepositoryId={modal.defaultRepositoryId}
+            onClose={() => {
+              setModal(null);
+            }}
+            onCreated={(id) => {
+              setModal(null);
+              navigate({ kind: "stream", id });
+            }}
+          />
+        )}
+        {modal?.kind === "register-repository" && (
+          <RegisterRepositoryDialog
+            {...(modal.initialPath === undefined ? {} : { initialPath: modal.initialPath })}
+            onClose={() => {
+              setModal(null);
+            }}
+            onRegistered={() => {
+              setModal(null);
+              // Before the first stream, stay on the welcome steps.
+              navigate(
+                streams.data?.length === 0
+                  ? { kind: "home" }
+                  : { kind: "settings", tab: "repositories" },
+              );
+            }}
+          />
+        )}
+      </div>
+    </OpenEntity>
   );
 }
 

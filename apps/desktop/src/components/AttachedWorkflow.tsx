@@ -15,6 +15,7 @@ import type { WorkflowChoice } from "../bindings/WorkflowChoice";
 import { stateActionLabel } from "../lib/workflow/stateActions";
 import { Badge } from "./Badge";
 import { Button } from "./Button";
+import { CautionButton } from "./CautionButton";
 import { ArrowLeftIcon, ChevronIcon, PersonIcon, RobotIcon } from "./Icons";
 import { MergeButton, type MergeAction } from "./MergeButton";
 import { RadioGroup } from "./RadioGroup";
@@ -68,6 +69,9 @@ interface PanelProps {
   onAction: (action: Action) => void;
   onCreatePullRequest: () => void;
   onUpdatePullRequest: () => void;
+  onCommit: () => void;
+  /** Commits everything, then merges into this main branch. */
+  onCommitAndMerge: (into: string) => void;
   onOpenSession: (id: SessionId) => void;
   /** Opens another stream, such as the delivery an Issue is building in. */
   onOpenStream: (id: StreamId) => void;
@@ -218,6 +222,11 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
         void backend.openUrl(cta.url);
         return;
       case "commit":
+        props.onCommit();
+        return;
+      case "commit_and_merge":
+        props.onCommitAndMerge(cta.into);
+        return;
       case "request_review":
       case "open_place":
       case "open_workflow_run":
@@ -237,8 +246,9 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
       reason ??
       (item.provider !== null ? `Run with ${SESSION_PROVIDERS[item.provider].name}` : undefined);
     return (
-      <Button
+      <CautionButton
         key={item.id}
+        caution={item.caution}
         variant={item.primary && !(props.demotePrimary ?? false) ? "solid" : "outline"}
         iconLeft={isAgent ? robot : person}
         disabled={pending || reason !== null}
@@ -248,7 +258,7 @@ function UnifiedStepActions(props: PanelProps & { run: StreamRun }) {
         }}
       >
         {item.label}
-      </Button>
+      </CautionButton>
     );
   };
 

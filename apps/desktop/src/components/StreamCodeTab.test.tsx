@@ -5,8 +5,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CodeComment } from "../bindings/CodeComment";
 import type { StreamCode } from "../bindings/StreamCode";
+import type { NextStep } from "../bindings/NextStep";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { stream } from "../lib/streamFixture.test-support";
+import { cancelCodeFile, requestCodeFile } from "../lib/codeFocus";
 import { StreamCodeTab } from "./StreamCodeTab";
 
 const dispatchMutate = vi.fn();
@@ -66,6 +68,7 @@ const code: StreamCode = {
   openComments: 2,
   unlistedComments: [],
   operationInProgress: false,
+  merged: null,
   excludedPaths: ["generated.txt"],
   files: [
     {
@@ -188,10 +191,15 @@ beforeEach(async () => {
   code.files = originalFiles;
   code.unlistedComments = [];
   code.operationInProgress = false;
+  code.merged = null;
   localStorage.clear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("IntersectionObserver", undefined);
-  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  }));
   host = document.createElement("div");
   host.className = "stream-tab-scroll";
   document.body.append(host);
@@ -210,6 +218,140 @@ afterEach(async () => {
   });
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+/** The detail with readiness leading with `steps`. */
+function readinessLeads(steps: NextStep[]): StreamDetail {
+  return {
+    ...detail,
+    summary: {
+      ...detail.summary,
+      readiness: { ...detail.summary.readiness, category: "needs_you", actions: steps },
+    },
+  };
+}
+const postStep: NextStep = {
+  action: {
+    kind: "run_action",
+    name: "Post 1 reply to GitHub",
+    action: { type: "sync_review_comments_to_github", streamId: "review", commentIds: [] },
+  },
+  primary: true,
+  unavailable: null,
+  caution: null,
+};
+const updateStep: NextStep = {
+  action: { kind: "update_pull_request" },
+  primary: true,
+  unavailable: null,
+  caution: null,
+};
+
+async function renderWith(shown: StreamDetail) {
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={shown} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+}
+
+function pendingReply(): CodeComment {
+  return {
+    ...comment("gh-pending", 280),
+    author: { type: "github", login: "mona", isBot: false },
+    status: "resolved",
+    resolvedBy: { type: "person" },
+    replies: [
+      {
+        id: "gh-pending-reply",
+        author: { type: "person" },
+        body: "Fixed.",
+        edited: false,
+        createdAt: 0,
+        githubCommentId: null,
+        githubUrl: null,
+        pendingSync: true,
+      },
+    ],
+    github: {
+      threadId: "PRRT_9",
+      url: null,
+      resolved: false,
+      outdated: false,
+      pendingSync: true,
+      pendingStatus: "resolve",
+    },
+  };
+}
+
+function withPendingReply() {
+  const firstFile = code.files[0];
+  const baseFile = code.files[1];
+  if (firstFile === undefined || baseFile === undefined) throw new Error("Missing a.ts fixture");
+  code.files = [firstFile, { ...baseFile, comments: [pendingReply()] }];
+}
+
+const headButtons = () => [...host.querySelectorAll<HTMLButtonElement>(".code-head button")];
+
+it("offers Update PR instead of posting when readiness says to update the pull request", async () => {
+  dispatchMutate.mockReset();
+  withPendingReply();
+  await renderWith(readinessLeads([updateStep]));
+
+  const labels = headButtons().map((b) => b.textContent);
+  expect(labels).toContain("Update PR");
+  expect(labels.some((label) => label.includes("to GitHub"))).toBe(false);
+
+  await interact(() => {
+    headButtons()
+      .find((b) => b.textContent === "Update PR")
+      ?.click();
+  });
+  expect(document.body.textContent).toContain("Update pull request");
+  expect(dispatchMutate).not.toHaveBeenCalled();
+});
+
+it("disables an unavailable Update PR step with its hint and doesn't open the dialog", async () => {
+  withPendingReply();
+  const hint = "Waiting for checks to finish";
+  await renderWith(readinessLeads([{ ...updateStep, unavailable: hint }]));
+  const update = headButtons().find((b) => b.textContent === "Update PR");
+  expect(update?.disabled).toBe(true);
+  expect(update?.title).toBe(hint);
+  await interact(() => {
+    update?.click();
+  });
+  expect(document.body.textContent).not.toContain("Update pull request");
+});
+
+it("disables an unavailable Post step with its hint and doesn't post", async () => {
+  dispatchMutate.mockReset();
+  withPendingReply();
+  const hint = "GitHub isn't connected";
+  await renderWith(readinessLeads([{ ...postStep, unavailable: hint }]));
+  const post = headButtons().find((b) => b.textContent === "Post 1 reply to GitHub");
+  expect(post?.disabled).toBe(true);
+  expect(post?.title).toBe(hint);
+  await interact(() => {
+    post?.click();
+  });
+  expect(dispatchMutate).not.toHaveBeenCalled();
+});
+
+it("has no solid button when readiness's step is neither posting nor updating", async () => {
+  withPendingReply();
+  await renderWith(readinessLeads([]));
+  const labels = headButtons().map((b) => b.textContent);
+  expect(labels).not.toContain("Update PR");
+  expect(labels.some((label) => label.includes("to GitHub"))).toBe(false);
+});
+
+it("ignores a step readiness doesn't lead with", async () => {
+  withPendingReply();
+  await renderWith(readinessLeads([{ ...postStep, primary: false }]));
+  expect(headButtons().some((b) => b.textContent === "Post 1 reply to GitHub")).toBe(false);
 });
 
 function sourceCard() {
@@ -354,15 +496,9 @@ it("renders GitHub review threads with pending sync badges and dispatches GitHub
     },
   };
   code.files = [firstFile, { ...baseFile, comments: [ghComment, needsNote] }];
-  await interact(() => {
-    root.render(
-      <QueryClientProvider client={new QueryClient()}>
-        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
-      </QueryClientProvider>,
-    );
-  });
+  await renderWith(readinessLeads([postStep]));
 
-  // The header posts everything pending on GitHub threads at once.
+  // Readiness's step posts everything pending on GitHub threads at once.
   const buttons = [...host.querySelectorAll<HTMLButtonElement>("button")];
   const batchSync = buttons.find((b) => b.textContent === "Post 1 reply to GitHub");
   expect(batchSync).toBeDefined();
@@ -451,6 +587,21 @@ it("renders CodeRabbit review comments as cleaned Markdown in open and collapsed
   expect(collapsedSummary?.textContent).toContain("Return scan_after");
 });
 
+it("says where a merged stream's branch went instead of what it's ahead of", async () => {
+  expect(host.querySelector(".code-head-meta")?.textContent).toContain("review → main");
+  code.merged = { into: "main", commit: "2b7a440c0ffee" };
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+  const meta = host.querySelector(".code-head-meta")?.textContent;
+  expect(meta).toContain("Merged into main as 2b7a440 · 0 commits");
+  expect(meta).not.toContain("→");
+});
+
 it("suppresses live typing animation in the Code tab while a git operation is in progress", async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false }));
   const targetFile = code.files[1];
@@ -494,4 +645,57 @@ it("suppresses live typing animation in the Code tab while a git operation is in
   });
   expect(host.querySelector('[aria-label="Writing a.ts"]')).toBeNull();
   expect(host.querySelector('[aria-label="Diff for a.ts"]')).not.toBeNull();
+});
+
+async function showFileFromElsewhere(container: HTMLElement) {
+  await interact(() => {
+    root.unmount();
+  });
+  localStorage.setItem('mergetray.diffCollapsed.["review","a.ts"]', "true");
+  root = createRoot(container);
+  await interact(() => {
+    root.render(
+      <QueryClientProvider client={new QueryClient()}>
+        <StreamCodeTab detail={detail} onOpenSession={() => undefined} />
+      </QueryClientProvider>,
+    );
+  });
+  const card = [...container.querySelectorAll<HTMLDetailsElement>("details.dfile")].find(
+    (d) => d.querySelector(".dfile-path")?.textContent === "a.ts",
+  );
+  if (!card) throw new Error("Missing a.ts");
+  expect(card.open).toBe(false);
+  // Another stream's request isn't this tab's to show.
+  await interact(() => {
+    requestCodeFile("other", "a.ts");
+  });
+  expect(card.open).toBe(false);
+  cancelCodeFile("other");
+  await interact(() => {
+    requestCodeFile("review", "a.ts");
+  });
+  return card;
+}
+
+it("opens a file asked for from elsewhere", async () => {
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    run(0);
+    return 0;
+  });
+  const card = await showFileFromElsewhere(host);
+  expect(card.open).toBe(true);
+});
+
+it("opens a file asked for from elsewhere in an undocked Code panel", async () => {
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    run(0);
+    return 0;
+  });
+  // An undocked panel draws into its own window's page, not this one.
+  const page = document.implementation.createHTMLDocument("Code");
+  const popout = page.createElement("div");
+  popout.className = "stream-tab-scroll";
+  page.body.append(popout);
+  const card = await showFileFromElsewhere(popout);
+  expect(card.open).toBe(true);
 });

@@ -240,6 +240,8 @@ export function eventLabel(payload: EventPayload): string {
         : `Label set to ${payload.to}`;
     case "stream_kind_changed":
       return payload.to === "issue" ? "Made an Issue" : "Made a Delivery";
+    case "stream_pinned_changed":
+      return payload.pinned ? "Pinned stream" : "Unpinned stream";
     case "source_linked":
       return `Linked ${payload.externalId}`;
     case "source_unlinked":
@@ -250,6 +252,16 @@ export function eventLabel(payload: EventPayload): string {
         : `Created ${payload.kind.replaceAll("_", " ")}: ${payload.branch}`;
     case "environment_retired":
       return "Environment retired";
+    case "sketch_created":
+      return `Added sketch “${payload.name}”`;
+    case "sketch_renamed":
+      return `Renamed a sketch to “${payload.name}”`;
+    case "sketches_reordered":
+      return "Reordered sketches";
+    case "sketch_deleted":
+      return `Deleted sketch “${payload.name}”`;
+    case "sketch_opened":
+      return payload.fromStreamId ? "Opened a sketch here from another stream" : "Opened a sketch";
     case "environment_recreated":
       return "Environment recreated";
     case "review_comments_cleared":
@@ -280,6 +292,8 @@ export function eventLabel(payload: EventPayload): string {
           : "Marked a code comment won't fix";
     case "changes_committed":
       return `Committed ${String(payload.files)} file${payload.files === 1 ? "" : "s"}: ${payload.title}`;
+    case "merged_locally":
+      return `Merged ${payload.branch} into ${payload.into}`;
     case "environment_pulled":
       return "Environment pulled";
     case "joined_stack":

@@ -57,6 +57,7 @@ import {
 import { clippedTabIndices, snapTabScrollLeft } from "../lib/dockTabs";
 import { isNode, isPointerEvent, windowOf } from "../lib/realms";
 import { listenForZoomKeys } from "../lib/zoom";
+import { PanelVisible } from "../lib/panelVisibility";
 import { addToolMenuOwner, syncActiveToolMenu, type ToolMenuOwner } from "../lib/toolMenuSync";
 import { WEBSITE_DEMO } from "../lib/websiteDemo";
 import {
@@ -91,20 +92,25 @@ function HeaderEnd() {
 
 function ToolPanel({ api }: IDockviewPanelProps) {
   const { panels } = useContext(Tools);
-  const [visible, setVisible] = useState(api.isVisible);
+  // Design stays mounted once seen, so `mounted` can outlast `shown`.
+  const [shown, setShown] = useState(api.isVisible);
+  const [mounted, setMounted] = useState(api.isVisible);
   useLayoutEffect(() => {
     const subscription = api.onDidVisibilityChange((event) => {
-      if (api.id !== "design" || event.isVisible) setVisible(event.isVisible);
+      setShown(event.isVisible);
+      if (api.id !== "design" || event.isVisible) setMounted(event.isVisible);
     });
     return () => {
       subscription.dispose();
     };
   }, [api]);
   return (
-    visible && (
-      <div className={api.id === "sessions" ? "stream-sessions" : "stream-tab-scroll"}>
-        {panels[api.id]}
-      </div>
+    mounted && (
+      <PanelVisible.Provider value={shown}>
+        <div className={api.id === "sessions" ? "stream-sessions" : "stream-tab-scroll"}>
+          {panels[api.id]}
+        </div>
+      </PanelVisible.Provider>
     )
   );
 }
@@ -558,14 +564,29 @@ function windowsToSave(main: DockviewApi): SavedWindow[] {
   });
 }
 
-/** Opens a layout's saved windows, unless undocked windows are already open. */
-function reopenWindows(layout: unknown) {
-  if (panelWindowList.length > 0 || openingWindows.size > 0) return;
-  for (const saved of savedWindows(layout))
+/**
+ * Opens a layout's saved windows. Open windows keep what they show between
+ * streams, so only a saved window showing none of their tools opens: one
+ * closed for a stream that had nothing for it, as a window of only Pull
+ * Request is for a stream with no GitHub remote. A window with nothing in it
+ * for this stream (`items`) stays closed.
+ */
+function reopenWindows(layout: unknown, items: readonly TabsItem<string>[]) {
+  if (openingWindows.size > 0) return;
+  const showing = new Set(
+    panelWindowList.flatMap((record) =>
+      "layout" in record.fill ? toolsIn(record.fill.layout) : [record.fill.first],
+    ),
+  );
+  for (const saved of savedWindows(layout)) {
+    const tools = toolsIn(saved.layout);
+    if (tools.some((tool) => showing.has(tool))) continue;
+    if (!tools.some((tool) => items.some((item) => item.value === tool))) continue;
     openPanelWindow(
       { layout: saved.layout },
       { left: saved.left, top: saved.top, width: saved.width, height: saved.height },
     );
+  }
 }
 
 let closesWithApp = false;
@@ -1282,6 +1303,363 @@ function fitToolLayout(
   return hasLayoutShape(fitted) ? fitted : null;
 }
 
+interface GridLeaf {
+  id: string | undefined;
+  views: string[];
+}
+
+/** A saved grid's groups, in order. */
+function gridLeaves(node: unknown): GridLeaf[] {
+  if (typeof node !== "object" || node === null || !("data" in node)) return [];
+  const { data } = node;
+  if (Array.isArray(data)) return data.flatMap((child: unknown) => gridLeaves(child));
+  if (typeof data !== "object" || data === null || !("views" in data) || !Array.isArray(data.views))
+    return [];
+  return [
+    {
+      id: "id" in data && typeof data.id === "string" ? data.id : undefined,
+      views: data.views.filter((view): view is string => typeof view === "string"),
+    },
+  ];
+}
+
+/** Adds `tool` to the group `group`, after the views that came before it there. */
+function addView(node: unknown, group: string, tool: string, before: readonly string[]): unknown {
+  if (typeof node !== "object" || node === null || !("data" in node)) return node;
+  const { data } = node;
+  if (Array.isArray(data))
+    return { ...node, data: data.map((child: unknown) => addView(child, group, tool, before)) };
+  const [leaf] = gridLeaves(node);
+  if (leaf?.id !== group || typeof data !== "object" || data === null) return node;
+  const index = Math.max(0, ...leaf.views.map((view, at) => (before.includes(view) ? at + 1 : 0)));
+  return {
+    ...node,
+    data: { ...data, views: [...leaf.views.slice(0, index), tool, ...leaf.views.slice(index)] },
+  };
+}
+
+/** A saved grid's node at `path`, the index of each child down from the root. */
+function nodeAt(root: unknown, path: readonly number[]): unknown {
+  let node = root;
+  for (const index of path) {
+    if (typeof node !== "object" || node === null || !("data" in node)) return undefined;
+    const { data } = node;
+    if (!Array.isArray(data)) return undefined;
+    const children: unknown[] = data;
+    node = children[index];
+  }
+  return node;
+}
+
+/** A saved grid's groups, in order, with the path to each. */
+function leafPaths(node: unknown, path: number[] = []): { path: number[]; leaf: GridLeaf }[] {
+  if (typeof node !== "object" || node === null || !("data" in node)) return [];
+  const { data } = node;
+  if (Array.isArray(data)) {
+    const children: unknown[] = data;
+    return children.flatMap((child, index) => leafPaths(child, [...path, index]));
+  }
+  const [leaf] = gridLeaves(node);
+  return leaf ? [{ path, leaf }] : [];
+}
+
+function nodeSize(node: unknown): number | undefined {
+  if (typeof node !== "object" || node === null || !("size" in node)) return undefined;
+  return typeof node.size === "number" ? node.size : undefined;
+}
+
+/** Splits run along alternating axes, starting with the grid's own. */
+function axisAt(grid: SerializedDockview["grid"], depth: number): Orientation {
+  if (depth % 2 === 0) return grid.orientation;
+  return grid.orientation === Orientation.HORIZONTAL
+    ? Orientation.VERTICAL
+    : Orientation.HORIZONTAL;
+}
+
+/** How far the node at `path` reaches along `axis`. */
+function extentAlong(
+  grid: SerializedDockview["grid"],
+  path: readonly number[],
+  axis: Orientation,
+): number | undefined {
+  if (path.length === 0) return axis === Orientation.HORIZONTAL ? grid.width : grid.height;
+  const parent = path.slice(0, -1);
+  return axisAt(grid, parent.length) === axis
+    ? nodeSize(nodeAt(grid.root, path))
+    : extentAlong(grid, parent, axis);
+}
+
+/** Replaces the node at `path` with what `change` makes of it. */
+function changeNodeAt(
+  root: unknown,
+  path: readonly number[],
+  change: (node: unknown) => unknown,
+): unknown {
+  const [index, ...rest] = path;
+  if (index === undefined) return change(root);
+  if (typeof root !== "object" || root === null || !("data" in root)) return root;
+  const { data } = root;
+  if (!Array.isArray(data)) return root;
+  const children: unknown[] = data;
+  return {
+    ...root,
+    data: children.map((child, at) => (at === index ? changeNodeAt(child, rest, change) : child)),
+  };
+}
+
+const scaled = (size: number | undefined, by: number) =>
+  size === undefined ? undefined : size * by;
+
+/** `root` as a grid's root, if it can be one. */
+function gridRoot(root: unknown): SerializedDockview["grid"]["root"] | undefined {
+  const layout = { grid: { root }, panels: {} };
+  return hasLayoutShape(layout) ? layout.grid.root : undefined;
+}
+
+/**
+ * Puts `tool`'s group from `previous` back into `next`, beside what was beside
+ * it there, for when the group itself is gone: it held only tools the saving
+ * stream can't show, so fitting the layout to that stream left it out.
+ */
+function addGroup(
+  next: SerializedDockview["grid"],
+  previous: SerializedDockview["grid"],
+  home: { path: number[]; leaf: GridLeaf },
+  tool: string,
+): SerializedDockview["grid"] {
+  const taken = new Set(gridLeaves(next.root).flatMap((leaf) => (leaf.id ? [leaf.id] : [])));
+  const base = home.leaf.id ?? `${tool}-group`;
+  let id = base;
+  for (let count = 2; taken.has(id); count += 1) id = `${base}-${String(count)}`;
+  const parentPath = home.path.slice(0, -1);
+  const homeIndex = home.path.at(-1) ?? 0;
+  const axis = axisAt(previous, parentPath.length);
+  const parent = nodeAt(previous.root, parentPath);
+  const siblings: unknown[] =
+    typeof parent === "object" && parent !== null && "data" in parent && Array.isArray(parent.data)
+      ? parent.data
+      : [];
+  const nextLeaves = leafPaths(next.root);
+
+  // The nearest group beside it then, and the most of the grid now that's
+  // made of only what was there.
+  let anchor: { path: number[]; after: boolean; share: number } | undefined;
+  for (let distance = 1; anchor === undefined && distance < siblings.length; distance += 1)
+    for (const index of [homeIndex - distance, homeIndex + distance]) {
+      const sibling = siblings[index];
+      if (sibling === undefined || anchor !== undefined) continue;
+      const views = new Set(gridLeaves(sibling).flatMap((leaf) => leaf.views));
+      const found = nextLeaves.find(({ leaf }) => leaf.views.some((view) => views.has(view)));
+      if (!found) continue;
+      let path = found.path;
+      while (path.length > 0) {
+        const up = path.slice(0, -1);
+        const within = gridLeaves(nodeAt(next.root, up)).every((leaf) =>
+          leaf.views.every((view) => views.has(view)),
+        );
+        if (!within) break;
+        path = up;
+      }
+      const homeSize = nodeSize(siblings[homeIndex]);
+      const besideSize = nodeSize(sibling);
+      const share =
+        homeSize !== undefined && besideSize !== undefined && homeSize + besideSize > 0
+          ? homeSize / (homeSize + besideSize)
+          : 0.5;
+      anchor = { path, after: index < homeIndex, share };
+    }
+  // Nothing that was beside it is left: it goes beside everything.
+  anchor ??= { path: [], after: homeIndex > 0, share: 0.5 };
+
+  const { path, after, share } = anchor;
+  const group = (size: number | undefined) => ({
+    type: "leaf",
+    data: { views: [tool], activeView: tool, id },
+    ...(size === undefined ? {} : { size }),
+  });
+  const pair = (beside: unknown, extent: number | undefined) => {
+    const kept = { ...(typeof beside === "object" ? beside : {}) };
+    const sized = extent === undefined ? kept : { ...kept, size: extent * (1 - share) };
+    const added = group(scaled(extent, share));
+    return after ? [sized, added] : [added, sized];
+  };
+
+  if (path.length > 0 && axisAt(next, path.length - 1) === axis) {
+    // Beside it in the split it's in.
+    const index = path.at(-1) ?? 0;
+    const root = changeNodeAt(next.root, path.slice(0, -1), (node) => {
+      if (typeof node !== "object" || node === null || !("data" in node)) return node;
+      const { data } = node;
+      if (!Array.isArray(data)) return node;
+      const children: unknown[] = data;
+      const beside = children[index];
+      return {
+        ...node,
+        data: [
+          ...children.slice(0, index),
+          ...pair(beside, nodeSize(beside)),
+          ...children.slice(index + 1),
+        ],
+      };
+    });
+    const fitted = gridRoot(root);
+    return fitted ? { ...next, root: fitted } : next;
+  }
+  if (path.length > 0) {
+    // In a new split across the one it's in.
+    const extent = extentAlong(next, path, axis);
+    const root = changeNodeAt(next.root, path, (node) => ({
+      type: "branch",
+      data: pair(node, extent),
+      ...(nodeSize(node) === undefined ? {} : { size: nodeSize(node) }),
+    }));
+    const fitted = gridRoot(root);
+    return fitted ? { ...next, root: fitted } : next;
+  }
+  if (next.orientation === axis) {
+    // Beside everything, along the grid's own axis.
+    const old = next.root;
+    if (!Array.isArray(old.data)) return next;
+    const children: unknown[] = old.data;
+    const extent = extentAlong(next, [], axis);
+    const kept = children.map((child) => {
+      const size = nodeSize(child);
+      return {
+        ...(typeof child === "object" ? child : {}),
+        ...(size === undefined ? {} : { size: size * (1 - share) }),
+      };
+    });
+    const added = group(scaled(extent, share));
+    const fitted = gridRoot({ ...old, data: after ? [...kept, added] : [added, ...kept] });
+    return fitted ? { ...next, root: fitted } : next;
+  }
+  // Beside everything, across the grid's axis: a new outer split.
+  const extent = extentAlong(next, [], axis);
+  const across = extentAlong(next, [], next.orientation);
+  const fitted = gridRoot({
+    type: "branch",
+    data: pair(next.root, extent),
+    ...(across === undefined ? {} : { size: across }),
+  });
+  return fitted ? { ...next, orientation: axis, root: fitted } : next;
+}
+
+/** Puts `previous`'s hidden tools back in `next`'s grid where they were. */
+function keepHiddenInGrid<T extends SerializedDockview>(
+  next: T,
+  previous: SerializedDockview,
+  hidden: readonly string[],
+  elsewhere: ReadonlySet<string>,
+): T {
+  let grid: SerializedDockview["grid"] = next.grid;
+  const panels: SerializedDockview["panels"] = { ...next.panels };
+  const was = leafPaths(previous.grid.root);
+  for (const tool of hidden) {
+    const panel = previous.panels[tool];
+    const home = was.find(({ leaf }) => leaf.views.includes(tool));
+    if (tool in panels || elsewhere.has(tool) || panel === undefined || home === undefined)
+      continue;
+    const before = home.leaf.views.slice(0, home.leaf.views.indexOf(tool));
+    // Found by what's in it, not by its id: Dockview numbers groups afresh, so
+    // a new group can have the id a left-out one had.
+    const group = gridLeaves(grid.root).find((leaf) =>
+      leaf.views.some((view) => home.leaf.views.includes(view)),
+    );
+    if (group?.id !== undefined) {
+      const root = gridRoot(addView(grid.root, group.id, tool, before));
+      if (!root) continue;
+      grid = { ...grid, root };
+    } else {
+      const added = addGroup(grid, previous.grid, home, tool);
+      if (added === grid) continue;
+      grid = added;
+    }
+    panels[tool] = panel;
+  }
+  return { ...next, grid, panels };
+}
+
+/** The tools a saved arrangement shows. */
+function toolsIn(layout: SerializedDockview) {
+  return Object.keys(layout.panels);
+}
+
+/** `layout` with only `tools` in it, or null if it has none of them. */
+function onlyTools(layout: SerializedDockview, tools: readonly string[]) {
+  const groups = new Set<string>();
+  const [root] = fitNode(layout.grid.root, new Set(tools), groups);
+  if (!root) return null;
+  const [firstGroup] = groups;
+  const activeGroup =
+    layout.activeGroup !== undefined && groups.has(layout.activeGroup)
+      ? layout.activeGroup
+      : firstGroup;
+  const rest = Object.fromEntries(Object.entries(layout).filter(([key]) => key !== "activeGroup"));
+  const fitted = {
+    ...rest,
+    grid: { ...layout.grid, root },
+    panels: Object.fromEntries(Object.entries(layout.panels).filter(([id]) => tools.includes(id))),
+    ...(activeGroup !== undefined ? { activeGroup } : {}),
+  };
+  return hasLayoutShape(fitted) ? fitted : null;
+}
+
+/**
+ * Puts tools this stream can't show back where `previous` had them, so a
+ * stream without them (one with no GitHub remote has no Pull Request) doesn't
+ * drop them from the layout every stream shares: in the main window's grid,
+ * beside what was beside them, or in the undocked window they were in. A
+ * window this stream had nothing for is kept with just those tools.
+ */
+function keepHiddenTools(
+  next: ReturnType<typeof serialize>,
+  previous: unknown,
+  hidden: readonly string[],
+): unknown {
+  if (hidden.length === 0 || !hasLayoutShape(previous)) return next;
+  const windows = savedWindows(next);
+  const shown = new Set([...toolsIn(next), ...windows.flatMap((saved) => toolsIn(saved.layout))]);
+  const matched = new Set<number>();
+  for (const saved of savedWindows(previous)) {
+    const missing = hidden.filter((tool) => tool in saved.layout.panels && !shown.has(tool));
+    if (missing.length === 0) continue;
+    const others = toolsIn(saved.layout).filter((tool) => !hidden.includes(tool));
+    const index = windows.findIndex(
+      (candidate, at) =>
+        !matched.has(at) && toolsIn(candidate.layout).some((tool) => others.includes(tool)),
+    );
+    const match = windows[index];
+    if (match) {
+      matched.add(index);
+      windows[index] = {
+        ...match,
+        layout: keepHiddenInGrid(match.layout, saved.layout, missing, new Set()),
+      };
+    } else {
+      const kept = onlyTools(saved.layout, missing);
+      if (!kept) continue;
+      windows.push({ ...saved, layout: kept });
+    }
+    for (const tool of missing) shown.add(tool);
+  }
+  const main = keepHiddenInGrid(next, previous, hidden, shown);
+  return { ...main, ...(windows.length > 0 ? { windows } : {}) };
+}
+
+/**
+ * The arrangement an undocked window had for a stream, with the tools it
+ * can't show kept from the one it was given, for the next stream to fill it with.
+ */
+function windowFill(
+  now: SerializedDockview,
+  given: SerializedDockview | null,
+  items: readonly TabsItem<string>[] = [],
+): SerializedDockview {
+  if (!given) return now;
+  const hidden = toolsIn(given).filter((tool) => !items.some((item) => item.value === tool));
+  return hidden.length === 0 ? now : keepHiddenInGrid(now, given, hidden, new Set());
+}
+
 function applyToolLayout(api: DockviewApi, layout: unknown, items: TabsItem<string>[]) {
   const fitted = fitToolLayout(layout, items);
   if (!fitted) return null;
@@ -1290,7 +1668,7 @@ function applyToolLayout(api: DockviewApi, layout: unknown, items: TabsItem<stri
   } catch {
     return null;
   }
-  reopenWindows(layout);
+  reopenWindows(layout, items);
   return "sessionsDocked" in fitted ? "current" : "legacy";
 }
 
@@ -1327,8 +1705,9 @@ function serialize(api: DockviewApi) {
   return { ...api.toJSON(), sessionsDocked: true, ...(windows.length > 0 ? { windows } : {}) };
 }
 
-export function saveToolLayout(api: DockviewApi, tools: ToolSet) {
-  rememberToolLayout(tools, serialize(api));
+/** `hidden`: tools this stream can't show, kept where the shared layout had them. */
+export function saveToolLayout(api: DockviewApi, tools: ToolSet, hidden: readonly string[] = []) {
+  rememberToolLayout(tools, keepHiddenTools(serialize(api), rememberedToolLayout(tools), hidden));
 }
 
 /**
@@ -1342,14 +1721,22 @@ export function saveResetToolLayout(
   api: DockviewApi,
   tools: ToolSet,
   restored: ReturnType<typeof resetToolLayout>,
+  hidden: readonly string[] = [],
 ) {
   const fallback = defaultToolLayout(tools);
   if (restored !== null && savedWindows(fallback).length > 0) rememberToolLayout(tools, fallback);
-  else saveToolLayout(api, tools);
+  else saveToolLayout(api, tools, hidden);
 }
 
-export function saveDefaultToolLayout(api: DockviewApi, tools: ToolSet) {
-  rememberDefaultToolLayout(tools, serialize(api));
+export function saveDefaultToolLayout(
+  api: DockviewApi,
+  tools: ToolSet,
+  hidden: readonly string[] = [],
+) {
+  rememberDefaultToolLayout(
+    tools,
+    keepHiddenTools(serialize(api), defaultToolLayout(tools), hidden),
+  );
 }
 
 /** Lets a drag cross the native Design view without losing it. */
@@ -1615,6 +2002,9 @@ function WindowDock({
 }) {
   const [dock, setDock] = useState<DockviewApi | null>(null);
   const frame = useRef<HTMLDivElement>(null);
+  // The arrangement this stream was given and the tools it had then, so tools
+  // it can't show stay in the window for the next stream.
+  const given = useRef<{ layout: SerializedDockview; items: TabsItem<string>[] } | null>(null);
   // Registered in an effect, not in onReady, so React's development
   // double mount (cleanup, then mount again) leaves it registered.
   useEffect(() => {
@@ -1640,12 +2030,17 @@ function WindowDock({
   // layout effect's cleanup runs before Dockview takes its panels down.
   useLayoutEffect(() => {
     if (!dock) return;
+    // Set as the dock loaded, before this runs.
+    const restored = given.current;
     return () => {
       // A move still waiting to be saved belongs to this stream's layout.
       flushPanelWindowPlaceSave(record.label);
       // Dockview takes the panels down next: not a change to save.
       record.leaving = true;
-      if (dock.panels.length > 0) record.fill = { layout: dock.toJSON() };
+      if (dock.panels.length > 0)
+        record.fill = {
+          layout: windowFill(dock.toJSON(), restored?.layout ?? null, restored?.items),
+        };
     };
   }, [dock, record]);
   // Dockview watches its size from this window, which misses another
@@ -1711,8 +2106,10 @@ function WindowDock({
           dock.onWillShowOverlay(noRowAbove);
           slotDrops(dock);
           const { fill } = record;
-          if ("layout" in fill) restoreWindowLayout(main, dock, fill.layout, items);
-          else {
+          if ("layout" in fill) {
+            given.current = { layout: fill.layout, items };
+            restoreWindowLayout(main, dock, fill.layout, items);
+          } else {
             // From the main window, or another of this stream's windows.
             const from = allDocks(main).find((candidate) => sameDock(candidate, fill.from)) ?? main;
             movePanel(from, dock, fill.first);

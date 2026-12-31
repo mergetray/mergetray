@@ -38,6 +38,7 @@ import {
   useSessionDetail,
   useStreamDetail,
   useStreams,
+  resolveStreamDevice,
   useWovenRepositories,
 } from "./queries";
 import { pendingActions } from "./optimistic";
@@ -170,6 +171,7 @@ const stream: Stream = {
   note: null,
   workType: null,
   kind: "delivery",
+  pinnedAt: null,
   deviceId: "mock-device",
   createdAt: 0,
   updatedAt: 0,
@@ -262,6 +264,117 @@ it("inspects a worktree with git at most every ten seconds while an agent works"
   expect(streamsFetch.mock.calls.length).toBeGreaterThanOrEqual(9);
   stopEnvironment();
   stopStreams();
+  client.clear();
+});
+
+it("shows a pull request follow-up quickly in the sidebar and that stream's header only", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  vi.useFakeTimers();
+  const pullRequest: PullRequest = { ...samplePr, streamId: "a" };
+  const client = new QueryClient();
+  const fetches = { streams: 0, acted: 0, other: 0 };
+  const watch = (queryKey: readonly unknown[], counter: keyof typeof fetches) => {
+    client.setQueryData(queryKey, "before");
+    return new QueryObserver(client, {
+      queryKey,
+      queryFn: () => {
+        fetches[counter] += 1;
+        return Promise.resolve("after");
+      },
+      staleTime: Infinity,
+    }).subscribe(() => undefined);
+  };
+  const stops = [
+    watch(queryKeys.streams, "streams"),
+    watch(queryKeys.stream("a"), "acted"),
+    watch(queryKeys.stream("b"), "other"),
+  ];
+  const settle = async () => {
+    requestStateRefresh(client);
+    await vi.advanceTimersByTimeAsync(200);
+  };
+  const mutation = new MutationObserver(client, dispatchOptions(client, { quiet: true }));
+  const outcome = {
+    type: "pull_request_updated",
+    stream,
+    pullRequest,
+    repliesError: null,
+  } as const;
+
+  // Reading a pull request leaves nothing on GitHub to follow up.
+  dispatch.mockResolvedValueOnce(outcome);
+  const reading = mutation.mutate({ type: "refresh_pull_request", pullRequestId: pullRequest.id });
+  await vi.advanceTimersByTimeAsync(1000);
+  await reading;
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 0, acted: 0, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+
+  dispatch.mockResolvedValueOnce(outcome);
+  const pushing = mutation.mutate({ type: "push_pull_request", streamId: "a" });
+  await vi.advanceTimersByTimeAsync(1000);
+  await pushing;
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 1, acted: 1, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetches.other).toBe(1);
+
+  // The follow-up ends with the core's.
+  await vi.advanceTimersByTimeAsync(20_000);
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 0, acted: 0, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+  for (const stop of stops) stop();
+  client.clear();
+});
+
+it("brings forward a refresh already waiting when a pull request follow-up starts", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  vi.useFakeTimers();
+  // A stream no other test follows up, so only this action opens its window.
+  const pullRequest: PullRequest = { ...samplePr, streamId: "c" };
+  const client = new QueryClient();
+  let fetches = 0;
+  client.setQueryData(queryKeys.stream("c"), "before");
+  const stop = new QueryObserver(client, {
+    queryKey: queryKeys.stream("c"),
+    queryFn: () => {
+      fetches += 1;
+      return Promise.resolve("after");
+    },
+    staleTime: Infinity,
+  }).subscribe(() => undefined);
+  const mutation = new MutationObserver(client, dispatchOptions(client, { quiet: true }));
+
+  // 0ms: a change waits the usual second.
+  requestStateRefresh(client);
+  // 10ms: an action on the stream's pull request starts a follow-up.
+  dispatch.mockResolvedValueOnce({
+    type: "pull_request_updated",
+    stream,
+    pullRequest,
+    repliesError: null,
+  });
+  const pushing = mutation.mutate({ type: "push_pull_request", streamId: "c" });
+  await vi.advanceTimersByTimeAsync(10);
+  await pushing;
+  fetches = 0;
+  // 20ms: the next change doesn't wait behind the second.
+  await vi.advanceTimersByTimeAsync(10);
+  requestStateRefresh(client);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetches).toBe(1);
+  // The first wait was replaced, not kept as well.
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetches).toBe(1);
+  stop();
   client.clear();
 });
 
@@ -1437,5 +1550,37 @@ it("keeps a message heard while a session's detail was being fetched", async () 
     ...before.items.map((record) => record.itemId),
     "heard-reply",
   ]);
+  client.clear();
+});
+
+it("counts a stream recorded with this Mac's own device as local, even before it knew which that was", async () => {
+  const { mockBackend } = await import("./mock");
+  const template = (await mockBackend.listStreams())[0];
+  if (!template) throw new Error("expected mock stream");
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // An action sent to this Mac by its id, before the app has learned its own id.
+  dispatch.mockResolvedValueOnce({ type: "stream_created", stream: { ...stream, id: "fresh" } });
+  const mutation = new MutationObserver(client, dispatchOptions(client, { deviceId: "dev-local" }));
+  await mutation.mutate({ type: "set_attention", streamId: "fresh", change: { state: "done" } });
+  // Then it learns this Mac is "dev-local".
+  listStreams.mockImplementation((deviceId) =>
+    Promise.resolve(
+      deviceId === undefined
+        ? [
+            {
+              ...template,
+              deviceId: "dev-local",
+              stream: { ...template.stream, deviceId: "dev-local" },
+            },
+          ]
+        : [],
+    ),
+  );
+  mount(client, () => {
+    useLocalStreams();
+    return null;
+  });
+  await act(() => delay(20));
+  expect(resolveStreamDevice(client, "fresh")).toBeUndefined();
   client.clear();
 });

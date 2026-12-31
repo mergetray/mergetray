@@ -9,7 +9,6 @@
 //! says, as audio, in order ([`queue`]). The OpenAI key stays in the Keychain
 //! ([`key`]); the speech service sits behind [`provider::VoiceProvider`].
 
-pub mod ack;
 mod hearing;
 pub mod key;
 pub mod note;
@@ -83,28 +82,15 @@ pub enum VoiceEvent {
     LineDone { seq: u32 },
     /// The speech service's own message. Nothing more of that line is said.
     Error { detail: String },
-    /// The speech service's own message about something optional (the quick
-    /// acknowledgement). Shown, but the conversation goes on.
-    Warning { detail: String },
 }
 
 /// Receives voice events for one listener. Must not block.
 pub type VoiceSink = Arc<dyn Fn(VoiceEvent) -> Result<(), ViewerGone> + Send + Sync>;
 
+#[derive(Debug)]
 struct Listener {
     token: u64,
     queue: Arc<SpeechQueue>,
-    sink: VoiceSink,
-}
-
-impl std::fmt::Debug for Listener {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Listener")
-            .field("token", &self.token)
-            .field("queue", &self.queue)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Who is listening to each Dingus session.
@@ -112,14 +98,6 @@ impl std::fmt::Debug for Listener {
 pub(crate) struct Voices {
     listeners: Mutex<HashMap<SessionId, Vec<Listener>>>,
     hearings: hearing::Hearings,
-    /// The last few quick reactions, so the next starts differently.
-    acks: Mutex<Vec<String>>,
-    /// A quick reaction started early, on the live words, while the person
-    /// paused at the end of their turn. The turn uses it if its words match.
-    early: Mutex<Option<ack::Asking>>,
-    /// Spoken turns being sent, by action, with the quick reaction to say
-    /// once the session takes the turn. A refused turn says nothing.
-    reacting: Mutex<HashMap<ActionId, Option<String>>>,
 }
 
 impl Voices {
@@ -133,40 +111,6 @@ impl Voices {
         }
     }
 
-    /// Says `text` to everyone listening to `session_id`.
-    pub(crate) fn say(&self, session_id: SessionId, text: &str) {
-        self.each(session_id, |listener| listener.queue.say(text));
-    }
-
-    /// The last few acknowledgements said in `session_id`, oldest first.
-    fn recent_acks(&self) -> Vec<String> {
-        self.acks.lock().map_or_default(|acks| acks.clone())
-    }
-
-    fn remember_ack(&self, line: &str) {
-        const KEPT: usize = 3;
-        if let Ok(mut recent) = self.acks.lock() {
-            recent.push(line.to_owned());
-            if recent.len() > KEPT {
-                let _oldest = recent.remove(0);
-            }
-        }
-    }
-
-    /// The quick reaction started early, if any, taking it out.
-    fn take_early(&self) -> Option<ack::Asking> {
-        self.early.lock().ok().and_then(|mut early| early.take())
-    }
-
-    /// Tells everyone listening to `session_id` about something optional that failed.
-    fn warn(&self, session_id: SessionId, detail: &str) {
-        self.each(session_id, |listener| {
-            let _gone = (listener.sink)(VoiceEvent::Warning {
-                detail: detail.to_owned(),
-            });
-        });
-    }
-
     /// Stops what's being said to `session_id`.
     pub(crate) fn cancel(&self, session_id: SessionId) {
         self.each(session_id, |listener| listener.queue.cancel());
@@ -177,40 +121,6 @@ impl Voices {
         self.listeners
             .lock()
             .is_ok_and(|listeners| listeners.contains_key(&session_id))
-    }
-
-    /// Holds `line`, the quick reaction to the spoken turn `id` is sending,
-    /// until the session takes that turn ([`Voices::admitted`]).
-    fn react_when_admitted(&self, id: ActionId, line: Option<String>) {
-        if let Ok(mut reacting) = self.reacting.lock() {
-            let _previous = reacting.insert(id, line);
-        }
-    }
-
-    /// The session took the spoken turn `id`: what he was saying stops, and
-    /// his quick reaction to it is said. Nothing for any other turn.
-    pub(crate) fn admitted(&self, id: ActionId, session_id: SessionId) {
-        let Some(line) = self
-            .reacting
-            .lock()
-            .ok()
-            .and_then(|mut reacting| reacting.remove(&id))
-        else {
-            return;
-        };
-        self.cancel(session_id);
-        if let Some(line) = line {
-            self.remember_ack(&line);
-            self.say(session_id, &line);
-        }
-    }
-
-    /// The spoken turn `id` is done being sent. Returns whether the session
-    /// took it (so its reaction was said).
-    fn settle_reaction(&self, id: ActionId) -> bool {
-        self.reacting
-            .lock()
-            .is_ok_and(|mut reacting| reacting.remove(&id).is_none())
     }
 
     fn add(&self, session_id: SessionId, listener: Listener) -> Result<(), CoreError> {
@@ -330,7 +240,7 @@ impl Core {
                 let conn = conn.lock().map_err(|_poisoned| CoreError::LockPoisoned)?;
                 speech_settings(&conn)
             }),
-            Arc::clone(&sink),
+            sink,
         ));
         let heard = Arc::downgrade(&queue);
         let lines: SessionSink = Arc::new(move |event: SessionEvent| {
@@ -342,8 +252,7 @@ impl Core {
         });
         let token = self.sessions.attach(session_id, lines)?;
         tracing::info!(%session_id, token, "listening to Dingus");
-        self.voices
-            .add(session_id, Listener { token, queue, sink })?;
+        self.voices.add(session_id, Listener { token, queue })?;
         Ok(token)
     }
 
@@ -394,175 +303,10 @@ impl Core {
         Ok(())
     }
 
-    /// Keeps an acknowledgement in the chat, in the turn it acknowledged (the
-    /// one `id` just started or steered). The chat shows it after the person's
-    /// words. Failing to keep it doesn't fail the turn, which already started.
-    pub(crate) fn keep_acknowledgement(
-        &self,
-        id: ActionId,
-        session_id: SessionId,
-        ack: Option<String>,
-    ) {
-        let Some(text) = ack else {
-            return;
-        };
-        let kept = (|| -> Result<(), CoreError> {
-            let conn = self.lock()?;
-            let session = store::require_session(&conn, session_id)?;
-            // A quick turn can be over already: then it's the latest one.
-            let turn_id = match session.current_turn_id {
-                Some(turn_id) => Some(turn_id),
-                None => store::latest_turn(&conn, session_id)?,
-            };
-            let Some(turn_id) = turn_id else {
-                return Ok(());
-            };
-            let record = crate::sessions::SessionItemRecord {
-                item_id: format!("ack-{id}"),
-                turn_id,
-                item: crate::sessions::SessionItem::Acknowledgement { text },
-                completed_at: self.now(),
-            };
-            store::upsert_item(&conn, session_id, &record)?;
-            drop(conn);
-            self.sessions.item_done(session_id, record);
-            Ok(())
-        })();
-        if let Err(error) = kept {
-            tracing::warn!(%error, %session_id, "couldn't keep Dingus's acknowledgement");
-        }
-    }
-
-    /// The mic just came on: open the connection to the speech service in the
-    /// background, so the first acknowledgement isn't spent connecting. Does
-    /// nothing without a key or a speech service.
-    pub fn warm_voice(&self) {
-        let Some(provider) = self.deps.voice.clone() else {
-            return;
-        };
-        let Some(key) = self.deps.secrets.read().ok().flatten() else {
-            return;
-        };
-        let spawned = std::thread::Builder::new()
-            .name("dingus-voice-warm".to_owned())
-            .spawn(move || provider.warm(&key));
-        if let Err(error) = spawned {
-            tracing::debug!(%error, "couldn't warm Dingus's voice");
-        }
-    }
-
-    /// The person paused at the end of a turn: start the quick reaction on
-    /// their live words now, so its latency overlaps the pause. The turn uses
-    /// it if its final words match. Nothing for a bare stop, wait, or no.
-    pub fn prepare_ack(&self, words: &str) {
-        let replaced = self.voices.take_early();
-        drop(replaced);
-        if ack::holds(words) {
-            return;
-        }
-        let Some(provider) = self.deps.voice.as_ref() else {
-            return;
-        };
-        let Some(key) = self.deps.secrets.read().ok().flatten() else {
-            return;
-        };
-        let asking = ack::ask(provider, &key, words, &self.voices.recent_acks());
-        if let Ok(mut early) = self.voices.early.lock() {
-            *early = asking;
-        }
-    }
-
-    /// The person went on talking: the early reaction no longer fits.
-    pub fn cancel_ack(&self) {
-        if let Some(early) = self.voices.take_early() {
-            tracing::debug!(
-                after_ms = ack::millis(early.started.elapsed()),
-                "quick reaction cancelled: they went on talking"
-            );
-        }
-    }
-
-    /// A spoken turn arrived in `session_id`: his quick reaction to it, if one
-    /// comes in time, using the one started on the live words when they
-    /// match. Late or failed, a greeting or mic check still gets a canned
-    /// line. Nothing is said yet: only once the session takes the turn
-    /// ([`Core::send_spoken`]).
-    fn react(&self, session_id: SessionId, words: &str) -> Option<(String, ack::Kind)> {
-        let early = self.voices.take_early();
-        if ack::holds(words) {
-            return None;
-        }
-        let provider = self.deps.voice.as_ref()?;
-        let key = self.deps.secrets.read().ok().flatten()?;
-        let arrived = std::time::Instant::now();
-        let later = |budget| arrived.checked_add(budget).unwrap_or(arrived);
-        // Small talk keeps Dingus quiet, so a small-talk reply to words that
-        // aren't exactly these can't stand in for his answer.
-        let other_words = early
-            .as_ref()
-            .is_some_and(|early| !ack::same_words(&early.words, words));
-        let (asking, until, head_start) = match early {
-            Some(early) if ack::close_enough(&early.words, words) => {
-                let head_start = arrived.saturating_duration_since(early.started);
-                let until = early
-                    .started
-                    .checked_add(ack::EARLY_BUDGET)
-                    .unwrap_or(arrived)
-                    .min(later(ack::ACK_TIMEOUT));
-                (early, until, Some(head_start))
-            }
-            stale => {
-                if stale.is_some() {
-                    tracing::debug!("quick reaction was for other words; asking again");
-                }
-                (
-                    ack::ask(provider, &key, words, &self.voices.recent_acks())?,
-                    later(ack::ACK_TIMEOUT),
-                    None,
-                )
-            }
-        };
-        let mut outcome = asking.wait(until);
-        if head_start.is_some()
-            && other_words
-            && matches!(&outcome, ack::Ack::Replied(reply) if reply.kind == ack::Kind::SmallTalk)
-        {
-            tracing::debug!("early small talk was for other words; asking again");
-            outcome = ack::ask(provider, &key, words, &self.voices.recent_acks())?
-                .wait(later(ack::ACK_TIMEOUT));
-        }
-        tracing::debug!(
-            early = head_start.is_some(),
-            head_start_ms = head_start.map(ack::millis),
-            waited_ms = ack::millis(arrived.elapsed()),
-            outcome = match &outcome {
-                ack::Ack::Replied(_) => "replied",
-                ack::Ack::Late => "late",
-                ack::Ack::Failed(_) => "failed",
-            },
-            "quick reaction"
-        );
-        let reply = match outcome {
-            ack::Ack::Replied(reply) => Some(reply),
-            ack::Ack::Late => ack::fallback(words),
-            // Only a nicety: his reply still comes and is still said, so a failed
-            // reaction mustn't end the conversation the way a failed line does.
-            ack::Ack::Failed(detail) => {
-                tracing::warn!(%session_id, %detail, "Dingus couldn't react to a spoken turn");
-                self.voices.warn(session_id, &detail);
-                ack::fallback(words)
-            }
-        }?;
-        let line = reply.line?;
-        Some((line, reply.kind))
-    }
-
     /// Sends what the person said aloud to Dingus's session `session_id`,
-    /// with the voice note. It goes where the session can take it once his
-    /// quick reaction is back, which can be a second or two after the
-    /// interface chose: into his turn if he's still working, as the next turn
-    /// if he has finished, or queued for his next turn if he can't be steered.
-    /// The reaction is said, and kept in the chat, only once a turn takes it.
+    /// with the voice note: into his turn if he's still working, as the next
+    /// turn if he has finished, or queued for his next turn if he can't be
+    /// steered.
     pub(crate) fn send_spoken(
         &self,
         id: ActionId,
@@ -574,23 +318,8 @@ impl Core {
     ) -> Result<ActionOutcome, CoreError> {
         let stream_id = store::require_session(&*self.lock()?, session_id)?.stream_id;
         self.require_spoken_to_dingus(actor, stream_id)?;
-        let reaction = self.react(session_id, words);
-        let said = reaction.as_ref().map(|(line, kind)| match kind {
-            ack::Kind::SmallTalk => note::Said::SmallTalk(line),
-            ack::Kind::Request | ack::Kind::Navigation | ack::Kind::Stop => {
-                note::Said::Reaction(line)
-            }
-        });
-        let text = note::wrap(words, said);
-        let (line, _kind) = reaction.unzip();
-        self.voices.react_when_admitted(id, line.clone());
-        let sent = self.send_spoken_where_it_fits(id, session_id, words, &text, files, options);
-        let taken = self.voices.settle_reaction(id);
-        let outcome = sent?;
-        if taken {
-            self.keep_acknowledgement(id, session_id, line);
-        }
-        Ok(outcome)
+        let text = note::wrap(words);
+        self.send_spoken_where_it_fits(id, session_id, words, &text, files, options)
     }
 
     fn send_spoken_where_it_fits(

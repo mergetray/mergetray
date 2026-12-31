@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { publishUpdate } from "./publish-update.mjs";
+import { publishUpdate, undatedVersions } from "./publish-update.mjs";
 
 test("publish a complete release at its commit URL; reject a mismatched or incomplete build", async () => {
   const root = await mkdtemp(join(tmpdir(), "mt-publish-"));
@@ -34,7 +34,7 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
       await readFile(join(output, "latest.json"), "utf8"),
     );
     assert.equal(manifest.version, "0.3.42");
-    assert.equal(manifest.notes, "## Version 0.3.42\n\nFix a bug.");
+    assert.equal(manifest.notes, "## Version 0.3.42 · Oct 27, 2026\n\nFix a bug.");
     await publishUpdate(
       artifact,
       output,
@@ -42,6 +42,7 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
       {
         ...manifest,
         version: "0.2.99",
+        pub_date: "2026-10-20T09:00:00Z",
         notes: "- Earlier 0.2 fix",
       },
       "- Changes since the previous build",
@@ -51,7 +52,7 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
     );
     assert.equal(
       history.notes,
-      "## Version 0.3.42\n\n- Changes since the previous build\n\n## Version 0.2.99\n\n- Earlier 0.2 fix",
+      "## Version 0.3.42 · Oct 27, 2026\n\n- Changes since the previous build\n\n## Version 0.2.99 · Oct 20, 2026\n\n- Earlier 0.2 fix",
     );
     await publishUpdate(artifact, output, run, history);
     assert.equal(
@@ -82,6 +83,99 @@ test("publish a complete release at its commit URL; reject a mismatched or incom
       }),
     );
     await assert.rejects(publishUpdate(artifact, output, run), /identity/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("backfill release dates onto undated version headings without altering dated or unknown entries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mt-publish-dates-"));
+  const artifact = join(root, "artifact");
+  const output = join(root, "site");
+  await mkdir(artifact);
+  await mkdir(output);
+  const run = {
+    run_number: 13,
+    head_sha: "b".repeat(40),
+    updated_at: "2026-12-29T01:15:33Z",
+  };
+  try {
+    await writeFile(
+      join(artifact, "release.json"),
+      JSON.stringify({
+        version: "0.3.13",
+        commit: run.head_sha,
+        notes: "Fallback notes.",
+      }),
+    );
+    await writeFile(join(artifact, "MergeTray.app.tar.gz.sig"), "signature");
+    await writeFile(join(artifact, "MergeTray.app.tar.gz"), "package");
+
+    const undatedNotes = [
+      "## Version 0.3.13",
+      "",
+      "- Latest change",
+      "",
+      "## Version 0.3.12",
+      "",
+      "- Previous change",
+      "",
+      "## Version 0.3.11 · Dec 24, 2026",
+      "",
+      "- Already dated",
+      "",
+      "## Version 0.2.266",
+      "",
+      "- Pre-open-source change",
+    ].join("\n");
+
+    assert.deepEqual(undatedVersions(undatedNotes), [
+      "0.3.13",
+      "0.3.12",
+      "0.2.266",
+    ]);
+
+    const releaseDates = new Map([
+      ["0.3.12", "2026-12-25T23:59:36Z"],
+      ["0.3.11", "2026-12-24T00:11:18Z"],
+    ]);
+
+    await publishUpdate(
+      artifact,
+      output,
+      run,
+      {
+        version: "0.3.13",
+        pub_date: "2026-12-29T01:15:33Z",
+        notes: undatedNotes,
+      },
+      null,
+      releaseDates,
+    );
+
+    const republished = JSON.parse(
+      await readFile(join(output, "latest.json"), "utf8"),
+    );
+    assert.equal(
+      republished.notes,
+      [
+        "## Version 0.3.13 · Dec 29, 2026",
+        "",
+        "- Latest change",
+        "",
+        "## Version 0.3.12 · Dec 25, 2026",
+        "",
+        "- Previous change",
+        "",
+        "## Version 0.3.11 · Dec 24, 2026",
+        "",
+        "- Already dated",
+        "",
+        "## Version 0.2.266",
+        "",
+        "- Pre-open-source change",
+      ].join("\n"),
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

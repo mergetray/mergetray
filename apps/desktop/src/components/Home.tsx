@@ -9,7 +9,15 @@ import {
   type StreamGroup,
 } from "../lib/tree";
 import { useMutation } from "@tanstack/react-query";
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { repositoryName, repositoryWeaveKey } from "../lib/repository";
 import { offlineDeviceName, remoteDeviceIdOf, streamDeviceLabel } from "../lib/devices";
 import type { DeviceId } from "../bindings/DeviceId";
@@ -20,7 +28,7 @@ import type { StreamId } from "../bindings/StreamId";
 import type { StreamSummary } from "../bindings/StreamSummary";
 import { apiErrorOf, backend } from "../api";
 import { useDispatch, useSettings } from "../api/queries";
-import { absoluteDate, relativeTime } from "../lib/format";
+import { absoluteDate, dateInputValue, relativeTime, startOfDay } from "../lib/format";
 import { timedWake, wakesText } from "../lib/snooze";
 import {
   DEFAULT_OVERVIEW_FILTERS,
@@ -28,12 +36,18 @@ import {
   deliveryTone,
   INBOX_GROUPS,
   overviewOrder,
+  ARCHIVED_HISTORY_OPTIONS,
+  archivedWindow,
+  archivedWindowLabel,
   doneStreams,
   latestReadSource,
   hasPrStreams,
   activePopoverFilters,
   popoverFilterKeys,
   resetPopoverFilters,
+  storeCollapsedWaiting,
+  storedCollapsedWaiting,
+  waitingSections,
   type OverviewFilterKey,
   type OverviewMode,
 } from "../lib/overview";
@@ -43,7 +57,7 @@ import { Chip } from "./Chip";
 import { NewStreamButton } from "./NewStreamButton";
 import { Welcome } from "./Welcome";
 import { useScrolledHead } from "./useScrolledHead";
-import { CloseIcon, FilterIcon, NoteIcon } from "./Icons";
+import { ChevronIcon, CloseIcon, FilterIcon, NoteIcon } from "./Icons";
 import { Tabs } from "./Tabs";
 import { Select, type SelectOption } from "./Select";
 import { TextInput } from "./TextInput";
@@ -96,6 +110,9 @@ export interface OverviewState {
   responsible: string;
   sort: string;
   history: string;
+  /** Custom range ends for the Archived tab, `YYYY-MM-DD` or empty. */
+  historyFrom: string;
+  historyTo: string;
   prState: string;
   lifecycle: string;
 }
@@ -104,7 +121,9 @@ export const DEFAULT_OVERVIEW: OverviewState = {
   search: "",
   ...DEFAULT_OVERVIEW_FILTERS,
   sort: "priority",
-  history: "recent",
+  history: "30d",
+  historyFrom: "",
+  historyTo: "",
   prState: "open",
   lifecycle: "all",
 };
@@ -142,6 +161,8 @@ export function Home({
     responsible,
     sort,
     history,
+    historyFrom,
+    historyTo,
     prState,
     lifecycle,
   } = state;
@@ -151,7 +172,18 @@ export function Home({
       setRetained([]);
       onStateChange({ ...state, [key]: value });
     };
-  const [recentSince] = useState(() => Date.now() - 30 * 86400000);
+  // The clock the Archived time frame reads. It moves on at local midnight, so
+  // Today follows the calendar, and whenever the time frame changes.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const midnight = new Date(startOfDay(now)).setDate(new Date(now).getDate() + 1);
+    const timer = setTimeout(() => {
+      setNow(Date.now());
+    }, midnight - now);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [now]);
   const [retained, setRetained] = useState<AttentionPlacement[]>([]);
   /** The stream under the pointer, in the graph or the list, marked in both. */
   const [linked, setLinked] = useState<string | null>(null);
@@ -258,7 +290,8 @@ export function Home({
         s.status.lifecycle.state === "open",
     )
     .sort(compare);
-  const done = doneStreams(matching, history === "all" ? null : recentSince).sort(compare);
+  const archived = { history, from: historyFrom, to: historyTo };
+  const done = doneStreams(matching, archivedWindow(archived, now)).sort(compare);
   const prs = hasPrStreams(commonMatching, prState, lifecycle).sort(compare);
   const team = matching
     .filter(
@@ -293,9 +326,7 @@ export function Home({
                   ? "Team"
                   : mode === "snoozed"
                     ? "Snoozed"
-                    : history === "all"
-                      ? "Archived · all history"
-                      : "Archived · last 30 days",
+                    : `Archived · ${archivedWindowLabel(archived)}`,
               rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
             },
           ];
@@ -509,12 +540,44 @@ export function Home({
             <Select
               label="Archived history"
               value={history}
-              onChange={set("history")}
-              options={[
-                { value: "recent", label: "Last 30 days" },
-                { value: "all", label: "All history" },
-              ]}
+              onChange={(value) => {
+                setRetained([]);
+                const now = Date.now();
+                setNow(now);
+                // A new custom range starts as the last 30 days, ready to adjust.
+                const fresh = value === "custom" && historyFrom === "" && historyTo === "";
+                onStateChange({
+                  ...state,
+                  history: value,
+                  ...(fresh && {
+                    historyFrom: dateInputValue(now - 30 * 86_400_000),
+                    historyTo: dateInputValue(now),
+                  }),
+                });
+              }}
+              options={ARCHIVED_HISTORY_OPTIONS}
             />
+          )}
+          {mode === "done" && history === "custom" && (
+            <div className="overview-date-range">
+              <TextInput
+                label="Closed from"
+                type="date"
+                size="standard"
+                value={historyFrom}
+                {...(historyTo === "" ? {} : { max: historyTo })}
+                onChange={set("historyFrom")}
+              />
+              <span aria-hidden="true">–</span>
+              <TextInput
+                label="Closed to"
+                type="date"
+                size="standard"
+                value={historyTo}
+                {...(historyFrom === "" ? {} : { min: historyFrom })}
+                onChange={set("historyTo")}
+              />
+            </div>
           )}
           <OverviewFiltersPopover
             keys={secondaryKeys}
@@ -599,7 +662,11 @@ export function Home({
               ) : (
                 <OverviewTable
                   mode={mode}
-                  rows={group.rows}
+                  sections={
+                    mode === "inbox" && group.value === "attention-waiting"
+                      ? waitingSections(group.rows)
+                      : [{ key: "all", label: null, rows: group.rows }]
+                  }
                   streams={streams}
                   repositories={repositories}
                   localDeviceId={localDeviceId}
@@ -669,7 +736,9 @@ function OverviewTabs({
 
 /**
  * Sizes the Next move column to its widest entry across every group table, so
- * the columns line up from table to table. CSS caps it so Stream keeps room.
+ * the columns line up from table to table, capped at 40% so Stream keeps room.
+ * The cap is applied here because a fixed-layout table ignores a CSS width
+ * that mixes pixels and percentages.
  */
 function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
   useLayoutEffect(() => {
@@ -680,20 +749,31 @@ function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
       for (const element of root.querySelectorAll(".overview-table .overview-next-content")) {
         widest = Math.max(widest, element.scrollWidth);
       }
-      const value = widest > 0 ? `${String(Math.ceil(widest) + 28)}px` : "";
+      const tableWidth = root.querySelector(".overview-table")?.clientWidth ?? 0;
+      const fitted = Math.ceil(widest) + 28;
+      const capped = tableWidth > 0 ? Math.min(fitted, Math.floor(tableWidth * 0.4)) : fitted;
+      const value = widest > 0 ? `${String(capped)}px` : "";
       if (root.style.getPropertyValue("--overview-next-width") !== value)
         root.style.setProperty("--overview-next-width", value);
     };
     measure();
     // Re-measure once web fonts load; jsdom has no FontFaceSet.
     if ("fonts" in document) void document.fonts.ready.then(measure);
+    // The cap follows the table's width, which also changes when the sidebar or
+    // Oracle dock opens, closes, or is dragged. jsdom has no ResizeObserver.
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => {
+      observer.disconnect();
+    };
   });
 }
 
 /** Shared row anatomy for attention and delivery phase groups. */
 function OverviewTable({
   mode,
-  rows,
+  sections,
   streams,
   repositories,
   localDeviceId,
@@ -705,7 +785,8 @@ function OverviewTable({
   onRead,
 }: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
   mode: Mode;
-  rows: StreamSummary[];
+  /** Row groups sharing one header and column layout; a labelled group gets a heading row. */
+  sections: readonly { key: string; label: string | null; rows: readonly StreamSummary[] }[];
   /** The stream marked on Happening now, and where row hovers report to it. */
   linkedId?: string | null;
   onLink?: ((id: string | null) => void) | undefined;
@@ -715,6 +796,19 @@ function OverviewTable({
 }) {
   const dispatch = useDispatch();
   const settings = useSettings();
+  // Waiting sections folded from their heading, remembered across visits.
+  const [folded, setFolded] = useState(storedCollapsedWaiting);
+  useEffect(() => {
+    storeCollapsedWaiting(folded);
+  }, [folded]);
+  const toggleFolded = (key: string) => {
+    setFolded((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
   const streamsById = useMemo(
     () => new Map(streams.map((summary) => [summary.stream.id, summary])),
     [streams],
@@ -769,232 +863,268 @@ function OverviewTable({
               </th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((summary) => {
-              const { stream, status } = summary;
-              const deviceLabel = streamDeviceLabel(summary, localDeviceId, remoteConnections);
-              const offlineDevice = offlineDeviceName(summary, localDeviceId, remoteConnections);
-              const offline = offlineDevice !== null;
-              const offlineLabel = offline ? `${offlineDevice} is offline` : null;
-              const unread = !offline && status.unreadSources.length > 0;
-              const snooze = status.snooze.effective;
-              const parent =
-                stream.parentId === null ? undefined : streamsById.get(stream.parentId);
-              const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
-              const next = offline ? null : nextMoveOf(summary);
-              const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
-              const working = offline
-                ? ""
-                : status.execution
-                    .filter((s) => s.state === "working" || s.state === "starting")
-                    .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
-                    .join(", ");
-              const timestamp =
-                mode === "done"
-                  ? status.lifecycle.changedAt
-                  : mode === "snoozed"
-                    ? (snooze?.snoozedAt ?? null)
-                    : summary.lastActivityAt;
-              return (
-                <tr
-                  key={stream.id}
-                  onMouseEnter={
-                    onLink &&
-                    (() => {
-                      onLink(stream.id);
-                    })
-                  }
-                  onMouseLeave={
-                    onLink &&
-                    (() => {
-                      onLink(null);
-                    })
-                  }
-                  className={[
-                    unread ? "overview-unread" : "overview-read",
-                    offline && "overview-offline",
-                    linkedId === stream.id && "overview-linked",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  <td>
-                    <div className="overview-title">
-                      <span className="overview-marker">
-                        {!offline && mode === "inbox" && status.group === "needs_you" ? (
-                          <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
-                        ) : (
-                          unread && <span className="overview-unread-dot" aria-hidden="true" />
-                        )}
-                        {/* Spoken on every unread row, including Needs you, where the warning dot takes the marker. */}
-                        {unread && <span className="sr-only">Unread</span>}
-                      </span>
+          {sections.map((section) => {
+            const isFolded = section.label !== null && folded.has(section.key);
+            return (
+              <tbody key={section.key}>
+                {section.label !== null && (
+                  <tr className="overview-subsection">
+                    <th colSpan={5} scope="rowgroup">
                       <button
                         type="button"
-                        title={
-                          stream.note === null
-                            ? stream.title
-                            : `${stream.title}\n${stream.note.text}`
-                        }
+                        className="overview-subsection-toggle"
+                        aria-expanded={!isFolded}
                         onClick={() => {
-                          onSelectStream(stream.id);
+                          toggleFolded(section.key);
                         }}
                       >
-                        <span className="overview-line">{stream.title}</span>
+                        <ChevronIcon
+                          className={
+                            isFolded
+                              ? "stream-group-chevron"
+                              : "stream-group-chevron stream-group-chevron-open"
+                          }
+                        />
+                        {/* Set like the group's own title above it. */}
+                        <span className="detail-section-title">
+                          {section.label} · {section.rows.length}
+                        </span>
                       </button>
-                      {deviceLabel !== null && (
-                        <Chip
-                          className="overview-device"
-                          title={offlineLabel ?? `On ${deviceLabel}`}
-                        >
-                          {deviceLabel}
-                        </Chip>
-                      )}
-                      {stream.note !== null && <NoteIcon />}
-                      {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
-                      {mode === "pr" && status.lifecycle.state === "open" && snooze !== null && (
-                        <Badge>Snoozed</Badge>
-                      )}
-                    </div>
-                    <div className="overview-context overview-line" title={place}>
-                      {place}
-                    </div>
-                  </td>
-                  <td>
-                    {offlineLabel !== null ? (
-                      <div
-                        className="overview-context overview-line overview-next-content overview-offline-note"
-                        title={offlineLabel}
+                    </th>
+                  </tr>
+                )}
+                {(isFolded ? [] : section.rows).map((summary) => {
+                  const { stream, status } = summary;
+                  const deviceLabel = streamDeviceLabel(summary, localDeviceId, remoteConnections);
+                  const offlineDevice = offlineDeviceName(
+                    summary,
+                    localDeviceId,
+                    remoteConnections,
+                  );
+                  const offline = offlineDevice !== null;
+                  const offlineLabel = offline ? `${offlineDevice} is offline` : null;
+                  const unread = !offline && status.unreadSources.length > 0;
+                  const snooze = status.snooze.effective;
+                  const parent =
+                    stream.parentId === null ? undefined : streamsById.get(stream.parentId);
+                  const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
+                  const next = offline ? null : nextMoveOf(summary);
+                  const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
+                  const working = offline
+                    ? ""
+                    : status.execution
+                        .filter((s) => s.state === "working" || s.state === "starting")
+                        .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+                        .join(", ");
+                  const timestamp =
+                    mode === "done"
+                      ? status.lifecycle.changedAt
+                      : mode === "snoozed"
+                        ? (snooze?.snoozedAt ?? null)
+                        : summary.lastActivityAt;
+                  return (
+                    <tr
+                      key={stream.id}
+                      onMouseEnter={
+                        onLink &&
+                        (() => {
+                          onLink(stream.id);
+                        })
+                      }
+                      onMouseLeave={
+                        onLink &&
+                        (() => {
+                          onLink(null);
+                        })
+                      }
+                      className={[
+                        unread ? "overview-unread" : "overview-read",
+                        offline && "overview-offline",
+                        linkedId === stream.id && "overview-linked",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
+                    >
+                      <td>
+                        <div className="overview-title">
+                          <span className="overview-marker">
+                            {!offline && mode === "inbox" && status.group === "needs_you" ? (
+                              <StatusDot tone="warning" pulse={isAwaitingInput(status)} />
+                            ) : (
+                              unread && <span className="overview-unread-dot" aria-hidden="true" />
+                            )}
+                            {/* Spoken on every unread row, including Needs you, where the warning dot takes the marker. */}
+                            {unread && <span className="sr-only">Unread</span>}
+                          </span>
+                          <button
+                            type="button"
+                            title={
+                              stream.note === null
+                                ? stream.title
+                                : `${stream.title}\n${stream.note.text}`
+                            }
+                            onClick={() => {
+                              onSelectStream(stream.id);
+                            }}
+                          >
+                            <span className="overview-line">{stream.title}</span>
+                          </button>
+                          {deviceLabel !== null && (
+                            <Chip
+                              className="overview-device"
+                              title={offlineLabel ?? `On ${deviceLabel}`}
+                            >
+                              {deviceLabel}
+                            </Chip>
+                          )}
+                          {stream.note !== null && <NoteIcon />}
+                          {status.lifecycle.state === "done" && <Badge>Archived</Badge>}
+                          {mode === "pr" &&
+                            status.lifecycle.state === "open" &&
+                            snooze !== null && <Badge>Snoozed</Badge>}
+                        </div>
+                        <div className="overview-context overview-line" title={place}>
+                          {place}
+                        </div>
+                      </td>
+                      <td>
+                        {offlineLabel !== null ? (
+                          <div
+                            className="overview-context overview-line overview-next-content overview-offline-note"
+                            title={offlineLabel}
+                          >
+                            {offlineLabel}
+                          </div>
+                        ) : mode === "snoozed" ? (
+                          <div className="overview-line overview-next-content" title={wakes}>
+                            {wakes}
+                          </div>
+                        ) : mode === "done" ? (
+                          <Button
+                            variant="link"
+                            className="overview-next-content"
+                            onClick={() => {
+                              changeAttention(stream.id);
+                            }}
+                          >
+                            Reactivate
+                          </Button>
+                        ) : next !== null ? (
+                          <Button
+                            variant="link"
+                            title={next}
+                            onClick={() => {
+                              onOpenSource(summary);
+                            }}
+                          >
+                            <span className="overview-line overview-next-content">{next}</span>
+                          </Button>
+                        ) : working !== "" ? (
+                          <div
+                            className="overview-context overview-line overview-next-content"
+                            title={working}
+                          >
+                            {working}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td>
+                        <OverviewDelivery summary={summary} />
+                      </td>
+                      <td
+                        className="overview-context overview-updated"
+                        title={timestamp === null ? "Time not recorded" : absoluteDate(timestamp)}
                       >
-                        {offlineLabel}
-                      </div>
-                    ) : mode === "snoozed" ? (
-                      <div className="overview-line overview-next-content" title={wakes}>
-                        {wakes}
-                      </div>
-                    ) : mode === "done" ? (
-                      <Button
-                        variant="link"
-                        className="overview-next-content"
-                        onClick={() => {
-                          changeAttention(stream.id);
-                        }}
-                      >
-                        Reactivate
-                      </Button>
-                    ) : next !== null ? (
-                      <Button
-                        variant="link"
-                        title={next}
-                        onClick={() => {
-                          onOpenSource(summary);
-                        }}
-                      >
-                        <span className="overview-line overview-next-content">{next}</span>
-                      </Button>
-                    ) : working !== "" ? (
-                      <div
-                        className="overview-context overview-line overview-next-content"
-                        title={working}
-                      >
-                        {working}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td>
-                    <OverviewDelivery summary={summary} />
-                  </td>
-                  <td
-                    className="overview-context overview-updated"
-                    title={timestamp === null ? "Time not recorded" : absoluteDate(timestamp)}
-                  >
-                    {timestamp === null ? "Unknown" : relativeTime(timestamp)}
-                  </td>
-                  <td>
-                    <Menu
-                      label={`Actions for ${stream.title}`}
-                      icon={<span>…</span>}
-                      variant="ghost"
-                      align="end"
-                      disabled={dispatch.isPending || markRead.isPending}
-                      loading={markRead.isPending && markRead.variables.stream.id === stream.id}
-                      items={[
-                        ...(snooze === null
-                          ? []
-                          : [
-                              {
-                                label:
-                                  snooze.source.id === stream.id
-                                    ? "Wake now"
-                                    : `Wake ${snooze.source.title}`,
-                                onSelect: () => {
-                                  changeAttention(snooze.source.id);
-                                },
+                        {timestamp === null ? "Unknown" : relativeTime(timestamp)}
+                      </td>
+                      <td>
+                        <Menu
+                          label={`Actions for ${stream.title}`}
+                          icon={<span>…</span>}
+                          variant="ghost"
+                          align="end"
+                          disabled={dispatch.isPending || markRead.isPending}
+                          loading={markRead.isPending && markRead.variables.stream.id === stream.id}
+                          items={[
+                            ...(snooze === null
+                              ? []
+                              : [
+                                  {
+                                    label:
+                                      snooze.source.id === stream.id
+                                        ? "Wake now"
+                                        : `Wake ${snooze.source.title}`,
+                                    onSelect: () => {
+                                      changeAttention(snooze.source.id);
+                                    },
+                                  },
+                                ]),
+                            ...(unread
+                              ? [
+                                  {
+                                    label: "Open unread output",
+                                    onSelect: () => {
+                                      onOpenSource(summary, true);
+                                    },
+                                  },
+                                ]
+                              : []),
+                            {
+                              label: unread ? "Mark read" : "Mark unread",
+                              onSelect: () => {
+                                markRead.mutate(summary);
                               },
-                            ]),
-                        ...(unread
-                          ? [
-                              {
-                                label: "Open unread output",
-                                onSelect: () => {
-                                  onOpenSource(summary, true);
-                                },
+                            },
+                            {
+                              label:
+                                status.involvement === "team" ? "Move to Inbox" : "Move to Team",
+                              onSelect: () => {
+                                dispatch.mutate({
+                                  type: "set_involvement",
+                                  streamId: stream.id,
+                                  involvement: status.involvement === "team" ? "yours" : "team",
+                                });
                               },
-                            ]
-                          : []),
-                        {
-                          label: unread ? "Mark read" : "Mark unread",
-                          onSelect: () => {
-                            markRead.mutate(summary);
-                          },
-                        },
-                        {
-                          label: status.involvement === "team" ? "Move to Inbox" : "Move to Team",
-                          onSelect: () => {
-                            dispatch.mutate({
-                              type: "set_involvement",
-                              streamId: stream.id,
-                              involvement: status.involvement === "team" ? "yours" : "team",
-                            });
-                          },
-                        },
-                        ...(status.involvementOverride === null
-                          ? []
-                          : [
-                              {
-                                label: "Use automatic involvement",
-                                onSelect: () => {
-                                  dispatch.mutate({
-                                    type: "set_involvement",
-                                    streamId: stream.id,
-                                    involvement: null,
-                                  });
-                                },
-                              },
-                            ]),
-                        ...(status.lifecycle.state === "open"
-                          ? [
-                              { type: "heading" as const, label: "Snooze" },
-                              ...snoozeItems(
-                                settings.data?.snoozeMorningHour ?? 8,
-                                (until) => {
-                                  dispatch.mutate({
-                                    type: "set_attention",
-                                    streamId: stream.id,
-                                    change: { state: "snoozed", until, scope: null },
-                                  });
-                                },
-                                "Until new activity",
-                              ),
-                            ]
-                          : []),
-                      ]}
-                    />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
+                            },
+                            ...(status.involvementOverride === null
+                              ? []
+                              : [
+                                  {
+                                    label: "Use automatic involvement",
+                                    onSelect: () => {
+                                      dispatch.mutate({
+                                        type: "set_involvement",
+                                        streamId: stream.id,
+                                        involvement: null,
+                                      });
+                                    },
+                                  },
+                                ]),
+                            ...(status.lifecycle.state === "open"
+                              ? [
+                                  { type: "heading" as const, label: "Snooze" },
+                                  ...snoozeItems(
+                                    settings.data?.snoozeMorningHour ?? 8,
+                                    (until) => {
+                                      dispatch.mutate({
+                                        type: "set_attention",
+                                        streamId: stream.id,
+                                        change: { state: "snoozed", until, scope: null },
+                                      });
+                                    },
+                                    "Until new activity",
+                                  ),
+                                ]
+                              : []),
+                          ]}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            );
+          })}
         </table>
       </div>
     </>

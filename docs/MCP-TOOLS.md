@@ -22,6 +22,12 @@ Screenshot the iOS Simulator one of this stream's servers runs in (a server that
 
 Tap, swipe, long-press, type, press a key, or press a hardware button in this stream's iOS Simulator, through AXe, as a person does in Design. Positions are in points from the screen's top left (see simulator_screenshot). Needs AXe installed (brew install cameroncooke/axe/axe).
 
+### `restart_preview`
+
+**Session** · `(serverId?)`
+
+Restart this stream's preview servers (the dev servers MergeTray runs for Design), or one of them, then wait until each prints its address. Use it after adding files a running dev server may not pick up, such as new routes, instead of starting a dev server of your own or copying the worktree. Returns each server's state and address, whether it restarted them, and pending: true when one is still starting after about 45 seconds. Then call it again: while a server is still starting from a restart, it waits for that one instead of restarting it again.
+
 ### `resolve_stream`
 
 **Session** · `()`
@@ -222,7 +228,7 @@ Request a fresh GitHub pull request sync for a stream and return the refreshed p
 
 **Ordinary** · read-only · `(streamId?)`
 
-List all pending human decisions across streams: session command/file/permission/question/workflow-change approvals, workflow human-review gates, and attached stream runs waiting for a person. Scoped to this session's stream tree by default (all streams when cross-stream reads MCP access is enabled or from the Oracle).
+List all pending human decisions across streams: session command/file/permission/question/workflow-change/context-image approvals (the Oracle's image requests are listed under the stream they copy into), workflow human-review gates, and attached stream runs waiting for a person. Scoped to this session's stream tree by default (all streams when cross-stream reads MCP access is enabled or from the Oracle).
 
 ## [Configuration](../crates/core/src/external_actions/configuration.json)
 
@@ -510,7 +516,7 @@ Edit a stream's context doc (never write it to a repository file). Defaults to t
 
 **Session** · `(path, streamId?)`
 
-Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to a stream's context and return a Markdown line to paste via edit_context. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Images inside this session's own worktree copy directly; images outside require human approval (returns status approval_required).
+Add an image (PNG, JPEG, GIF or WebP, max 20 MB, not a symlink) to a stream's context and return a Markdown line to paste via edit_context. Defaults to this session's stream; ordinary sessions can pass streamId for streams in their stream tree (or any stream when cross-stream orchestration MCP access is enabled or from the Oracle). Images inside this session's own worktree copy directly; images outside require human approval (returns status approval_required). A missing file is refused without asking. Call again with the same path to get the link once approved; it returns the same approvalId while pending, and a failed copy or decline once.
 
 ### `context_history`
 

@@ -3,6 +3,7 @@
 //! normalized shape so a session can be understood without the provider.
 
 mod actions;
+pub(crate) mod agent_path;
 pub(crate) mod answer;
 pub(crate) mod antigravity;
 pub(crate) mod approval_level;
@@ -39,7 +40,7 @@ use crate::ids::{ApprovalId, EnvironmentId, SessionId, StreamId};
 use crate::prompts::AgentTask;
 use crate::time::Timestamp;
 
-pub(crate) use actions::{LaunchPurpose, SessionLaunch};
+pub(crate) use actions::{EnvironmentClaim, LaunchPurpose, SessionLaunch};
 pub use headless_provider::HEADLESS_IDLE_TIMEOUT_MILLIS;
 pub use mergetray_types::sessions::{
     ApprovalDecision, ApprovalLevel, ExecutionPolicy, FileChangeKind, FileChangeSummary,

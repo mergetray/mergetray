@@ -25,7 +25,7 @@ Durable events are returned in stream detail. The stream Activity tab renders ac
 
 ## Extend the unified readiness and status engine
 
-`StreamSummary.readiness` and `StreamSummary.status` derive from the same `readiness::candidates` list. Add new rules in `readiness::candidates` (marking items suppressed while an agent or workflow step is working, except approvals, agent questions, workflow questions, and broken worktrees). Snoozed and Archived streams win over everything in the header, and archived streams stay out of the inbox. No rule reads unread state: a candidate must be a next step that clears when the person acts or its condition resolves (`RuleId::UnreadUpdates` is retired and never emitted). `status::project` retains suppressed candidates in `pending_actions` so automatic workflow rules see them, and derives `status.group` from the unified winner's category. Notifications (`notifications.rs`) fire only when a stream has a new reason to be in the inbox's Needs you group.
+`StreamSummary.readiness` and `StreamSummary.status` derive from the same `readiness::candidates` list. Add new rules in `readiness::candidates` (marking items suppressed while an agent or workflow step is working, except approvals, agent questions, workflow questions, and broken worktrees). A rule in the Waiting category also chooses what it waits on in `RuleId::waiting_on` (an exhaustive match; a debug assertion in `regroup` fails any test where a Waiting rule maps to `None`), which becomes `status.waitingOn` and the Inbox's Waiting sub-heading. Snoozed and Archived streams win over everything in the header, and archived streams stay out of the inbox. No rule reads unread state: a candidate must be a next step that clears when the person acts or its condition resolves (`RuleId::UnreadUpdates` is retired and never emitted). `status::project` retains suppressed candidates in `pending_actions` so automatic workflow rules see them, and derives `status.group` from the unified winner's category. Notifications (`notifications.rs`) fire only when a stream has a new reason to be in the inbox's Needs you group.
 
 Keep own status separate from descendant aggregation. Descendant counts count source streams once per signal; unread, actionable, working and waiting can overlap. Add behavior coverage at the owning boundary before implementation, regenerate bindings, and update the browser approximation. Read acknowledgements and lifecycle writes belong to their actions, not this read-only projection. `status.completion` reports the same blockers the closing action enforces (`status::completion_blockers`); add a new completion condition there so both agree. The legacy `pr_merged` suggestion stays quiet while required sub-streams are open.
 
@@ -134,7 +134,12 @@ of pushed fixes is. After a push MergeTray made, if the replaced head had checks
 checks to start") until GitHub reports the new head's checks or
 `CHECKS_START_LIMIT_MILLIS` passes. Pull request waits, `pr_merged`, and `pr_closed` suppress
 `session_finished` in the header and inbox. The answer stays in `pending_actions`
-for workflows. Explicit agent reviews keep their own priority.
+for workflows. A finished local pull-request review (`agent_review_finished`)
+keeps its own priority only while that review session is the stream's most
+recently active session, the reviewed pull request is still open, and the pull
+request hasn't moved past review (human review in progress—unless a teammate's
+PR still requests or needs your re-review—or auto-merge / merge queue on your
+own PR).
 Agent buttons still come from workflows: the seeded attached
 workflows define `StateActionRule`s (such as `pr_agent_review_needed`,
 `pr_agent_re_review_needed` and

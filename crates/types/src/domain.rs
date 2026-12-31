@@ -348,6 +348,10 @@ pub struct Stream {
     /// which were all Delivery.
     #[serde(default)]
     pub kind: StreamKind,
+    /// When the stream was pinned to the top of the sidebar, if pinned.
+    /// Missing from records logged earlier.
+    #[serde(default)]
+    pub pinned_at: Option<Timestamp>,
     /// The device that created this stream. `None` for streams created before
     /// device identity was recorded, which belong to the local device.
     #[serde(default)]

@@ -5,7 +5,7 @@ sidebar:
   order: 5
 ---
 
-Open **Context** in the stream, paste a GitHub issue URL into the issue field, and choose **Link**. You can also enter `owner/repo#123`. Use just `#123` when the issue belongs to the stream’s repository.
+Open **Context** in the stream, paste a GitHub issue URL into the issue field, and choose **Link**. You can also enter `owner/repo#123`. Use just `#123` when the issue belongs to the stream’s repository, if that repository is on GitHub.
 
 If work hasn’t started, linking the first issue also switches the stream to the issue’s repository when you’ve added it to MergeTray. Check **Repository** under the title; you can still change it there before work starts.
 

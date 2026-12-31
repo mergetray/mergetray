@@ -11,6 +11,7 @@ export function stream(
     attention?: Attention;
     category?: StreamSummary["readiness"]["category"];
     planning?: boolean;
+    pinnedAt?: number | null;
   } = {},
 ): StreamSummary {
   clock += 1;
@@ -33,6 +34,7 @@ export function stream(
       note: null,
       workType: null,
       kind: "delivery",
+      pinnedAt: options.pinnedAt ?? null,
       deviceId: "mock-device",
       createdAt: clock,
       updatedAt: clock,
@@ -63,6 +65,7 @@ export function stream(
       involvement: "yours",
       involvementOverride: null,
       group: "idle",
+      waitingOn: null,
       planning: options.planning ?? false,
       snooze: { effective: null, own: null, inherited: [] },
       execution: [],

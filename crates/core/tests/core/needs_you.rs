@@ -331,3 +331,111 @@ fn a_done_stream_with_new_output_stays_out_of_needs_you() {
     assert_eq!(status.group, Some(InboxGroup::Idle));
     assert!(!status.in_inbox);
 }
+
+#[test]
+fn local_agent_review_status_clears_after_follow_up_work_approval_or_merge() {
+    use mergetray_core::pulls::{PullRequestState, ReviewState};
+
+    let h = harness();
+    let fixture = h.register_clone("widgets");
+    git(&fixture.seed, &["checkout", "-q", "-b", "ana/review-clear"]);
+    let head = commit(&fixture.seed, "teammate change");
+    git(&fixture.seed, &["push", "-q", "origin", "ana/review-clear"]);
+    let number = h
+        .github
+        .add_pull_request("ana/review-clear", "main", "Teammate change", false);
+    h.github.update_pull_request(number, |pr| {
+        pr.author = Some("ana".to_owned());
+        pr.viewer_is_author = false;
+        pr.review_requested_from_viewer = true;
+        pr.head_sha.clone_from(&head);
+    });
+    let stream = stream_with_pull_request(&h, number);
+    let start_review = || {
+        h.clock.advance_millis(10);
+        let ActionOutcome::SessionStarted { session, .. } = h
+            .dispatch(Action::StartAgentTask {
+                stream_id: stream,
+                task: AgentTask::ReviewPullRequest { number },
+                provider: SessionProvider::Codex,
+                rows: 30,
+                cols: 100,
+            })
+            .unwrap()
+        else {
+            panic!("expected a PR review session");
+        };
+        let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    };
+    let assert_cleared = |rule: RuleId, group: InboxGroup| {
+        let summary = h.detail(stream).summary;
+        assert_eq!(summary.readiness.rule, rule);
+        assert_eq!(summary.status.group, Some(group));
+        assert!(
+            summary
+                .status
+                .pending_actions
+                .iter()
+                .all(|action| action.rule != RuleId::AgentReviewFinished)
+        );
+    };
+    let mark_reviewed = |session_id: SessionId| {
+        let _reviewed = h
+            .dispatch(Action::MarkSessionReviewed { session_id })
+            .unwrap();
+    };
+
+    // 1. Fresh local agent review surfaces as AgentReviewFinished.
+    start_review();
+    let summary = h.detail(stream).summary;
+    assert_eq!(summary.readiness.rule, RuleId::AgentReviewFinished);
+    assert_eq!(
+        summary.readiness.next_action,
+        format!("Read Codex's review of #{number}")
+    );
+
+    // 2. Approving the PR on GitHub clears it; reopening the request brings it back.
+    h.github.update_pull_request(number, |pr| {
+        pr.review_requested_from_viewer = false;
+        pr.viewer_review = Some(ReviewState::Approved);
+    });
+    let _sync = h.core.sync_pull_requests();
+    assert_cleared(RuleId::PrYouApproved, InboxGroup::Waiting);
+    h.github.update_pull_request(number, |pr| {
+        pr.review_requested_from_viewer = true;
+        pr.viewer_review = None;
+    });
+    let _sync = h.core.sync_pull_requests();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::AgentReviewFinished
+    );
+
+    // 3. A newer follow-up session supersedes the older review session.
+    h.clock.advance_millis(10);
+    let (follow_up, _) = h
+        .start_session(stream, "reply Checked the edge case")
+        .unwrap();
+    let _idle = h.wait_for_state(follow_up.id, SessionState::Idle);
+    mark_reviewed(follow_up.id);
+    assert_cleared(RuleId::PrReviewRequestedFromYou, InboxGroup::NeedsYou);
+
+    // 4. Continuing an earlier session after a later review also clears the review.
+    start_review();
+    assert_eq!(
+        h.detail(stream).summary.readiness.rule,
+        RuleId::AgentReviewFinished
+    );
+    h.clock.advance_millis(10);
+    let _sent = h.follow_up(follow_up.id, "reply Follow-up work").unwrap();
+    let _idle = h.wait_for_state(follow_up.id, SessionState::Idle);
+    mark_reviewed(follow_up.id);
+    assert_cleared(RuleId::PrReviewRequestedFromYou, InboxGroup::NeedsYou);
+
+    // 5. Merging the PR clears AgentReviewFinished even with no follow-up session.
+    start_review();
+    h.github
+        .update_pull_request(number, |pr| pr.state = PullRequestState::Merged);
+    let _sync = h.core.sync_pull_requests();
+    assert_cleared(RuleId::PrMerged, InboxGroup::Idle);
+}

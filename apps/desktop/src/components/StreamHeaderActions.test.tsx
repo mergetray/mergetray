@@ -65,6 +65,7 @@ function stateAction(
     primary,
     unavailable: null,
     provider: "codex",
+    caution: null,
   };
 }
 
@@ -111,6 +112,7 @@ it("shows the top 2 workflow actions inline and puts remaining actions in overfl
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -211,6 +213,7 @@ it("shows Merge when ready as primary in the header and keeps branch updates in 
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -275,6 +278,7 @@ it("keeps ambient branch-update actions out of inline header buttons while waiti
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -301,6 +305,7 @@ it("wraps PR next-move text for clean ellipsis and demotes open_session when tha
     primary: true,
     unavailable: null,
     provider: null,
+    caution: null,
   };
 
   expect(headerHasPrimaryAction(baseReadiness, [approvalAction])).toBe(true);
@@ -319,6 +324,7 @@ it("wraps PR next-move text for clean ellipsis and demotes open_session when tha
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -356,6 +362,7 @@ function renderHeader(
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -544,6 +551,7 @@ it("reads Needs you · Continue planning or [Build it now] for a planned Issue",
     primary,
     unavailable: null,
     provider: "codex",
+    caution: null,
   });
   const actions = [
     flow(
@@ -594,6 +602,7 @@ it("reads Needs you · Continue planning or [Build it now] for a planned Issue",
           onSessionStarted={(id) => startedHere.push(id)}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -644,6 +653,7 @@ it("reads Needs you · Continue planning or [Build it] for a planned Delivery st
     primary: true,
     unavailable: null,
     provider: "codex",
+    caution: null,
   };
   act(() => {
     root.render(
@@ -662,6 +672,7 @@ it("reads Needs you · Continue planning or [Build it] for a planned Delivery st
           onSessionStarted={vi.fn()}
           onWorkflowStarted={vi.fn()}
           onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onCreatePullRequest={vi.fn()}
           onUpdatePullRequest={vi.fn()}
           onMarkDone={vi.fn()}
@@ -686,6 +697,7 @@ function nextStep(label: string, action: StreamWorkflowAction["action"]): Stream
     primary: true,
     unavailable: null,
     provider: null,
+    caution: null,
   };
 }
 
@@ -773,4 +785,87 @@ it("offers GitHub once when opening it is the step", () => {
     buttonNamed("Open #42 on GitHub").click();
   });
   expect(openUrl).toHaveBeenCalledOnce();
+});
+
+it("shows Agent review, Commit, and Commit and merge inline for a local build", () => {
+  const mutate = vi.fn<(action: Action) => void>();
+  const onCommit = vi.fn();
+  const onCommitAndMerge = vi.fn<(into: string) => void>();
+  const flow = (
+    kind: string,
+    label: string,
+    action: StreamWorkflowAction["action"],
+    primary = false,
+  ): StreamWorkflowAction => ({
+    id: `flow:build:${kind}`,
+    label,
+    source: { kind: "flow_step", nodeId: "build" },
+    action,
+    primary,
+    unavailable: null,
+    provider: null,
+    caution: null,
+  });
+  const review: Action = {
+    type: "continue_stream_run",
+    runId: "run-1",
+    visit: 2,
+    choice: { kind: "follow", port: "next", agent: null },
+  };
+  const actions = [
+    flow(
+      "ready_for_review",
+      "Agent review",
+      { kind: "run_action", name: "Agent review", action: review },
+      true,
+    ),
+    flow("commit", "Commit", { kind: "commit" }),
+    flow("commit_and_merge", "Commit and merge into trunk", {
+      kind: "commit_and_merge",
+      into: "trunk",
+    }),
+  ];
+  const readiness: Readiness = {
+    ...baseReadiness,
+    rule: "local_review_available",
+    nextAction: "Review changes before committing",
+    target: { kind: "worktree" },
+  };
+
+  act(() => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <StreamHeaderActions
+          streamId="stream-1"
+          readiness={readiness}
+          actions={actions}
+          dispatch={{ mutate, isPending: false, variables: undefined }}
+          onSelectStream={vi.fn()}
+          onSessionStarted={vi.fn()}
+          onWorkflowStarted={vi.fn()}
+          onCommit={onCommit}
+          onCommitAndMerge={onCommitAndMerge}
+          onCreatePullRequest={vi.fn()}
+          onUpdatePullRequest={vi.fn()}
+          onMarkDone={vi.fn()}
+          onGo={vi.fn()}
+          onOpenPlace={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  const buttons = [...host.querySelectorAll("button")];
+  const labels = buttons.map((button) => button.textContent.trim());
+  expect(labels).toEqual(["Agent review", "Commit", "Commit and merge into trunk"]);
+  expect(labels.some((label) => label.startsWith("More"))).toBe(false);
+
+  act(() => {
+    buttons[0]?.click();
+    buttons[1]?.click();
+    buttons[2]?.click();
+  });
+  expect(mutate.mock.calls[0]?.[0]).toEqual(review);
+  expect(onCommit).toHaveBeenCalledOnce();
+  expect(onCommitAndMerge).toHaveBeenCalledWith("trunk");
 });

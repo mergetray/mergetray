@@ -81,11 +81,51 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
 #properties select.presets { position: absolute; z-index: 1; right: 0; width: 22px; padding: 0; opacity: 0; }
 #properties .field:has(.presets) input { padding-right: 22px; }
 #properties .field:has(.presets) .back { right: 22px; }
+/* A choice from a list, as a field (font weight), and the arrow at the end
+   of a typed field that lists its usual values (font, size, line height). */
+#properties .menu-button {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 100%; min-height: 0; padding: 0 8px; border-radius: 6px;
+  font: inherit; color: var(--text); background: transparent; text-align: left; cursor: default;
+}
+#properties .menu-button:hover { background: transparent; }
+#properties .menu-button .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#properties .menu-button .down { position: static; flex: none; width: 8px; height: 8px; color: var(--faint); transition: color 120ms; }
+#properties .menu-button:hover .down, #properties .menu-button[aria-expanded="true"] .down { color: var(--text); }
+#properties .field:has(.menu-button[aria-expanded="true"]), #properties .field:has(.presets-button[aria-expanded="true"]),
+#properties .field:has(.menu-button:focus-visible) {
+  box-shadow: inset 0 0 0 1.5px var(--on);
+}
+/* The field's ring says it has the focus; the button's own outline would be a second one. */
+#properties .menu-button:focus-visible, #properties .presets-button:focus-visible { outline: none; }
+#properties .presets-button {
+  position: absolute; z-index: 1; right: 0; top: 0; display: grid; place-items: center; width: 24px; height: 100%; min-height: 0;
+  padding: 0; border-radius: 0 6px 6px 0; color: var(--faint); background: transparent; cursor: default;
+}
+#properties .presets-button:hover, #properties .presets-button[aria-expanded="true"] { color: var(--text); background: transparent; }
+#properties .presets-button svg { width: 8px; height: 8px; }
+#properties .field:has(.presets-button) input { padding-right: 24px; }
+#properties .field:has(.presets-button) .back { right: 24px; }
+/* The list itself: drawn like the panel, over everything. */
+.listbox {
+  position: fixed; z-index: 30; max-width: 280px; max-height: 264px; overflow: hidden auto; overscroll-behavior: contain;
+  padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08), 0 10px 30px rgb(0 0 0 / 0.2); font-size: 12px; scrollbar-width: thin;
+}
+/* It has the focus while open; the option the keys are on shows instead. */
+.listbox:focus { outline: none; }
+.listbox .option { display: flex; align-items: center; gap: 10px; height: 28px; padding: 0 8px 0 10px; border-radius: 5px; cursor: default; }
+.listbox .option .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.listbox .option.active { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.listbox .option svg {
+  flex: none; width: 12px; height: 12px; fill: none; stroke: var(--on); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; visibility: hidden;
+}
+.listbox .option[aria-selected="true"] svg { visibility: visible; }
 /* A choice with few answers. */
 .choice { position: relative; display: flex; height: 27px; padding: 2px; border-radius: 6px; background: var(--field); }
 #properties .choice button {
-  flex: 1; display: grid; place-items: center; min-width: 0; min-height: 0; height: 100%; padding: 0 2px; border-radius: 5px;
-  color: var(--quiet); font-size: 11.5px; overflow: hidden; transition: color 120ms, background 120ms;
+  /* As wide as its words at least, so "Auto layout" stays on one line; the rest share the room. */
+  flex: 1 0 auto; display: grid; place-items: center; min-width: 0; min-height: 0; height: 100%; padding: 0 5px; border-radius: 5px;
+  color: var(--quiet); font-size: 11.5px; white-space: nowrap; overflow: hidden; transition: color 120ms, background 120ms;
 }
 #properties .choice button:hover { color: var(--text); background: transparent; }
 #properties .choice button[aria-pressed="true"] { color: var(--text); background: var(--thumb); box-shadow: 0 1px 2px rgb(0 0 0 / 0.18); }
@@ -99,31 +139,45 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
 .beside { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px; }
 .beside > .fields { padding: 0; gap: 8px; align-content: space-between; }
 /* Margin, border, padding and size, nested as they are on the page. */
-.box { position: relative; display: grid; grid-template: 22px 1fr 22px / 34px 1fr 34px; border-radius: 8px; transition: background 140ms; }
-.box.margin { background: color-mix(in srgb, #f5a524 13%, transparent); }
-.box.border { background: color-mix(in srgb, #f5d90a 15%, transparent); }
-.box.padding { background: color-mix(in srgb, #30a46c 19%, transparent); border-radius: 6px; }
-.box.content { display: grid; grid-template: none; place-items: center; min-height: 26px; background: color-mix(in srgb, var(--on) 24%, transparent); border-radius: 5px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
-.box > .tag { position: absolute; left: 6px; top: 4px; font-size: 9.5px; color: var(--quiet); pointer-events: none; }
-.box > .control { align-self: center; }
-.box > .control:nth-of-type(1) { grid-area: 1 / 2; } .box > .control:nth-of-type(2) { grid-area: 2 / 3; }
-.box > .control:nth-of-type(3) { grid-area: 3 / 2; } .box > .control:nth-of-type(4) { grid-area: 2 / 1; }
-.box > .box { grid-area: 2 / 2; }
-.box .field { height: 20px; background: transparent; width: 34px; margin: auto; }
-.box .field:hover { background: var(--field-hover); }
-#properties .box input { padding: 0 1px; text-align: center; font-size: 11px; }
-#properties .box input:not(:focus) { cursor: ew-resize; }
-#properties .box .back { display: none; }
-.box .control.changed input { color: var(--on); font-weight: 600; }
-.box .control.changed .field:not(:focus-within) { box-shadow: none; }
-/* Colors */
-#properties .swatch {
-  flex: none; width: 17px; height: 17px; min-height: 0; margin: 0 2px 0 5px; padding: 0; border-radius: 4px; overflow: hidden;
-  background: repeating-conic-gradient(#bbb 0 25%, #fff 0 50%) 0 0 / 8px 8px;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent); transition: scale 140ms;
+/* Four values that are usually one (padding, margin, corners, stroke width,
+   insets): one field, or one for each, with the button that splits or joins them. */
+.sides { display: grid; grid-template-columns: minmax(0, 1fr) 27px; gap: 6px 8px; align-items: start; }
+.sides > .control:first-child { grid-column: 1; }
+.sides-each { display: none; grid-column: 1; grid-row: 1; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 8px; }
+.sides.apart > .control:first-child { display: none; }
+.sides.apart > .sides-each { display: grid; }
+#properties .sides > .split {
+  grid-column: 2; grid-row: 1; display: grid; place-items: center; width: 27px; height: 27px; min-height: 0; padding: 0;
+  border-radius: 6px; color: var(--quiet); background: transparent;
 }
+#properties .sides > .split:hover { color: var(--text); background: var(--field); }
+#properties .sides > .split[aria-pressed="true"] { color: var(--text); background: var(--field-hover); }
+#properties .sides > .split svg { width: 14px; height: 14px; }
+.sides .field .pre { min-width: 24px; font-size: 10.5px; font-weight: 500; }
+/* Corners where they are: top left, top right; bottom left, bottom right. */
+.sides.corners .sides-each > .control:nth-child(3) { order: 4; }
+.sides.corners .sides-each > .control:nth-child(4) { order: 3; }
+/* A word or two before the number, such as Min W. */
+.field .pre.words { min-width: 0; padding: 0 2px 0 8px; font-size: 10.5px; white-space: nowrap; }
+/* Text decoration, drawn as what it does. */
+.deco { font-weight: 500; }
+.deco.underline { text-decoration: underline; text-underline-offset: 2px; }
+.deco.strike { text-decoration: line-through; }
+.deco.over { text-decoration: overline; }
+/* Colors */
+/* Every swatch, in a field or the picker: one layer, the color over a
+   checkerboard that shows through what's transparent, and one hairline so
+   white and black still read against the panel. Hovered too, which would
+   otherwise take the canvas's button background. */
+:is(#properties, #picker) .swatch, :is(#properties, #picker) .swatch:hover {
+  min-height: 0; padding: 0; border: 0;
+  background: linear-gradient(var(--color, transparent), var(--color, transparent)),
+    repeating-conic-gradient(#cfcfcf 0 25%, #fff 0 50%) 50% / 8px 8px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent);
+}
+/* In a field: concentric with the field's corners (its 6px, less the 5px around it). */
+#properties .swatch { flex: none; width: 17px; height: 17px; margin: 0 2px 0 5px; border-radius: 4px; transition: scale 140ms; }
 #properties .swatch:hover { scale: 1.12; }
-.swatch::before { content: ""; display: block; width: 100%; height: 100%; background: var(--color); box-shadow: inset 0 0 0 1px rgb(128 128 128 / 0.35); border-radius: inherit; }
 #properties .field .alpha { flex: none; width: 44px; padding: 0 6px 0 4px; text-align: right; box-shadow: -1px 0 var(--rule); }
 #picker { width: 232px; padding: 10px; display: grid; gap: 10px; }
 #plane {
@@ -141,7 +195,7 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
 #picker :focus-visible { outline-offset: 2px; }
 #used { display: flex; flex-wrap: wrap; gap: 6px; }
 #used:empty { display: none; }
-#used .swatch { width: 19px; height: 19px; min-height: 0; padding: 0; border-radius: 5px; overflow: hidden; background: repeating-conic-gradient(#bbb 0 25%, #fff 0 50%) 0 0 / 8px 8px; }
+#used .swatch { width: 19px; height: 19px; border-radius: 5px; }
 /* Shadows, and every property by name. */
 .shadow { display: grid; gap: 6px; padding: 8px; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--rule); }
 .shadow .line { gap: 5px; }
@@ -164,3 +218,4 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
   font-size: 11px; line-height: 1.45; color: var(--quiet);
 }
 #unwritten[hidden] { display: none; }
+#properties .mixed input::placeholder, #properties .mixed textarea::placeholder { color: var(--quiet); font-style: italic; opacity: 1; }

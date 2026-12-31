@@ -1,9 +1,9 @@
 //! What an attached workflow knows about the review of a stream's code, and
 //! when a loop stops.
 //!
-//! A review is clean when it finished, covers the code as it is now, and came
-//! from a session that didn't change code, with no finding left open, nits
-//! included. Readiness counts open nits too, so the two agree.
+//! A review is clean when it finished, covers the code as it is now, and
+//! didn't change code itself (in its own turn), with no finding left open,
+//! nits included. Readiness counts open nits too, so the two agree.
 //! These rules are the core's, so editing a workflow can't loosen them.
 
 use std::path::Path;
@@ -78,11 +78,20 @@ impl ReviewFacts {
     }
 }
 
-fn changed_code(conn: &Connection, session_id: SessionId) -> Result<bool, CoreError> {
+/// Whether the review's session changed code in the review's own turn. What
+/// it did in earlier turns, such as a follow-up a person asked for, is code
+/// the review then looked at, not code it changed. A review with no turn
+/// recorded counts every change the session made, as before.
+fn changed_code(
+    conn: &Connection,
+    session_id: SessionId,
+    turn_id: Option<&str>,
+) -> Result<bool, CoreError> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_items WHERE session_id = ?1
-            AND json_extract(item_json, '$.type') = 'file_change')",
-        params![session_id],
+            AND json_extract(item_json, '$.type') = 'file_change'
+            AND (?2 IS NULL OR turn_id = ?2))",
+        params![session_id, turn_id],
         |row| row.get(0),
     )?)
 }
@@ -182,9 +191,9 @@ impl Core {
             .find(|review| {
                 review.kind == ReviewKind::Review && review.comments_cleared_at.is_none()
             })
-            .map(|review| review.session_id);
+            .map(|review| (review.session_id, review.turn_id));
         let independent = match reviewer {
-            Some(session_id) => !changed_code(&conn, session_id)?,
+            Some((session_id, turn_id)) => !changed_code(&conn, session_id, turn_id.as_deref())?,
             None => false,
         };
         let comments: Vec<_> = review_comments::stream_comments(&conn, stream_id)?
@@ -388,5 +397,33 @@ mod tests {
             CommentStatus::Resolved,
             None
         )));
+    }
+
+    /// A review that edits in its own turn changed code; edits the session
+    /// made in an earlier turn are code it then reviewed.
+    #[test]
+    fn only_a_reviews_own_turn_counts_as_it_changing_code() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_items (session_id TEXT, item_id TEXT, turn_id TEXT,
+                seq INTEGER, item_json TEXT, completed_at INTEGER);",
+        )
+        .unwrap();
+        let session = SessionId::generate();
+        let item = |id: &str, turn: &str, kind: &str| {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO session_items VALUES (?1, ?2, ?3, 0, ?4, 0)",
+                    params![session, id, turn, format!("{{\"type\":\"{kind}\"}}")],
+                )
+                .unwrap();
+        };
+        item("edit", "follow-up", "file_change");
+        item("reply", "review", "agent_message");
+        assert!(!changed_code(&conn, session, Some("review")).unwrap());
+        // Without a turn, any change the session made counts, as before.
+        assert!(changed_code(&conn, session, None).unwrap());
+        item("fix", "review", "file_change");
+        assert!(changed_code(&conn, session, Some("review")).unwrap());
     }
 }

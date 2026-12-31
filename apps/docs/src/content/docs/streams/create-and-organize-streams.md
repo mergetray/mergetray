@@ -25,6 +25,8 @@ When another Mac is connected through [Remote access](/docs/integrations/remote-
 
 Group the sidebar by **Repository** to browse related work or by **Attention** to see what needs a response. Press **/** outside a text field to search stream titles and intents. Press **Return** to open the first match. Inside a stream, **⌘F** finds visible text in that view.
 
+To keep a long-running stream anchored at the top while other work comes and goes, choose **Pin** from its sidebar menu (right-click or **⋮**) or click the pin button in the stream header. In **Attention**, open unsnoozed pinned streams appear in a **Pinned** group at the top (one per section when **Split attention by phase** is on), while still keeping their live status and counting in Overview and **⌘J**. In **Repository**, pinned streams stay at the top of their repository group (and pinned sub-streams stay at the top of their siblings) with a pin marker. Choose **Unpin** to return a stream to its usual order.
+
 To split sidebar streams into **Planning** and **Delivery** sections, turn on **Split attention by phase** under **Settings → General → Alpha**. With it on, a new stream starts in Planning and moves to Delivery when you choose **Build it**, an agent starts building what you asked for, or you attach a pull request. Hover a section's icon to see a chevron, and click the section to expand or collapse it. Both sections are always highlighted, and **New stream** (+) sits on the Planning row. A sub-stream whose parent is in the other section shows at the top level of its own section.
 
 A new session in the same stream can continue toward the same outcome. If part of the work needs its own goal and progress, give it a [sub-stream](/docs/streams/sub-streams/).

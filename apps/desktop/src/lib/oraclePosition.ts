@@ -17,8 +17,6 @@ export const MIN_FLYOUT_SIZE: Size = { width: 400, height: 340 };
 const CHAT_PADDING = 10;
 /** A session's widest conversation, between the chat's own padding. */
 const EXPANDED_WIDTH = 768 + CHAT_PADDING * 2;
-/** `--titlebar-height` in styles.css: the dock's top row, for the window buttons and chat picker. */
-const DOCK_HEADER_HEIGHT = 46;
 
 export interface Point {
   x: number;
@@ -234,11 +232,16 @@ export function expandedGeometry(viewport: Size): { fab: Point; box: FlyoutBox }
   };
 }
 
-/** Docked: the chat fills a panel at the window's edge, with the button below it. */
+/**
+ * Docked: the chat fills a panel at the window's edge, with the button below it.
+ * `headerHeight` is the dock's top row, for the window buttons and chat picker
+ * (`--titlebar-height` in styles.css; pass `titleBarHeight` from lib/zoom.ts).
+ */
 export function dockedGeometry(
   viewport: Size,
   side: "left" | "right",
   width: number,
+  headerHeight: number,
 ): { fab: Point; box: FlyoutBox } {
   const left = side === "left" ? 0 : viewport.width - width;
   const fab = {
@@ -249,9 +252,9 @@ export function dockedGeometry(
     fab,
     box: {
       left,
-      top: DOCK_HEADER_HEIGHT,
+      top: headerHeight,
       width,
-      height: Math.max(0, fab.y - FLYOUT_GAP - DOCK_HEADER_HEIGHT),
+      height: Math.max(0, fab.y - FLYOUT_GAP - headerHeight),
       placement: "above",
       horizontalAlign: "left",
     },

@@ -30,6 +30,7 @@ function makeStreamCode(
     openComments: 0,
     unlistedComments: [],
     operationInProgress: options.operationInProgress ?? false,
+    merged: null,
   };
 }
 

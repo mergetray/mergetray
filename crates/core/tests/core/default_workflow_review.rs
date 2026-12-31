@@ -690,6 +690,46 @@ fn addressing_tool_requires_explanation_and_retains_stopped_attempt() {
 }
 
 #[test]
+fn review_diff_of_a_merged_branch_reads_against_the_base_it_merged_from() {
+    use mergetray_core::code_reviews::{ReviewComparison, ReviewDiff};
+
+    let mut h = harness();
+    let database = h.worktrees.path().join("merged-review.sqlite");
+    tasks::reopen(&mut h, &database);
+    let fixture = h.register_clone("merged-review");
+    let stream = h.create("Merged review", Some(fixture.repository), None);
+    let path = PathBuf::from(h.environment(stream).path);
+    std::fs::write(path.join("feature.ts"), "broken\n").unwrap();
+    git(&path, &["add", "."]);
+    let head = commit(&path, "Add feature");
+    let _pull = h.open_pr(stream, "Merged review").unwrap();
+    task(
+        &h,
+        RuleId::PrAgentReviewNeeded,
+        "ask Saved review instructions",
+    );
+    let workflow = default(&h, RuleId::PrAgentReviewNeeded).definition.id;
+    let run = start(&h, workflow, stream, SessionProvider::Codex);
+    let _pass = h.core.run_workflows();
+    let reviewer = session(&current(&h, &run));
+    let _waiting = h.wait_for_state(reviewer, SessionState::WaitingForInput);
+    // The branch merges into main while the review is open.
+    git(&fixture.clone, &["merge", "-q", "--ff-only", &head]);
+    git(
+        &fixture.clone,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    let ReviewDiff::Patch { patch } = h
+        .core
+        .read_review_diff(reviewer, ReviewComparison::BranchBase, Some("feature.ts"))
+        .unwrap()
+    else {
+        panic!("expected a review patch")
+    };
+    assert!(patch.contains("+broken"), "{patch}");
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one review/fix/re-review lifecycle checks pinned evidence, thread verification and rejected findings"

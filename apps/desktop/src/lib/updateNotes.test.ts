@@ -19,3 +19,11 @@ it("treats a preview as older than its release and newer than the one before", (
   );
   expect(updateNotesSince(notes("0.3.10-preview.4"), "0.3.10")).toBe("");
 });
+
+it("keeps filtering versions when headings include publication dates", () => {
+  const dated = [
+    "## Version 0.3.13 · Dec 29, 2026\n\n- Newer",
+    "## Version 0.3.12 · Dec 25, 2026\n\n- Current",
+  ].join("\n\n");
+  expect(updateNotesSince(dated, "0.3.12")).toBe("## Version 0.3.13 · Dec 29, 2026\n\n- Newer");
+});

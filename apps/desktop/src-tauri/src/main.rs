@@ -12,12 +12,14 @@ mod commands;
 mod hearing;
 mod linear_handoff;
 mod links;
+mod logging;
 mod notifications;
 mod panel_window;
 mod preview_canvas;
 mod preview_view;
 mod quit;
 mod remote;
+mod skin_worker;
 mod telemetry;
 mod undo;
 mod updater;
@@ -218,9 +220,8 @@ fn log_filter(rust_log: Option<&str>, debug: bool) -> tracing_subscriber::EnvFil
 /// Process-wide setup: logging, then limits every tool inherits.
 fn init_process() {
     let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter(rust_log.as_deref(), cfg!(debug_assertions)))
-        .init();
+    let debug = cfg!(debug_assertions);
+    logging::init(log_filter(rust_log.as_deref(), debug), debug);
     // Before any tool starts, so Codex and the rest inherit it.
     mergetray_core::tools::limits::raise_open_file_limit();
 }
@@ -238,6 +239,9 @@ fn open_main_window(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> 
     let handle = app.handle().clone();
     let window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_new_window(move |url, features| panel_window::open(&handle, url, features))
+        .on_web_resource_request(|request, response| {
+            skin_worker::add_policy(&request, response);
+        })
         // The room for the window buttons scales against the zoom; set it
         // before the page runs, or it shows at actual size until asked.
         .initialization_script(zoom::style_script(zoom::current(app.handle())))
@@ -437,6 +441,10 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::list_streams,
             commands::oracle_stream,
             commands::dingus_prompt,
+            commands::dingus_skins,
+            commands::generate_dingus_skin,
+            commands::save_dingus_skin_file,
+            commands::pick_dingus_skin_file,
             commands::stream_detail,
             commands::stream_code,
             commands::context_history,
@@ -479,9 +487,6 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::attach_session,
             commands::detach_session,
             commands::voice_status,
-            commands::voice_warm,
-            commands::voice_prepare_ack,
-            commands::voice_cancel_ack,
             commands::voice_listen,
             commands::voice_hear,
             commands::voice_end_listening,
@@ -490,6 +495,10 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::cancel_voice,
             commands::voice_sample,
             commands::open_microphone_settings,
+            commands::notification_status,
+            commands::request_notification_permission,
+            commands::send_test_notification,
+            commands::open_notification_settings,
             commands::list_models,
             commands::prompt_commands,
             commands::search_prompt_files,
