@@ -541,6 +541,7 @@ impl Core {
             pushed: snapshot.head_sha.clone(),
             pushed_at: now,
             expects_checks,
+            announced: now,
         };
         let _previous = self
             .pushed_heads
@@ -1546,8 +1547,31 @@ impl Core {
         if !self.is_stopping() {
             self.sync_linked_issues(&mut report);
             self.nest_stacks(&mut report);
+            self.announce_ended_waits();
         }
         report
+    }
+
+    /// Tells views when a push stops waiting for GitHub or for its checks.
+    /// Readiness reads the clock, so it changes then with nothing new from
+    /// GitHub, and a sync that finds nothing tells no one.
+    fn announce_ended_waits(&self) {
+        let now = self.now();
+        let Ok(mut pushes) = self.pushed_heads.lock() else {
+            return;
+        };
+        let mut ended = false;
+        for push in pushes.values_mut() {
+            if push.wait_ended(now) {
+                push.announced = now;
+                ended = true;
+            }
+        }
+        pushes.retain(|_stream, push| !push.spent(now));
+        drop(pushes);
+        if ended {
+            self.notify_change();
+        }
     }
 
     /// Waits for a stream focus or session change, or `timeout`, whichever
