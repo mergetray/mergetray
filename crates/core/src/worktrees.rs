@@ -838,6 +838,8 @@ impl Core {
                 "Cannot remove this worktree: {reason}."
             )));
         }
+        // Sketches open in it go back to their home first.
+        self.save_sketches_before_removal(path, force)?;
         let git = self.git()?;
         let trash = self.deps.worktrees_root.join(TRASH_DIR);
         let name = path

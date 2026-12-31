@@ -64,6 +64,8 @@ const LOCAL_RULES = new Set<RuleId>([
   "local_review_available",
   "local_re_review_available",
   "pr_ready_to_create",
+  "local_ready_to_commit",
+  "local_ready_to_merge",
 ]);
 
 // A pending item may offer an action already present in Next Up. Use the
@@ -293,6 +295,8 @@ export function StreamWorkflow(props: StreamWorkflowProps) {
     },
     onCreatePullRequest: navigation.onCreatePullRequest,
     onUpdatePullRequest: navigation.onUpdatePullRequest,
+    onCommit: navigation.onCommit,
+    onCommitAndMerge: navigation.onCommitAndMerge,
     onOpenSession: navigation.onSessionStarted,
     onOpenStream: navigation.onSelectStream,
   };
@@ -449,7 +453,11 @@ function TrackedWorkflow({
               : "quiet";
   // Open the pull request: Create PR is the stage's own next step, whether or
   // not readiness still suggests a local review first.
-  const createNow = current === "create_pull_request" && pr === undefined;
+  // Without a GitHub remote there's no pull request to create.
+  const createNow =
+    current === "create_pull_request" &&
+    pr === undefined &&
+    detail.repository?.repository.repo !== null;
   const nowSteps = createNow
     ? [
         {

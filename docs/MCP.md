@@ -110,6 +110,24 @@ destructive and open-world hints describe tools to clients and grant no rights.
   including the screen size in points. Input dispatches `Action::SimulatorInput`
   (agents may target only their own stream), which runs AXe; the action log keeps
   typed text as its length only.
+- `restart_preview` dispatches `Action::RestartPreview` on the caller's own
+  stream (agents may target only their own stream; automation may too), which
+  stops and starts again the servers it runs, or the one given by `serverId`.
+  It then waits for each to print its address and returns `servers`
+  (`serverId`, `name`, `state`, `url` or `simulator`), `restarted`, and
+  `pending`. The wait ends about 45 seconds after the call, inside the bridge's
+  60-second socket timeout and agents' own tool-call limits, with `pending:
+  true` while a server still starts. A call while a targeted server is still
+  starting (from a terminal started in the last ten minutes) doesn't dispatch
+  another restart; it only waits (`restarted: false`), so a retry doesn't
+  restart again. Each server restarts on its own: one whose teardown fails
+  keeps needing cleanup while the rest start again, and the first failure is
+  returned. A server removed from the repository can't start again: naming it
+  is refused before anything stops, and restarting every server leaves it
+  running. Agents writing a
+  design system use it to check new routes instead of starting their own dev
+  server; the workflow runner also restarts the stream's servers once such a
+  session stops working.
 - `resolve_stream` requests Done on the caller's stream. The caller's own
   pending input and required open children can block it. Closing stops the
   stream's other sessions, workflow runs, previews and terminals
@@ -194,10 +212,18 @@ Provider permission to invoke a tool cannot approve the proposed change.
   proposal. Saving setup does not start any server.
 - [Context images](../crates/core/src/context_images.rs) inside the session's
   own worktree can copy directly (including into another stream in scope via
-  `streamId`, preserving per-stream image storage). For an outside image, after
-  approval call `add_context_image` again with the same path (and `streamId`,
-  when targeting another stream) to collect the Markdown link. Insert it with
-  `edit_context`.
+  `streamId`, preserving per-stream image storage). An outside image is opened
+  before asking, so a missing file, symlink or file over 20 MB is refused with
+  no approval. A path that differs from a file only in look-alike spaces
+  (U+202F, U+00A0, U+2007, as in macOS screenshot names) resolves to that file.
+  After approval call `add_context_image` again with the same path (and
+  `streamId`, when targeting another stream) to collect the Markdown link, and
+  insert it with `edit_context`. While the request is pending, the call returns
+  the same `approvalId`. If the copy failed on Approve, the request is resolved
+  and the next call returns that error once; a decline returns
+  `status: "declined"` once. After that, calling again asks again. The Oracle's
+  image requests are listed by `list_pending_approvals` under the target
+  stream; its other approvals stay hidden.
 - Some operations are refused outright. Agents cannot change workflow kind,
   or start, retry, or cancel a workflow that uses Full access. Create HTTP and
   link source secrets in the app. MCP reads omit stored secrets.

@@ -71,6 +71,11 @@ export const tauriBackend: Backend = {
   listStreams: (deviceId) => call("list_streams", deviceArgs(undefined, deviceId)),
   oracleStream: () => call("oracle_stream"),
   dingusPrompt: () => call("dingus_prompt"),
+  dingusSkins: () => call("dingus_skins"),
+  generateDingusSkin: (description, previous, feedback) =>
+    call("generate_dingus_skin", { description, previous, feedback }),
+  saveDingusSkinFile: (skinId) => call("save_dingus_skin_file", { skinId }),
+  pickDingusSkinFile: () => call("pick_dingus_skin_file"),
   streamCode: (streamId, scope, deviceId) =>
     call("stream_code", deviceArgs({ streamId, scope }, deviceId)),
   streamDetail: (streamId, deviceId) => call("stream_detail", deviceArgs({ streamId }, deviceId)),
@@ -136,9 +141,6 @@ export const tauriBackend: Backend = {
   detachSession: (sessionId, token, deviceId) =>
     call("detach_session", deviceArgs({ sessionId, token }, deviceId)),
   voiceStatus: () => call("voice_status"),
-  voiceWarm: () => call("voice_warm"),
-  voicePrepareAck: (sessionId, words) => call("voice_prepare_ack", { sessionId, words }),
-  voiceCancelAck: () => call("voice_cancel_ack"),
   async voiceListen(onEvent) {
     const channel = new Channel<HearingEvent>();
     channel.onmessage = onEvent;
@@ -159,6 +161,10 @@ export const tauriBackend: Backend = {
     await call<null>("voice_sample", { voice, channel });
   },
   openMicrophoneSettings: () => call("open_microphone_settings"),
+  notificationStatus: () => call("notification_status"),
+  requestNotificationPermission: () => call("request_notification_permission"),
+  sendTestNotification: () => call("send_test_notification"),
+  openNotificationSettings: () => call("open_notification_settings"),
   observationTools: (deviceId) => call("observation_tools", deviceArgs(undefined, deviceId)),
   listModels: (provider, deviceId) => call("list_models", deviceArgs({ provider }, deviceId)),
   focusStream: (streamId, deviceId) => call("focus_stream", deviceArgs({ streamId }, deviceId)),

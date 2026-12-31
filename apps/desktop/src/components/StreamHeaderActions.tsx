@@ -13,6 +13,7 @@ import type { StreamWorkflowAction } from "../bindings/StreamWorkflowAction";
 import { SESSION_PROVIDERS } from "../lib/sessionProviders";
 import type { BadgeTone } from "./Badge";
 import { Button } from "./Button";
+import { CautionButton } from "./CautionButton";
 import { LinkIcon, PersonIcon, RobotIcon } from "./Icons";
 import { Menu } from "./Menu";
 import { MergeButton, type MergeAction } from "./MergeButton";
@@ -60,6 +61,7 @@ interface StreamHeaderActionsProps {
   onSessionStarted: (id: SessionId) => void;
   onWorkflowStarted: (workflowId: string, runId: string) => void;
   onCommit: () => void;
+  onCommitAndMerge: (into: string) => void;
   onCreatePullRequest: () => void;
   onUpdatePullRequest: () => void;
   onMarkDone: (action: Extract<Action, { type: "set_attention" }>) => void;
@@ -182,12 +184,16 @@ function findSecondaryMerge(
   return null;
 }
 
-/** How many workflow actions show inline: one beside a Merge button, else two. */
+/**
+ * How many workflow actions show inline: one beside a Merge button, else two,
+ * or three when work can be committed and merged locally.
+ */
 function inlineActionLimit(readiness: Readiness, actions: readonly StreamWorkflowAction[]): number {
   const merge =
     findPrimaryMerge(readiness, actions) !== null ||
     findSecondaryMerge(readiness, actions) !== null;
-  return merge ? 1 : 2;
+  if (merge) return 1;
+  return actions.some((item) => item.action.kind === "commit_and_merge") ? 3 : 2;
 }
 
 function isDemotedVisibleSessionAction(
@@ -238,6 +244,7 @@ export function StreamHeaderActions({
   onSessionStarted,
   onWorkflowStarted,
   onCommit,
+  onCommitAndMerge,
   onCreatePullRequest,
   onUpdatePullRequest,
   onMarkDone,
@@ -310,6 +317,9 @@ export function StreamHeaderActions({
       case "commit":
         onCommit();
         return;
+      case "commit_and_merge":
+        onCommitAndMerge(cta.into);
+        return;
       case "open_pull_request":
         void backend.openUrl(cta.url);
         return;
@@ -340,7 +350,7 @@ export function StreamHeaderActions({
   const secondaryMergeKind = secondaryMerge?.kind ?? null;
   const prominent = actions.filter((item) => !isAmbientHeaderAction(item));
   const ambient = actions.filter(isAmbientHeaderAction);
-  const inlineLimit = primaryMerge === null && secondaryMerge === null ? 2 : 1;
+  const inlineLimit = inlineActionLimit(readiness, actions);
   const inline = prominent.slice(0, inlineLimit);
   const overflow = [...prominent.slice(inlineLimit), ...ambient];
   // Not beside a button that already opens it.
@@ -489,8 +499,9 @@ export function StreamHeaderActions({
           primaryMerge === null &&
           !isDemotedVisibleSessionAction(item, visibleSessionId);
         return (
-          <Button
+          <CautionButton
             key={item.id}
+            caution={item.caution}
             variant={solid ? "solid" : "outline"}
             size="standard"
             disabled={dispatch.isPending || item.unavailable !== null}
@@ -503,7 +514,7 @@ export function StreamHeaderActions({
             }}
           >
             {item.label}
-          </Button>
+          </CautionButton>
         );
       })}
 

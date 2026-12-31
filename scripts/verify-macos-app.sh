@@ -15,6 +15,9 @@ for resource in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
   test -s "$app/Contents/Resources/$resource" \
     || fail "missing bundled legal file Contents/Resources/$resource."
 done
+# Notification banners find their sound by name in the bundle.
+test -s "$app/Contents/Resources/mergetray-chime.wav" \
+  || fail "missing the notification sound Contents/Resources/mergetray-chime.wav."
 
 codesign --verify --deep --strict --verbose=4 "$app"
 

@@ -32,6 +32,11 @@ pub enum SourceError {
     Unrecognized { input: String },
     #[error("Include the repository, like owner/repo#123, or choose a repository first.")]
     NeedsRepository,
+    /// Shorthand like `#123` in a repository that isn't on GitHub.
+    #[error(
+        "This repository has no GitHub remote, so name the issue's repository, like owner/repo#123, or paste its URL."
+    )]
+    NoGithubRemote,
     #[error(
         "{reference} is a pull request. Pull requests attach to streams through sync, not import."
     )]
@@ -61,6 +66,7 @@ impl SourceError {
             Self::Request { source } => Some(source.to_string()),
             Self::Unrecognized { .. }
             | Self::NeedsRepository
+            | Self::NoGithubRemote
             | Self::IsPullRequest { .. }
             | Self::Parse { .. }
             | Self::LinearHandoffOnly => None,
@@ -2238,6 +2244,7 @@ fn is_partial_batch_error(error: &SourceError) -> bool {
         }
         SourceError::Unrecognized { .. }
         | SourceError::NeedsRepository
+        | SourceError::NoGithubRemote
         | SourceError::IsPullRequest { .. }
         | SourceError::NotAuthenticated { .. }
         | SourceError::Request { .. }
@@ -2611,6 +2618,7 @@ esac
                         "changedFiles": 0,
                         "files": { "nodes": [] },
                         "latestReviews": { "nodes": [] },
+                        "latestOpinionatedReviews": { "nodes": [] },
                         "reviewRequests": { "nodes": [] },
                         "headCommit": { "nodes": [{ "commit": { "statusCheckRollup": null } }] },
                         "reviewThreads": {
@@ -2775,7 +2783,7 @@ esac
             invocations[0]
         );
 
-        // Multi-page fetch: page 2 uses tiny thread-only query without body/files/timeline/deployments/latestReviews.
+        // Multi-page fetch: page 2 uses tiny thread-only query without body/files/timeline/deployments/latestReviews/latestOpinionatedReviews.
         std::fs::write(&calls_path, "")?;
         std::fs::write(&mode_path, "multi")?;
         let multi = gh.fetch_pull_request(&repo, 12, None)?;
@@ -2806,6 +2814,7 @@ esac
             "timelineItems",
             "deployments",
             "latestReviews",
+            "latestOpinionatedReviews",
             "statusCheckRollup",
             "files(",
             "title ",

@@ -4,11 +4,46 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
 use crate::domain::{Attention, StreamOrigin};
 use crate::ids::StreamId;
 use crate::queries::StreamSummary;
 use crate::readiness::{ReadinessCategory, ReadinessTarget, RuleId};
 use crate::status::{InboxGroup, Involvement};
+
+/// Whether macOS lets MergeTray post notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum NotificationPermission {
+    /// MergeTray hasn't asked yet.
+    NotAsked,
+    Allowed,
+    /// Delivered quietly to Notification Center, without banners or sound.
+    Quiet,
+    Denied,
+    /// This build can't post notifications, like a dev build run outside an
+    /// app bundle.
+    Unavailable,
+}
+
+/// What Settings shows about notifications on this Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct NotificationStatus {
+    pub permission: NotificationPermission,
+    /// Whether macOS shows banners or alerts for MergeTray.
+    pub banners: bool,
+    /// Whether macOS plays MergeTray's notification sounds.
+    pub sounds: bool,
+    /// The last notification that couldn't be posted, and why.
+    pub last_error: Option<String>,
+    /// The log file that records notification failures.
+    pub log_path: Option<String>,
+}
 
 /// A stream that needs you now and didn't the last time anyone looked.
 #[derive(Debug, Clone, PartialEq, Eq)]

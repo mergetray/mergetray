@@ -131,3 +131,11 @@ id_type!(
     /// Identifies one of a repository's servers: a command that serves a web page.
     ServerId
 );
+id_type!(
+    /// Identifies a sketch: a free design board of a repository's.
+    SketchId
+);
+id_type!(
+    /// Identifies a Dingus skin: a look for Dingus a person made or imported.
+    DingusSkinId
+);

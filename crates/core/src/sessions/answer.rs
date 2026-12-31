@@ -13,6 +13,8 @@ use crate::tools::process::{Cancellation, Invocation};
 
 use super::{SessionItem, SessionProvider, policy};
 
+/// How long a one-shot answer may take, and how long a Codex turn for one may.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
@@ -69,8 +71,47 @@ impl Core {
         what: &str,
         cancellation: Option<Cancellation>,
     ) -> Result<String, CoreError> {
+        self.answer_with_timeouts(
+            model,
+            instructions,
+            input,
+            what,
+            cancellation,
+            (ANSWER_TIMEOUT, TURN_TIMEOUT),
+        )
+    }
+
+    /// Like `ephemeral_answer`, for answers that take longer to write, such as a whole module.
+    pub(crate) fn ephemeral_answer_within(
+        &self,
+        model: AnswerModel<'_>,
+        instructions: &str,
+        input: &str,
+        what: &str,
+        cancellation: Option<Cancellation>,
+        timeout: Duration,
+    ) -> Result<String, CoreError> {
+        self.answer_with_timeouts(
+            model,
+            instructions,
+            input,
+            what,
+            cancellation,
+            (timeout, timeout),
+        )
+    }
+
+    /// `timeouts` is how long a one-shot process may take, and how long a Codex turn may.
+    fn answer_with_timeouts(
+        &self,
+        model: AnswerModel<'_>,
+        instructions: &str,
+        input: &str,
+        what: &str,
+        cancellation: Option<Cancellation>,
+        (timeout, turn_timeout): (Duration, Duration),
+    ) -> Result<String, CoreError> {
         let tools = &self.deps.tools;
-        let timeout = Duration::from_secs(30);
         let (mut invocation, effort_flag) = match model.provider {
             SessionProvider::Codex => {
                 return self.ephemeral_codex_answer(
@@ -79,6 +120,7 @@ impl Core {
                     what,
                     model.model,
                     model.effort,
+                    turn_timeout,
                 );
             }
             SessionProvider::ClaudeCode => (
@@ -143,6 +185,7 @@ impl Core {
         what: &str,
         model: Option<&str>,
         effort: Option<&str>,
+        turn_timeout: Duration,
     ) -> Result<String, CoreError> {
         let rpc = self.codex.connection()?;
         let scratch = crate::fs_security::private_tempdir()?;
@@ -181,7 +224,7 @@ impl Core {
                 REQUEST_TIMEOUT,
             )
             .map_err(CoreError::from)
-            .and_then(|_turn| read_codex_answer(&receiver, Instant::now() + TURN_TIMEOUT, what));
+            .and_then(|_turn| read_codex_answer(&receiver, Instant::now() + turn_timeout, what));
         if let Ok(mut threads) = self.sessions.title_threads.lock() {
             let _removed = threads.remove(&thread_id);
         }

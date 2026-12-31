@@ -11,9 +11,12 @@ import type { SessionState } from "../bindings/SessionState";
 import type { Settings } from "../bindings/Settings";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import { mockBackend } from "../api/mock";
+import { askDingus } from "../lib/askDingus";
 import { PREVIEW_FADE } from "../lib/previewBounds";
+import { useComposerVoice } from "./composerVoice";
 import { OracleOverlay } from "./OracleOverlay";
 import { TextArea } from "./TextArea";
+import { readSessionDraft, updateSessionDraft } from "./useSessionDraft";
 
 const mutate =
   vi.fn<(action: Action, options?: { onSuccess?: (outcome: unknown) => void }) => void>();
@@ -36,6 +39,7 @@ vi.mock("../api", () => ({
 }));
 
 vi.mock("../api/queries", () => ({
+  useInterfaceZoom: () => 1,
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
   useDispatch: (_onError?: unknown, dispatch?: { errorNotice?: "inline" | "global" }) => {
@@ -63,6 +67,8 @@ vi.mock("../api/queries", () => ({
   },
   useLoadSession: () => loadSession,
   useCheckVoiceKey: () => () => Promise.resolve(false),
+  useActiveDingusSkin: () => null,
+  useAssistantName: () => "Dingus",
 }));
 
 const dingus = vi.hoisted(() => ({
@@ -71,7 +77,7 @@ const dingus = vi.hoisted(() => ({
   setMood: vi.fn(),
   dispose: vi.fn(),
 }));
-vi.mock("../lib/dingus/scene", () => ({ mountDingus: vi.fn(() => Promise.resolve(dingus)) }));
+vi.mock("../lib/dingus/host", () => ({ mountDingus: vi.fn(() => Promise.resolve(dingus)) }));
 vi.mock("../lib/useSetupTools", () => ({ useSetupTools: () => mockTools }));
 
 vi.mock("./SessionView", () => ({
@@ -141,9 +147,21 @@ vi.mock("./SessionComposer", () => ({
       <button type="button" data-testid="send-chat" onClick={onSubmit}>
         Send
       </button>
+      <ComposerMic />
     </div>
   ),
 }));
+
+/** The composer's mic, there whenever the panel offers voice. */
+function ComposerMic() {
+  const voice = useComposerVoice();
+  if (voice === null) return null;
+  return (
+    <button type="button" title="Talk to Dingus">
+      Talk
+    </button>
+  );
+}
 
 function makeSession(id: string, title: string, state: SessionState = "idle"): Session {
   return {
@@ -364,7 +382,7 @@ describe("OracleOverlay", () => {
 
   function renderOverlay() {
     act(() => {
-      root.render(<OracleOverlay onOpenSettings={() => undefined} />);
+      root.render(<OracleOverlay onAddVoiceKey={() => undefined} />);
     });
   }
 
@@ -412,11 +430,18 @@ describe("OracleOverlay", () => {
       });
     };
     const fade = () => scroller.style.getPropertyValue("--oracle-fade");
+    const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+    const shadeTop = () => content?.style.getPropertyValue("--oracle-shade-top");
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 200 });
 
     scrollTo(scroller, 40);
     expect(fade()).toBe("40px");
+    // The chat's shade starts where the fade ends.
+    expect(shadeTop()).toBe("40px");
     scrollTo(scroller, 900);
     expect(fade()).toBe("96px");
+    // Like the mask, it takes no more than 35% of a short transcript.
+    expect(shadeTop()).toBe("70px");
     // A code block scrolling inside a bubble leaves the fade alone.
     scrollTo(nested, 10);
     expect(fade()).toBe("96px");
@@ -424,6 +449,66 @@ describe("OracleOverlay", () => {
     // Rubber-banding past the top never goes negative.
     scrollTo(scroller, -20);
     expect(fade()).toBe("0px");
+    expect(shadeTop()).toBe("0px");
+
+    // Leaving the transcript puts the shade back over the whole chat.
+    scrollTo(scroller, 60);
+    expect(shadeTop()).toBe("60px");
+    click(host.querySelector('button[aria-label="Oracle memory"]'));
+    expect(shadeTop()).toBe("");
+  });
+
+  it("keeps the shade's top with the fade as the transcript shrinks without scrolling", () => {
+    // What each observer watches, so a resize reaches only the transcript's.
+    const watching = new Map<Element, () => void>();
+    const resize = (element: Element) => {
+      act(() => {
+        watching.get(element)?.();
+      });
+    };
+    const disconnected = vi.fn();
+    const original = window.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: () => void) {}
+        observe(element: Element) {
+          watching.set(element, this.callback);
+        }
+        unobserve() {
+          // Nothing to stop watching.
+        }
+        disconnect() {
+          disconnected();
+        }
+      },
+    );
+    try {
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      const scroller = host.querySelector<HTMLElement>(".session-scroll");
+      const content = host.querySelector<HTMLElement>(".oracle-flyout-content");
+      if (scroller === null || content === null) throw new Error("Expected the transcript");
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+      act(() => {
+        scroller.scrollTop = 900;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(content.style.getPropertyValue("--oracle-shade-top")).toBe("96px");
+
+      // The composer grows, and the fade's 35% cap with it shrinks.
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 100 });
+      resize(scroller);
+      expect(content.style.getPropertyValue("--oracle-shade-top")).toBe("35px");
+      expect(disconnected).not.toHaveBeenCalled();
+
+      // A transcript that's gone stops being watched.
+      scroller.remove();
+      resize(scroller);
+      expect(disconnected).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal("ResizeObserver", original);
+    }
   });
 
   it("puts past chats in the controls only when there are some", () => {
@@ -759,7 +844,7 @@ describe("OracleOverlay", () => {
           <OracleOverlay
             sidebarWidth={560}
             onSidebarLimit={onSidebarLimit}
-            onOpenSettings={() => undefined}
+            onAddVoiceKey={() => undefined}
           />,
         );
       });
@@ -1728,6 +1813,15 @@ describe("OracleOverlay", () => {
       expect(out()).toEqual({ dingus: true, chat: false });
     });
 
+    it("offers the mic in his chat with no alpha features on or settings of his own", () => {
+      mockSettings = { ...mockSettings, alphaFeatures: [], oracle: null };
+      mockDetail = makeDetail(baseDetail, [], "Saved memory", 1);
+      renderOverlay();
+      pressShiftD();
+      expect(host.querySelector('[data-testid="new-chat-composer"]')).not.toBeNull();
+      expect(host.querySelector('button[title="Talk to Dingus"]')).not.toBeNull();
+    });
+
     it("is there with no alpha features on or settings of his own", () => {
       mockSettings = { ...mockSettings, alphaFeatures: [], oracle: null };
       renderOverlay();
@@ -1848,6 +1942,79 @@ describe("OracleOverlay", () => {
       } finally {
         editable.remove();
       }
+    });
+  });
+
+  describe("asked about a stream", () => {
+    const STREAM = "0f8e6f8c-3c1e-4a49-9d4b-1c2f3e4d5a6b";
+    const chip = `[Fix login](mergetray://stream/${STREAM}) `;
+    const composerText = () =>
+      host.querySelector<HTMLTextAreaElement>('[data-testid="new-chat-composer"] textarea')?.value;
+    const ask = () => {
+      act(() => {
+        askDingus({ id: STREAM, title: "Fix login" });
+      });
+    };
+
+    afterEach(() => {
+      updateSessionDraft("oracle:new", () => ({ draft: "", files: [], choice: null }));
+      updateSessionDraft("sess-a", () => ({ draft: "", files: [], choice: null }));
+    });
+
+    it("opens his chat with the stream as a chip in the composer, ready to type", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      renderOverlay();
+      expect(flyoutEl()).toBeNull();
+      ask();
+      expect(flyoutEl()).not.toBeNull();
+      expect(composerText()).toBe(chip);
+      expect(document.activeElement).toBe(
+        host.querySelector('[data-testid="new-chat-composer"] textarea'),
+      );
+      // Asked again about the same stream, it's there once.
+      ask();
+      expect(composerText()).toBe(chip);
+    });
+
+    it("keeps what was typed, after the chip", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      updateSessionDraft("oracle:new", (current) => ({ ...current, draft: "what's left?" }));
+      renderOverlay();
+      ask();
+      expect(composerText()).toBe(`${chip}what's left?`);
+    });
+
+    it("brings him back when he's hidden", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      localStorage.setItem("mergetray.oracleHidden", "true");
+      renderOverlay();
+      expect(host.querySelector("button.oracle-fab")).toBeNull();
+      ask();
+      expect(host.querySelector("button.oracle-fab")).not.toBeNull();
+      expect(composerText()).toBe(chip);
+    });
+
+    it("puts the chip in the conversation that's showing", () => {
+      renderOverlay();
+      ask();
+      expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+        "sess-a",
+      );
+      expect(readSessionDraft("sess-a").draft).toBe(chip);
+    });
+
+    it("goes back to the chat from Memory", () => {
+      mockDetail = makeDetail(baseDetail, [], "Memory", 1);
+      renderOverlay();
+      act(() => {
+        host
+          .querySelector("button.oracle-fab")
+          ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      click(host.querySelector('button[aria-label="Oracle memory"]'));
+      expect(composerText()).toBeUndefined();
+      ask();
+      expect(composerText()).toBe(chip);
     });
   });
 });

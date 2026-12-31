@@ -29,7 +29,7 @@ const variants: Record<ButtonVariant, string> = {
     "border border-solid border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)]",
   ghost:
     "border-0 bg-transparent text-inherit hover:bg-[var(--surface-hover)] hover:text-[var(--text)]",
-  link: "border-0 bg-transparent text-inherit hover:text-[var(--text)] hover:underline underline-offset-2",
+  link: "cursor-pointer disabled:cursor-default border-0 bg-transparent text-inherit hover:text-[var(--text)] hover:underline underline-offset-2",
 };
 
 /** micro 20px, compact 24px, standard 28px, large 32px. */

@@ -1,6 +1,7 @@
 import { WEBSITE_DEMO } from "./websiteDemo";
 
 import type { Attention } from "../bindings/Attention";
+import type { JsonValue } from "../bindings/serde_json/JsonValue";
 
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
@@ -126,6 +127,7 @@ const ACTION_LABELS: Record<string, string> = {
   set_note: "Set the note",
   set_work_type: "Changed the label",
   set_stream_kind: "Changed the type",
+  set_stream_pinned: "Changed pin",
   add_context_image: "Added a context image",
   upload_context_image: "Uploaded a context image",
   upload_stream_file: "Uploaded a file attachment",
@@ -170,7 +172,20 @@ const ACTION_LABELS: Record<string, string> = {
   close_terminal: "Closed terminal",
   stop_preview: "Stopped a server",
   edit_page_styles: "Wrote styles",
+  create_sketch: "Added a sketch",
+  rename_sketch: "Renamed a sketch",
+  reorder_sketches: "Reordered sketches",
+  delete_sketch: "Deleted a sketch",
+  open_sketch: "Opened a sketch",
+  edit_draft: "Changed a sketch",
+  undo_draft: "Undid a sketch change",
+  stamp_draft_ids: "Gave a sketch's new layers ids",
+  convert_draft: "Converted a drawing to a component",
   set_up_preview: "Started discovering servers",
+  detect_design_system: "Started finding components",
+  create_design_system: "Started creating components",
+  add_design_tokens: "Started adding design tokens",
+  restart_preview: "Restarted the preview",
   save_preview_setup: "Saved preview setup",
   open_setup_terminal: "Opened setup terminal",
   close_setup_terminal: "Closed setup terminal",
@@ -273,6 +288,14 @@ const ACTION_LABELS: Record<string, string> = {
   start_automation_run: "Started an automation run",
   expire_automation_run: "Stopped an automation run at its time limit",
 };
+
+/** An action log entry's label, from its arguments where they change what it did. */
+export function actionRecordLabel(kind: string, args: JsonValue | null): string {
+  const redo =
+    typeof args === "object" && args !== null && !Array.isArray(args) && args["redo"] === true;
+  if (kind === "undo_draft" && redo) return "Redid a sketch change";
+  return actionLabel(kind);
+}
 
 export function actionLabel(kind: string): string {
   const known = ACTION_LABELS[kind];

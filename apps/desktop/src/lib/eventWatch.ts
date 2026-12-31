@@ -14,4 +14,5 @@ export function watchedTargets({ sessionIds, streamIds, runIds }: EventWatchFilt
 }
 
 /** Whether MergeTray sent this message, to wake a session whose watch fired. */
-export const isWakeMessage = (text: string) => text.startsWith("MergeTray: ");
+export const isWakeMessage = (text: string) =>
+  text.startsWith("MergeTray: something you were watching happened.\n\nEvents:\n");

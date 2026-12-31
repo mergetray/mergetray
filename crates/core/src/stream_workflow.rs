@@ -100,6 +100,11 @@ pub(crate) struct Tracking {
     /// The person's saved decision, if they've made one.
     pub decision: Option<StreamWorkflowStage>,
     pub pull: Option<PullRequestState>,
+    /// A person merged the stream into the main branch locally.
+    pub merged_locally: bool,
+    /// Without a GitHub remote, the code changed after the run's agent
+    /// review, so that work goes back through review, commit and merge.
+    pub reworked: bool,
 }
 
 use StreamWorkflowStage as Stage;
@@ -478,7 +483,9 @@ pub(crate) fn view(
             || pending(RuleId::LocalReviewAvailable)
             || pending(RuleId::LocalReReviewAvailable)
             || pending(RuleId::LocalCommentsOpen)
-            || pending(RuleId::PrReadyToCreate))
+            || pending(RuleId::PrReadyToCreate)
+            || pending(RuleId::LocalReadyToCommit)
+            || pending(RuleId::LocalReadyToMerge))
     {
         deliver_starts.reverse();
     }
@@ -548,6 +555,13 @@ fn deliver_stage(
         } else {
             Stage::PullRequest
         });
+    }
+    // Merged locally, its work is done, unless there's new work to merge
+    // (the probe reports no changes while the merge still covers them).
+    if crate::local_merge::merged_into(conn, id)?.is_some()
+        && !local_changes.is_some_and(|code| code.has_commits || code.dirty)
+    {
+        return Ok(Stage::Finished);
     }
     // A pull request moves a stream on from Findings; without one it stays.
     if instance.stage == Stage::Findings {
@@ -639,6 +653,8 @@ struct TrackingInputs {
     instance: StreamWorkflowInstance,
     head: Option<String>,
     active_pr_fix: bool,
+    /// The main branch a person merged the stream into locally.
+    merged_locally: Option<String>,
 }
 
 fn load_tracking_inputs(
@@ -669,6 +685,7 @@ fn load_tracking_inputs(
         && pr_ref.is_some_and(|pr| pr.state == PullRequestState::Open)
         && has_active_pr_fix_session_in_db(conn, stream_id)?;
     Ok(TrackingInputs {
+        merged_locally: crate::local_merge::merged_into(conn, stream_id)?,
         decision,
         pull,
         checked_out,
@@ -684,7 +701,9 @@ impl Core {
     /// (plus a local-change probe only when uncommitted/unpushed edits can
     /// affect the stage), without loading full `StreamDetail` history.
     pub(crate) fn workflow_tracking(&self, stream_id: StreamId) -> Result<Tracking, CoreError> {
-        let inputs = load_tracking_inputs(&*self.lock()?, stream_id)?;
+        let mut inputs = load_tracking_inputs(&*self.lock()?, stream_id)?;
+        inputs.merged_locally =
+            self.local_merge_still_current(stream_id, inputs.merged_locally.take())?;
         let pr = inputs.pull.as_ref().map(|pr| &pr.snapshot);
         let pull_state = pr.map(|pr| pr.state);
         let stage = match inputs.instance.template {
@@ -696,6 +715,8 @@ impl Core {
             detailed: Some(stage),
             decision: inputs.decision,
             pull: pull_state,
+            merged_locally: inputs.merged_locally.is_some(),
+            reworked: false,
         })
     }
 
@@ -729,6 +750,9 @@ impl Core {
             } else {
                 Stage::PullRequest
             });
+        }
+        if inputs.merged_locally.is_some() {
+            return Ok(Stage::Finished);
         }
         if matches!(inputs.instance.stage, Stage::Findings | Stage::Planning) {
             return Ok(inputs.instance.stage);

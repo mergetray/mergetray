@@ -127,19 +127,64 @@ pub(super) fn session_title(prompt: &str, task: Option<&AgentTask>) -> String {
         .map(|snapshot| snapshot.definition.name.trim())
         .filter(|name| !name.is_empty());
     let prompt = crate::voice::note::strip(prompt);
-    let line = step.unwrap_or_else(|| {
-        prompt
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-            .trim()
-    });
+    let typed = prompt
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or_else(String::new, stream_links_as_names);
+    let line = step.unwrap_or_else(|| typed.trim());
     if line.chars().count() <= MAX_TITLE_CHARS {
         return line.to_owned();
     }
     let mut title: String = line.chars().take(MAX_TITLE_CHARS - 1).collect();
     title.push('…');
     title
+}
+
+const STREAM_LINK: &str = "](mergetray://stream/";
+
+/// `line` with each stream picked in the composer, `[name](mergetray://stream/<id>)`,
+/// as its name.
+fn stream_links_as_names(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let (before, from_bracket) = rest.split_at(open);
+        out.push_str(before);
+        if let Some((name, length)) = stream_link(from_bracket) {
+            out.push_str(&name);
+            rest = from_bracket.get(length..).unwrap_or_default();
+        } else {
+            out.push('[');
+            rest = from_bracket.get(1..).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The name in a stream link at the start of `text`, which starts with `[`, and the
+/// link's length.
+fn stream_link(text: &str) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut chars = text.char_indices().skip(1);
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '\\' => name.push(chars.next()?.1),
+            '\n' | '[' => return None,
+            ']' => {
+                let after = text.get(index..)?;
+                let id = after.strip_prefix(STREAM_LINK)?;
+                let close = id.find(')')?;
+                let id = id.get(..close)?;
+                if id.is_empty() || id.contains(char::is_whitespace) {
+                    return None;
+                }
+                return Some((name, index + STREAM_LINK.len() + close + 1));
+            }
+            other => name.push(other),
+        }
+    }
+    None
 }
 
 impl Core {
@@ -164,8 +209,9 @@ impl Core {
         let marked = (spoken && supports_steer(session.provider))
             .then(|| self.sessions.set_spoken(session_id, true));
         if marked.is_some() {
-            // Taken: his quick reaction to it is said now, before his reply.
-            self.voices.admitted(id, session_id);
+            // Taken: whatever he's still saying stops, so his answer to this
+            // isn't kept waiting behind it.
+            self.voices.cancel(session_id);
         }
         let outcome = self.steer_turn(id, &session, turn_id, &text, &files);
         if let Some(was) = marked
@@ -342,6 +388,12 @@ impl Core {
             } else {
                 let next = store::next_queued_message(&conn, session_id)?
                     .ok_or_else(|| CoreError::invalid("No queued message is waiting."))?;
+                // A snooze can start after the runner chose this session.
+                if super::watches::holds_next_message(&conn, session_id, self.now())? {
+                    return Err(CoreError::invalid(
+                        "This wakeup waits until the snooze ends.",
+                    ));
+                }
                 // It can have been held since the runner chose this session.
                 if next.send_error.is_some() {
                     return Err(CoreError::invalid(
@@ -368,10 +420,12 @@ impl Core {
         // is still listening to him. Otherwise it goes as typed.
         let spoken = said && self.voices.is_listening(session_id);
         let text = if spoken {
-            crate::voice::note::wrap(&queued.text, None)
+            crate::voice::note::wrap(&queued.text)
         } else {
             queued.text.clone()
         };
+        // Sent once his turn has ended, so it never cuts off the end of what
+        // he's saying.
         let sent = self.send_follow_up_admitted(
             id,
             session_id,
@@ -384,6 +438,7 @@ impl Core {
                 purpose: TurnPurpose::Message,
                 spoken,
             },
+            false,
         );
         {
             let conn = self.lock()?;
@@ -942,7 +997,8 @@ impl Core {
         // Answering the latest result handles it. Read it before sending, so a
         // quick reply to the follow-up isn't taken as handled too.
         let answered = store::latest_finished_turn(&*self.lock()?, session_id)?;
-        let outcome = self.send_follow_up_admitted(id, session_id, text, files, options);
+        let outcome =
+            self.send_follow_up_admitted(id, session_id, text, files, options, options.spoken);
         if outcome.is_ok()
             && let Some(turn_id) = answered
             // The follow-up was sent; failing to record the review mustn't
@@ -978,6 +1034,8 @@ impl Core {
         Ok(())
     }
 
+    /// `cut_in`: a turn just spoken to him, so once it's taken whatever he's
+    /// still saying stops.
     fn send_follow_up_admitted(
         &self,
         id: ActionId,
@@ -985,6 +1043,7 @@ impl Core {
         text: &str,
         files: &[String],
         options: TurnOptions<'_>,
+        cut_in: bool,
     ) -> Result<ActionOutcome, CoreError> {
         let (text, files) = prompt_with_files(text, files)?;
         let session = store::require_session(&*self.lock()?, session_id)?;
@@ -998,9 +1057,10 @@ impl Core {
         // is running whose spoken mark this could change. A turn that fails to
         // start leaves the session typed again.
         let _was = self.sessions.set_spoken(session_id, options.spoken);
-        if options.spoken {
-            // Taken: his quick reaction to it is said now, before his reply.
-            self.voices.admitted(id, session_id);
+        if cut_in {
+            // Taken: whatever he's still saying stops, so his answer to this
+            // isn't kept waiting behind it.
+            self.voices.cancel(session_id);
         }
         let outcome = self.start_follow_up(id, &session, &text, &files, options);
         if outcome.is_err() {
@@ -2113,6 +2173,35 @@ mod tests {
             purpose,
             spoken: false,
         }
+    }
+
+    #[test]
+    fn a_title_names_a_picked_stream_rather_than_linking_it() {
+        let id = "0f8e6f8c-3c1e-4a49-9d4b-1c2f3e4d5a6b";
+        assert_eq!(
+            session_title(
+                &format!("[Fix login](mergetray://stream/{id}) what's left?\nMore"),
+                None
+            ),
+            "Fix login what's left?"
+        );
+        assert_eq!(
+            session_title(
+                &format!(
+                    "[Fix \\[auth\\]](mergetray://stream/{id}) [Docs](mergetray://stream/{id}) why?"
+                ),
+                None
+            ),
+            "Fix [auth] Docs why?"
+        );
+        // Other links, and text that only looks like one, stay as typed.
+        assert_eq!(
+            session_title(
+                "see [docs](https://example.com) and [x](mergetray://stream/",
+                None
+            ),
+            "see [docs](https://example.com) and [x](mergetray://stream/"
+        );
     }
 
     #[test]

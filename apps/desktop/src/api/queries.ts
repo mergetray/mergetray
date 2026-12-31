@@ -11,6 +11,7 @@ import {
   useQueryClient,
   type QueryClient,
   type Query,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   createContext,
@@ -31,6 +32,8 @@ import type { ApprovalId } from "../bindings/ApprovalId";
 import type { AttentionChange } from "../bindings/AttentionChange";
 import type { CodeScope } from "../bindings/CodeScope";
 import type { DeviceId } from "../bindings/DeviceId";
+import type { DingusSkinId } from "../bindings/DingusSkinId";
+import { assistantNameOf } from "../lib/dingus/assistantName";
 import type { MetricsGrain } from "../bindings/MetricsGrain";
 import type { PullRequestId } from "../bindings/PullRequestId";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
@@ -313,13 +316,19 @@ function cachedStreamDeviceId(item: unknown, streamId: StreamId): DeviceId | und
 }
 
 /** Resolves a stream's remote `DeviceId` (`undefined` for local) from cached queries. */
+/**
+ * A device recorded for a stream, or what it holds, is read through
+ * `remoteDeviceIdOf`: one recorded as this Mac's own id before the app knew
+ * that id still counts as local.
+ */
 export function resolveStreamDevice(
   client: QueryClient,
   streamId: StreamId,
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.streams.has(streamId)) return registry.streams.get(streamId);
+  if (registry.streams.has(streamId))
+    return remoteDeviceIdOf(registry.streams.get(streamId), registry.localDeviceId);
   const cached: unknown = client.getQueryData(queryKeys.streams);
   if (Array.isArray(cached)) {
     const items: readonly unknown[] = cached;
@@ -338,7 +347,8 @@ export function resolveSessionDevice(
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.sessions.has(sessionId)) return registry.sessions.get(sessionId);
+  if (registry.sessions.has(sessionId))
+    return remoteDeviceIdOf(registry.sessions.get(sessionId), registry.localDeviceId);
   return remoteDeviceIdOf(fallback, registry.localDeviceId);
 }
 
@@ -349,7 +359,8 @@ export function resolveTerminalDevice(
   fallback?: DeviceId,
 ): DeviceId | undefined {
   const registry = registryOf(client);
-  if (registry.terminals.has(terminalId)) return registry.terminals.get(terminalId);
+  if (registry.terminals.has(terminalId))
+    return remoteDeviceIdOf(registry.terminals.get(terminalId), registry.localDeviceId);
   return remoteDeviceIdOf(fallback, registry.localDeviceId);
 }
 
@@ -377,27 +388,29 @@ function resolveActionDevice(
   if ("terminalId" in action) return resolveTerminalDevice(client, action.terminalId, fallback);
   if ("approvalId" in action) {
     return registry.approvals.has(action.approvalId)
-      ? registry.approvals.get(action.approvalId)
+      ? remoteDeviceIdOf(registry.approvals.get(action.approvalId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("commentId" in action) {
     return registry.reviewComments.has(action.commentId)
-      ? registry.reviewComments.get(action.commentId)
+      ? remoteDeviceIdOf(registry.reviewComments.get(action.commentId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("pullRequestId" in action) {
     return registry.pullRequests.has(action.pullRequestId)
-      ? registry.pullRequests.get(action.pullRequestId)
+      ? remoteDeviceIdOf(registry.pullRequests.get(action.pullRequestId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("runId" in action) {
-    if (registry.streamRuns.has(action.runId)) return registry.streamRuns.get(action.runId);
-    if (registry.workflowRuns.has(action.runId)) return registry.workflowRuns.get(action.runId);
+    if (registry.streamRuns.has(action.runId))
+      return remoteDeviceIdOf(registry.streamRuns.get(action.runId), registry.localDeviceId);
+    if (registry.workflowRuns.has(action.runId))
+      return remoteDeviceIdOf(registry.workflowRuns.get(action.runId), registry.localDeviceId);
     return remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   if ("repositoryId" in action && action.repositoryId !== null) {
     return registry.repositories.has(action.repositoryId)
-      ? registry.repositories.get(action.repositoryId)
+      ? remoteDeviceIdOf(registry.repositories.get(action.repositoryId), registry.localDeviceId)
       : remoteDeviceIdOf(fallback, registry.localDeviceId);
   }
   return undefined;
@@ -504,6 +517,7 @@ export const queryKeys = {
   pullRequests: ["pull-requests"] as const,
   oracleStream: ["oracle-stream"] as const,
   dingusPrompt: ["dingus-prompt"] as const,
+  dingusSkins: ["dingus-skins"] as const,
   stream: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["stream", id] as const, deviceId),
   contextHistory: (id: StreamId, deviceId?: DeviceId) =>
     withDeviceKey(["context-history", id] as const, deviceId),
@@ -539,7 +553,40 @@ export const queryKeys = {
   triggers: ["triggers"] as const,
   deliveries: (id: TriggerId) => ["deliveries", id] as const,
   voiceStatus: ["voice-status"] as const,
+  notificationStatus: ["notification-status"] as const,
 };
+
+/** Whether macOS lets MergeTray notify. Rechecked on focus, so it updates after System Settings. */
+export const useNotificationStatus = () =>
+  useQuery({
+    queryKey: queryKeys.notificationStatus,
+    queryFn: () => backend.notificationStatus(),
+    refetchOnWindowFocus: "always",
+  });
+
+export function useRequestNotificationPermission() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => backend.requestNotificationPermission(),
+    onSuccess: (status) => {
+      client.setQueryData(queryKeys.notificationStatus, status);
+    },
+  });
+}
+
+export function useSendTestNotification() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => backend.sendTestNotification(),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: queryKeys.notificationStatus });
+    },
+  });
+}
+
+export function useOpenNotificationSettings() {
+  return useMutation({ mutationFn: () => backend.openNotificationSettings() });
+}
 
 /** Whether Dingus's voice is set up: a key saved, and his voice. Never the key itself. */
 export function useVoiceStatus(enabled = true) {
@@ -880,6 +927,43 @@ export function useDingusPrompt() {
     refetchOnWindowFocus: "always",
   });
 }
+
+export function useDingusSkins() {
+  return useQuery({ queryKey: queryKeys.dingusSkins, queryFn: () => backend.dingusSkins() });
+}
+
+/** The skin Dingus wears, or null for the wizard. */
+export function useActiveDingusSkin() {
+  const { data } = useDingusSkins();
+  return data?.skins.find((skin) => skin.id === data.active) ?? null;
+}
+
+/**
+ * What the assistant is called: the skin in use's name, or Dingus in the wizard.
+ * Every place the interface names the assistant takes it from here, so choosing
+ * or renaming a skin renames it everywhere.
+ */
+export function useAssistantName() {
+  return assistantNameOf(useActiveDingusSkin());
+}
+
+/** Has the default agent write or revise a skin. Nothing is saved. */
+export function useGenerateDingusSkin() {
+  return useMutation({
+    mutationFn: ({
+      description,
+      previous,
+      feedback,
+    }: {
+      description: string;
+      previous: string | null;
+      feedback: string | null;
+    }) => backend.generateDingusSkin(description, previous, feedback),
+  });
+}
+
+export const saveDingusSkinFile = (skinId: DingusSkinId) => backend.saveDingusSkinFile(skinId);
+export const pickDingusSkinFile = () => backend.pickDingusSkinFile();
 
 export function useOracleStream() {
   return useQuery({
@@ -1842,7 +1926,13 @@ export function dispatchOptions(
               : undefined,
           ),
     }),
-    onSuccess: (outcome) => {
+    onSuccess: (outcome, action) => {
+      if (
+        (outcome.type === "pull_request_recorded" || outcome.type === "pull_request_updated") &&
+        !READS_PULL_REQUEST.has(action.type)
+      ) {
+        followUpPullRequest(outcome.pullRequest.streamId);
+      }
       if (outcome.type === "device_renamed") {
         client.setQueryData(queryKeys.deviceIdentity, outcome.device);
       } else if (outcome.type === "pairing_code_created") {
@@ -2032,6 +2122,44 @@ export function useSnoozeWakeups(streams: readonly StreamSummary[] | undefined) 
 const stateRefreshes = new WeakMap<Query, () => void>();
 /** How long state changes gather before a query refreshes. */
 const STATE_REFRESH_MS = 1000;
+/**
+ * Just after an action on a pull request, the core follows it up on GitHub
+ * every few seconds (`pulls/schedule.rs` `FOLLOW_UP_WINDOW`). Show what that
+ * finds without the usual gathering delay.
+ */
+const FOLLOW_UP_REFRESH_MS = 100;
+const FOLLOW_UP_WINDOW_MS = 20_000;
+/**
+ * Actions that read a pull request already on GitHub. Like the core's
+ * `follows_up` (`service.rs`), they leave nothing there to settle.
+ */
+const READS_PULL_REQUEST = new Set<Action["type"]>([
+  "attach_pull_request",
+  "link_pull_request",
+  "track_pull_request",
+  "refresh_pull_request",
+]);
+/** When each stream's pull request follow-up ends. */
+const followingUp = new Map<StreamId, number>();
+function followUpPullRequest(streamId: StreamId) {
+  followingUp.set(streamId, Date.now() + FOLLOW_UP_WINDOW_MS);
+}
+/**
+ * Whether `queryKey` shows a pull request being followed up: the stream list
+ * and pull requests (sidebar) while any is, and that stream's own detail
+ * (header). Everything else keeps gathering changes as usual, so an agent
+ * working elsewhere doesn't refetch the whole app every 100ms.
+ */
+function showsFollowUp(queryKey: QueryKey): boolean {
+  const now = Date.now();
+  for (const [streamId, until] of followingUp) {
+    if (until <= now) followingUp.delete(streamId);
+  }
+  if (followingUp.size === 0) return false;
+  const [root, id] = queryKey;
+  if (root === queryKeys.streams[0] || root === queryKeys.pullRequests[0]) return true;
+  return root === queryKeys.stream("")[0] && typeof id === "string" && followingUp.has(id);
+}
 /** Worktree inspections run git, so a working agent refreshes them less often. */
 const ENVIRONMENT_REFRESH_MS = 10_000;
 /** Queries that don't need 1s refetching on every background state-changed event. */
@@ -2067,27 +2195,42 @@ export function requestStateRefresh(client: QueryClient) {
     let request = stateRefreshes.get(query);
     if (request === undefined) {
       // The website's demo shows code comments as they're written.
-      const delay =
+      const slow =
         !WEBSITE_DEMO &&
-        [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]))
-          ? ENVIRONMENT_REFRESH_MS
-          : STATE_REFRESH_MS;
+        [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]));
       let dirty = false;
-      let scheduled = false;
+      let refreshing = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let dueAt = Infinity;
+      const run = () => {
+        timer = undefined;
+        dueAt = Infinity;
+        dirty = false;
+        refreshing = true;
+        // Let in-flight fetches settle, then deliver changes received during them.
+        void client
+          .invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false })
+          .finally(() => {
+            refreshing = false;
+            if (dirty) refresh();
+          });
+      };
       const refresh = () => {
         dirty = true;
-        if (scheduled) return;
-        scheduled = true;
-        setTimeout(() => {
-          dirty = false;
-          // Let in-flight fetches settle, then deliver changes received during them.
-          void client
-            .invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false })
-            .finally(() => {
-              scheduled = false;
-              if (dirty) refresh();
-            });
-        }, delay);
+        if (refreshing) return;
+        const delay = slow
+          ? ENVIRONMENT_REFRESH_MS
+          : showsFollowUp(query.queryKey)
+            ? FOLLOW_UP_REFRESH_MS
+            : STATE_REFRESH_MS;
+        const due = Date.now() + delay;
+        // A follow-up that started since brings a waiting refresh forward.
+        if (timer !== undefined) {
+          if (due >= dueAt) return;
+          clearTimeout(timer);
+        }
+        dueAt = due;
+        timer = setTimeout(run, delay);
       };
       request = refresh;
       stateRefreshes.set(query, request);

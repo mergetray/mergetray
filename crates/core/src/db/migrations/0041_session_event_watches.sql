@@ -2,7 +2,7 @@
 -- new one replaces it, and it fires once. `cursor` is the event sequence it
 -- looks after, `message_id` the queued message that woke the session, and
 -- `wakeups` how many it has had since a person last sent it a message.
-CREATE TABLE session_event_watches (
+CREATE TABLE IF NOT EXISTS session_event_watches (
     session_id  TEXT PRIMARY KEY NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
     filter_json TEXT NOT NULL,
     cursor      INTEGER NOT NULL,

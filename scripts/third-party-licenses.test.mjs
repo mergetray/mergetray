@@ -87,11 +87,10 @@ test("tauri.conf.json bundles LICENSE, NOTICE, and THIRD-PARTY-LICENSES.txt as a
       "utf8",
     ),
   );
-  assert.deepEqual(config.bundle.resources, {
-    "../../../LICENSE": "LICENSE",
-    "../../../NOTICE": "NOTICE",
-    "../../../THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt",
-  });
+  const { resources } = config.bundle;
+  assert.equal(resources["../../../LICENSE"], "LICENSE");
+  assert.equal(resources["../../../NOTICE"], "NOTICE");
+  assert.equal(resources["../../../THIRD-PARTY-LICENSES.txt"], "THIRD-PARTY-LICENSES.txt");
 
   const notices = await readFile(
     new URL("../THIRD-PARTY-LICENSES.txt", import.meta.url),

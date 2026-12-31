@@ -10,7 +10,7 @@
  * math, as TeX). Everything here is plain string work, so it runs without a
  * DOM.
  */
-import { EMOJI } from "./emoji";
+import { emojiFor } from "./emoji";
 
 export type BlockType =
   | "p"
@@ -450,8 +450,8 @@ export function markdownToHtmlInline(s: string): string {
         continue;
       }
     }
-    if ((m = /^:([a-z0-9_+-]+):/.exec(rest)) && EMOJI[m[1] ?? ""] !== undefined) {
-      out += EMOJI[m[1] ?? ""] ?? "";
+    if ((m = /^:([a-z0-9_+-]+):/.exec(rest)) && emojiFor(m[1] ?? "") !== undefined) {
+      out += emojiFor(m[1] ?? "") ?? "";
       i += m[0].length;
       continue;
     }
@@ -519,7 +519,7 @@ function escapeText(text: string): string {
     .replace(/==/g, "\\=\\=")
     .replace(/<(?=br>|u>|\/u>|!--|https?:|mailto:)/gi, "\\<")
     .replace(/:([a-z0-9_+-]+):/g, (whole, name: string) =>
-      EMOJI[name] === undefined ? whole : `\\${whole}`,
+      emojiFor(name) === undefined ? whole : `\\${whole}`,
     );
   if (/(^|[^\p{L}\p{N}_])_[^_\s][^_]*_(?![\p{L}\p{N}_])/u.test(out)) out = out.replace(/_/g, "\\_");
   if (/\$[^\s$](?:[^$]*[^\s\\$])?\$(?!\d)/.test(out)) out = out.replace(/\$/g, "\\$");

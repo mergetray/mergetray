@@ -440,6 +440,18 @@ fn a_snooze_holds_the_wakeup_until_it_ends() {
             )
             .unwrap();
     snooze(60_000);
+    // The runner may have selected the session just before the snooze.
+    assert!(
+        w.h.core
+            .dispatch(
+                Actor::Automation,
+                Action::SendQueuedMessage {
+                    session_id: w.coordinator,
+                    message_id: None,
+                }
+            )
+            .is_err()
+    );
     let _pass = w.h.core.run_workflows();
     assert_eq!(w.wakeups().len(), 1);
     w.h.clock.advance_millis(60_001);

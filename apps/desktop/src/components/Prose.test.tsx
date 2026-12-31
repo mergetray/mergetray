@@ -6,6 +6,22 @@ import { StreamDeviceProvider } from "../api/queries";
 import { ImageSession, parseSessionFileLink, Prose } from "./Prose";
 
 describe("Prose", () => {
+  it("shows a stream named in a message as a chip, not a file link", () => {
+    const id = "0f8e6f8c-3c1e-4a49-9d4b-1c2f3e4d5a6b";
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ImageSession value="session-1">
+          <Prose text={`[Fix login](mergetray://stream/${id}) what's left?`} />
+        </ImageSession>
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('class="prose-stream"');
+    expect(html).toContain(">Fix login</span>");
+    expect(html).not.toContain("<button");
+    expect(html).not.toContain("Show in Finder");
+  });
+
   it("offers an external image as a link without embedding it", () => {
     const url = "https://example.test/screenshot.png";
     const html = renderToStaticMarkup(

@@ -46,7 +46,7 @@ it("configures Dingus in his own tab, with no switch to turn him on", async () =
   }
 });
 
-it("lists only his voice as an early Dingus feature", async () => {
+it("has no Alpha switch for Dingus or his voice", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const host = document.createElement("div");
@@ -72,15 +72,15 @@ it("lists only his voice as an early Dingus feature", async () => {
       expect(host.querySelector('section[aria-labelledby="alpha-heading"]')).not.toBeNull();
     });
     const alpha = host.querySelector('section[aria-labelledby="alpha-heading"]');
-    // Only his voice is early; Dingus himself has no switch.
+    // Dingus and his voice are always on.
     const switches = Array.from(
       alpha?.querySelectorAll("label") ?? [],
       (label) => label.textContent,
     );
-    expect(switches.filter((text) => text.includes("Dingus") && !text.includes("Voice"))).toEqual(
+    expect(switches.filter((text) => text.includes("Dingus") || text.includes("Voice"))).toEqual(
       [],
     );
-    expect(alpha?.textContent).toContain("Voice for Dingus");
+    expect(alpha?.textContent).not.toContain("Voice for Dingus");
   } finally {
     act(() => {
       root.unmount();

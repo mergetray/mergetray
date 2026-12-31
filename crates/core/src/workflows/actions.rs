@@ -316,10 +316,7 @@ fn check_handoff_workflow(
 
 /// Checks that each output a task node exposes is a required field of its
 /// result schema, so the value is there whenever the task succeeds.
-pub(super) fn check_outputs(
-    outputs: &[String],
-    schema: Option<&serde_json::Value>,
-) -> Result<(), CoreError> {
+fn check_outputs(outputs: &[String], schema: Option<&serde_json::Value>) -> Result<(), CoreError> {
     for output in outputs {
         if !schema
             .and_then(|schema| schema.get("required"))
@@ -330,6 +327,71 @@ pub(super) fn check_outputs(
                 "Output {output} is not guaranteed by this task's result schema."
             )));
         }
+    }
+    Ok(())
+}
+
+pub(super) struct AgentSettings<'a> {
+    pub(super) label: Option<&'a str>,
+    pub(super) provider: Option<crate::sessions::SessionProvider>,
+    pub(super) model: Option<&'a str>,
+    pub(super) effort: Option<&'a str>,
+    pub(super) approval_level: Option<crate::sessions::ApprovalLevel>,
+    pub(super) execution_policy: &'a crate::sessions::ExecutionPolicy,
+    pub(super) result_schema: Option<&'a str>,
+    pub(super) fallback_schema: Option<&'a serde_json::Value>,
+    pub(super) outputs: &'a [String],
+    pub(super) check_schema_and_outputs: bool,
+    pub(super) continues_session: bool,
+}
+
+/// Validates agent, policy, approval, result schema, and outputs for both
+/// workflow agent steps and shared nodes against the configured default agent.
+pub(super) fn check_agent_settings(
+    settings: &AgentSettings<'_>,
+    default_agent: crate::sessions::SessionProvider,
+) -> Result<(), CoreError> {
+    // A model, effort, or approval level belongs to one agent, and the default
+    // agent can change.
+    if settings.provider.is_none()
+        && (settings.model.is_some()
+            || settings.effort.is_some()
+            || settings.approval_level.is_some())
+    {
+        return Err(CoreError::invalid(match settings.label {
+            Some(label) => format!(
+                "Choose an agent for \u{201c}{label}\u{201d} before choosing its model, effort, or approval level."
+            ),
+            None => {
+                "Choose an agent before choosing its model, effort, or approval level.".to_owned()
+            }
+        }));
+    }
+    let provider = settings.provider.unwrap_or(default_agent);
+    crate::sessions::policy::validate(settings.execution_policy, provider)?;
+    crate::sessions::approval_level::validate(
+        settings.approval_level,
+        provider,
+        settings.execution_policy,
+    )?;
+    if settings.check_schema_and_outputs {
+        let parsed = settings
+            .result_schema
+            .map(|text| {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .map_err(|error| CoreError::invalid(format!("Invalid result schema: {error}")))
+            })
+            .transpose()?;
+        let schema = parsed.as_ref().or(settings.fallback_schema);
+        if settings.continues_session && schema.is_some() {
+            return Err(CoreError::invalid(
+                "Structured results need a fresh session.",
+            ));
+        }
+        if let Some(schema) = schema {
+            crate::sessions::results::validate_schema(schema)?;
+        }
+        check_outputs(settings.outputs, schema)?;
     }
     Ok(())
 }
@@ -355,39 +417,25 @@ fn check_agent_task_reference(
     else {
         return Ok(());
     };
-    // A model, effort, or approval level belongs to one agent, and the default
-    // agent can change. Continuations too: a person-started step reuses or
-    // starts a session of the default agent.
-    if provider.is_none() && (model.is_some() || effort.is_some() || approval_level.is_some()) {
-        return Err(CoreError::invalid(format!(
-            "Choose an agent for \u{201c}{}\u{201d} before choosing its model, effort, or approval level.",
-            node.label
-        )));
-    }
     let selected = tasks
         .iter()
         .find(|task| Some(task.id) == *task_definition_id);
-    let policy = selected.map_or(execution_policy, |task| &task.execution_policy);
-    let provider = provider.unwrap_or(default_agent);
-    crate::sessions::policy::validate(policy, provider)?;
-    crate::sessions::approval_level::validate(*approval_level, provider, policy)?;
-    let schema: Option<serde_json::Value> = result_schema
-        .as_deref()
-        .map(|text| {
-            serde_json::from_str(text)
-                .map_err(|error| CoreError::invalid(format!("Invalid result schema: {error}")))
-        })
-        .transpose()?
-        .or_else(|| selected.and_then(|task| task.result_schema.clone()));
-    if (*continue_session == Some(true) || session_from.is_some()) && schema.is_some() {
-        return Err(CoreError::invalid(
-            "Structured results need a fresh session.",
-        ));
-    }
-    if let Some(schema) = &schema {
-        crate::sessions::results::validate_schema(schema)?;
-    }
-    check_outputs(outputs, schema.as_ref())
+    check_agent_settings(
+        &AgentSettings {
+            label: Some(&node.label),
+            provider: *provider,
+            model: model.as_deref(),
+            effort: effort.as_deref(),
+            approval_level: *approval_level,
+            execution_policy: selected.map_or(execution_policy, |task| &task.execution_policy),
+            result_schema: result_schema.as_deref(),
+            fallback_schema: selected.and_then(|task| task.result_schema.as_ref()),
+            outputs,
+            check_schema_and_outputs: true,
+            continues_session: *continue_session == Some(true) || session_from.is_some(),
+        },
+        default_agent,
+    )
 }
 
 /// Checks what a definition points at against what exists now. A draft can

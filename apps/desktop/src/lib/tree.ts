@@ -36,6 +36,22 @@ const CROSS_REPOSITORY_KEY = "cross-repository";
 
 const emptyRollup = (): Rollup => ({ descendants: 0, active: 0, snoozed: 0, done: 0 });
 
+/** Most recently pinned first, tie-breaking by recent activity and id. */
+function comparePinned(a: StreamSummary, b: StreamSummary): number {
+  const pinnedA = a.stream.pinnedAt;
+  const pinnedB = b.stream.pinnedAt;
+  if (pinnedA !== null && pinnedB !== null) {
+    return (
+      pinnedB - pinnedA ||
+      b.lastActivityAt - a.lastActivityAt ||
+      a.stream.id.localeCompare(b.stream.id)
+    );
+  }
+  if (pinnedA !== null) return -1;
+  if (pinnedB !== null) return 1;
+  return 0;
+}
+
 /** Open descendants in archive order, including those hidden from the sidebar. */
 export function openDescendantsDeepestFirst(
   streams: readonly StreamSummary[],
@@ -87,7 +103,7 @@ export function buildForest(
     seen.add(summary.stream.id);
     const kids = (childrenOf.get(summary.stream.id) ?? [])
       .slice()
-      .sort((a, b) => a.stream.createdAt - b.stream.createdAt)
+      .sort((a, b) => comparePinned(a, b) || a.stream.createdAt - b.stream.createdAt)
       .map((child) => build(child, seen))
       .filter((node): node is StreamNode => node !== null);
 
@@ -108,7 +124,10 @@ export function buildForest(
     .map((root) => build(root, seen))
     .filter((node): node is StreamNode => node !== null)
     .filter((node) => options.includeInactive || isVisible(node))
-    .sort((a, b) => b.summary.lastActivityAt - a.summary.lastActivityAt);
+    .sort(
+      (a, b) =>
+        comparePinned(a.summary, b.summary) || b.summary.lastActivityAt - a.summary.lastActivityAt,
+    );
 
   const repositoryById = new Map(repositories.map((view) => [view.repository.id, view]));
   const groups = new Map<string, StreamGroup>();
@@ -161,8 +180,9 @@ export interface AttentionPlacement {
 }
 
 /** Own activity apart from read acknowledgments; placement never changes these facts. */
-export function attentionActivity({ status, lastActivityAt }: StreamSummary): string {
+export function attentionActivity({ stream, status, lastActivityAt }: StreamSummary): string {
   return JSON.stringify([
+    stream.pinnedAt !== null,
     status.lifecycle,
     status.snooze,
     status.execution,
@@ -401,6 +421,44 @@ export function withTrains(
   });
 }
 
+/** Open, unsnoozed pinned streams, anchored at the top of Attention. */
+export function buildPinnedGroup(streams: readonly StreamSummary[]): StreamGroup {
+  return {
+    key: "attention-pinned",
+    label: "Pinned",
+    repository: null,
+    roots: streams
+      .filter(
+        (s) =>
+          s.stream.pinnedAt !== null &&
+          s.status.lifecycle.state === "open" &&
+          s.status.snooze.effective === null,
+      )
+      .sort(comparePinned)
+      .map((summary) => ({ summary, children: [], rollup: emptyRollup() })),
+  };
+}
+
+/** Attention sidebar groups: Pinned at top, then inbox groups, Team, and Snoozed,
+ *  without duplicating pinned streams in the groups below. */
+export function buildSidebarAttentionGroups(
+  streams: readonly StreamSummary[],
+  placed: readonly StreamGroup[],
+): StreamGroup[] {
+  const pinned = buildPinnedGroup(streams);
+  const pinnedIds = new Set(pinned.roots.map((node) => node.summary.stream.id));
+  const withoutPinned = (group: StreamGroup): StreamGroup => ({
+    ...group,
+    roots: group.roots.filter((node) => !pinnedIds.has(node.summary.stream.id)),
+  });
+  return withStreams([
+    pinned,
+    ...placed.map(withoutPinned),
+    withoutPinned(buildTeamGroup(streams)),
+    buildSnoozedGroup(streams),
+  ]);
+}
+
 /** Reference streams, separate from the Inbox and its badges. */
 export function buildTeamGroup(streams: readonly StreamSummary[]): StreamGroup {
   return {
@@ -496,9 +554,14 @@ export function toggleStageState(stage: Parameters<typeof stageClosure>[0]): {
   }
 }
 
+/** Your active Attention groups (Pinned and inbox groups, excluding Team and Snoozed). */
+export function activeAttentionGroups(groups: readonly StreamGroup[]): StreamGroup[] {
+  return groups.filter((group) => !REFERENCE_GROUPS.has(group.key));
+}
+
 /** Whether any of your Attention groups (not Team or Snoozed) lists a stream. */
 export function needsAttention(groups: readonly StreamGroup[]): boolean {
-  return groups.some((group) => !REFERENCE_GROUPS.has(group.key) && group.roots.length > 0);
+  return activeAttentionGroups(groups).some((group) => group.roots.length > 0);
 }
 
 /** Only the groups that list a stream, so a stage hides empty Attention groups. */

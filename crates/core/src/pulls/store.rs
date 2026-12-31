@@ -6,6 +6,7 @@ use super::PullRequest;
 use crate::domain::RepoRef;
 use crate::error::CoreError;
 use crate::ids::{PullRequestId, StreamId};
+use crate::time::Timestamp;
 
 const COLUMNS: &str = "id, stream_id, repo_owner, repo_name, snapshot_json, fetched_at, created_at";
 
@@ -300,6 +301,52 @@ fn remember_engagement(conn: &Connection, pull: &PullRequest) -> Result<(), Core
         )?;
     }
     Ok(())
+}
+
+/// How many of a base branch's latest pull requests show whether it runs checks.
+const CHECKS_HISTORY_PULLS: u32 = 5;
+/// How far back those pull requests count: older ones may predate the
+/// repository's current CI.
+const CHECKS_HISTORY_MILLIS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Whether GitHub has reported checks on one of the latest pull requests in
+/// `repo` into `base_branch`, other than #`except`, seen within the last 30
+/// days, so a new one there should get them too. Older pull requests, and
+/// ones into other branches, may run under different CI or none.
+pub(crate) fn base_branch_runs_checks(
+    conn: &Connection,
+    repo: &RepoRef,
+    base_branch: &str,
+    except: u32,
+    now: Timestamp,
+) -> Result<bool, CoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM (
+                     SELECT snapshot_json FROM pull_requests
+                     WHERE lower(repo_owner) = lower(?1) AND lower(repo_name) = lower(?2)
+                       AND number != ?3
+                       AND json_extract(snapshot_json, '$.baseBranch') = ?4
+                       AND fetched_at >= ?5
+                     ORDER BY fetched_at DESC
+                     LIMIT ?6
+                 )
+                 WHERE json_extract(snapshot_json, '$.checks.state') != 'none'
+                    OR json_array_length(snapshot_json, '$.checks.runs') > 0
+             )",
+        )?
+        .query_row(
+            params![
+                repo.owner,
+                repo.name,
+                except,
+                base_branch,
+                now.plus_millis(-CHECKS_HISTORY_MILLIS),
+                CHECKS_HISTORY_PULLS,
+            ],
+            |row| row.get(0),
+        )?)
 }
 
 #[cfg(test)]

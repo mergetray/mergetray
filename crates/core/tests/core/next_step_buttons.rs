@@ -341,3 +341,101 @@ fn waiting_adds_no_button() {
             .any(|action| matches!(action.source, StreamActionSource::NextStep { .. }))
     );
 }
+
+/// #296: fixes pushed and threads resolved, the reviewer's verdict still
+/// stands. Waiting on them, the header leads with asking them to look again.
+#[test]
+fn waiting_on_a_re_review_leads_with_asking_for_it() {
+    let h = harness();
+    let (stream, number, _fixture) = pull_request(&h, "step-re-review");
+    let requested = |pr: &mut PullRequestSnapshot, by: &str| {
+        pr.review_decision = Some(ReviewDecision::ChangesRequested);
+        pr.changes_requested_by = vec![by.to_owned()];
+        pr.changes_requested_on = vec!["0000000000000000000000000000000000000000".to_owned()];
+        pr.changes_requested_at = vec!["2026-09-01T10:00:00Z".to_owned()];
+        pr.bot_reviewers = vec!["coderabbitai".to_owned()];
+    };
+    h.github
+        .update_pull_request(number, |pr| requested(pr, "coderabbitai"));
+    refresh(&h, stream);
+    for name in ["Manual", "Semi-automatic", "Teammate PR"] {
+        attach(&h, stream, name);
+        let detail = h.detail(stream);
+        let readiness = &detail.summary.readiness;
+        assert_eq!(readiness.rule, RuleId::PrAwaitingReReview, "{name}");
+        assert_eq!(readiness.category, ReadinessCategory::Waiting);
+        let actions = &detail.attached_workflow.actions;
+        let first = actions.first().unwrap();
+        assert_eq!(
+            first.label, "Ask coderabbitai to re-review",
+            "{name}: {actions:#?}"
+        );
+        assert!(first.primary, "{name}");
+        assert_eq!(actions.iter().filter(|action| action.primary).count(), 1);
+    }
+    let CallToAction::RunAction { action, .. } =
+        h.detail(stream).attached_workflow.actions[0].action.clone()
+    else {
+        panic!("expected an action");
+    };
+    let _asked = h.dispatch(*action).unwrap();
+    assert_eq!(
+        *h.github.pull_comments.lock().unwrap(),
+        [(number, "@coderabbitai review".to_owned())]
+    );
+    // Once GitHub shows the ask, it isn't offered again: each comment would
+    // start another review run.
+    h.github.update_pull_request(number, |pr| {
+        pr.timeline = vec![mergetray_core::pulls::PullRequestTimelineItem {
+            kind: TimelineKind::Comment,
+            occurred_at: "2026-09-01T11:00:00Z".to_owned(),
+            body: "@coderabbitai review".to_owned(),
+            ..Default::default()
+        }];
+    });
+    refresh(&h, stream);
+    let detail = h.detail(stream);
+    assert_eq!(detail.summary.readiness.rule, RuleId::PrAwaitingReReview);
+    let actions = &detail.attached_workflow.actions;
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.label == "Ask coderabbitai to re-review"),
+        "{actions:#?}"
+    );
+    assert!(!actions.iter().any(|action| action.primary), "{actions:#?}");
+
+    // A person is asked through GitHub's re-request.
+    h.github
+        .update_pull_request(number, |pr| requested(pr, "mona"));
+    refresh(&h, stream);
+    let detail = h.detail(stream);
+    let first = detail.attached_workflow.actions.first().unwrap().clone();
+    assert_eq!(first.label, "Request re-review");
+    assert!(first.primary);
+    let CallToAction::RunAction { action, .. } = first.action else {
+        panic!("expected an action");
+    };
+    let _asked = h.dispatch(*action).unwrap();
+    assert!(
+        h.github
+            .review_requests
+            .lock()
+            .unwrap()
+            .contains(&(number, vec!["mona".to_owned()]))
+    );
+    // GitHub lists mona as requested now, so that's not offered again.
+    h.github.update_pull_request(number, |pr| {
+        pr.review_requested_from = vec!["mona".to_owned()];
+    });
+    refresh(&h, stream);
+    let detail = h.detail(stream);
+    let actions = &detail.attached_workflow.actions;
+    assert!(
+        !actions
+            .iter()
+            .any(|action| action.label == "Request re-review"),
+        "{actions:#?}"
+    );
+    assert!(!actions.iter().any(|action| action.primary), "{actions:#?}");
+}

@@ -91,13 +91,18 @@ impl Core {
             .transpose()
             .inspect_err(|_| self.revoke_control_session(session.id))?;
         let launch_options = claude_launch_options(session, sandbox.is_some());
-        let args = claude::arguments(
+        let mut args = claude::arguments(
             &launch_options,
             launch,
             brief.as_deref(),
             mcp.as_deref(),
             trusted,
         );
+        if session.execution_policy != super::ExecutionPolicy::WorktreeOnly
+            && let Some(settings) = self.agent_path.claude_settings()
+        {
+            args.extend(["--settings".to_owned(), settings.to_string()]);
+        }
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
         let runtime = Arc::clone(&self.sessions);
         let (usage_ready, ready) = std::sync::mpsc::sync_channel(1);
@@ -128,11 +133,7 @@ impl Core {
             }
             runtime.on_claude(process, incoming, &normalizer, sandbox.as_deref());
         });
-        let mut env = crate::tools::env::child_env(
-            &self.deps.tools.path_env,
-            session.stream_id,
-            &environment.branch,
-        );
+        let mut env = self.agent_path.child_env(session, environment);
         env.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1".to_owned()));
         let spawned = ClaudeProcess::spawn(
             &Spawn {

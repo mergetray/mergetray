@@ -12,7 +12,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { onCodeFileRequest, takeCodeFile } from "../lib/codeFocus";
-import { allComments, postLabel, waitingToPost } from "../lib/reviewReplies";
+import { allComments } from "../lib/reviewReplies";
 
 import { apiErrorOf } from "../api";
 import {
@@ -55,6 +55,9 @@ import type { TypedRow } from "../lib/typedDiff";
 import { useCardMotion, useHandEdits, useTypedRows } from "./useHandEdits";
 import { useFindingNavigation, type FindingTarget } from "./useFindingNavigation";
 import { CommitDialog } from "./CommitDialog";
+import { UpdatePullRequestDialog } from "./UpdatePullRequestDialog";
+import type { NextStep } from "../bindings/NextStep";
+import type { Action } from "../bindings/Action";
 
 import {
   CommentStream,
@@ -67,6 +70,31 @@ import {
 import type { CodeComment } from "../bindings/CodeComment";
 import { ExplodedModule } from "./ExplodedModule";
 import { windowOf } from "../lib/realms";
+
+/**
+ * The Code tab's solid button: readiness's lead step, when it's one this tab
+ * does (posting review replies, or updating the pull request, which posts them
+ * after the push). Any other step has no button here.
+ */
+function branchStep(detail: StreamDetail):
+  | {
+      kind: "post";
+      name: string;
+      action: Extract<Action, { type: "sync_review_comments_to_github" }>;
+      unavailable: string | null;
+    }
+  | { kind: "update"; unavailable: string | null }
+  | null {
+  const { readiness } = detail.summary;
+  if (readiness.fromStream !== null) return null;
+  const lead: NextStep | undefined = readiness.actions[0];
+  if (!lead?.primary) return null;
+  const { action, unavailable } = lead;
+  if (action.kind === "update_pull_request") return { kind: "update", unavailable };
+  if (action.kind === "run_action" && action.action.type === "sync_review_comments_to_github")
+    return { kind: "post", name: action.name, action: action.action, unavailable };
+  return null;
+}
 
 /** Commits shown before folding the older ones away. */
 const HISTORY_SHOWN = 6;
@@ -134,6 +162,7 @@ export function StreamCodeTab({
     setFoldRequest({ paths, open });
   };
   const [committing, setCommitting] = useState<boolean | null>(null);
+  const [updatingPr, setUpdatingPr] = useState(false);
   const staging = useDispatch();
   const stageFiles = staging.mutate;
   const move = useCallback(
@@ -159,25 +188,32 @@ export function StreamCodeTab({
       // Picking the lens shows any error; reading ahead stays quiet.
       .catch(() => undefined);
   };
-  // A file asked for from elsewhere (a session's files): open its card and
-  // glide to it once it's here. Those files are the branch's, so the
-  // request shows the branch lens.
+  // A file asked for from elsewhere (a session's files, a Source link): open
+  // its card and glide to it once it's drawn. Those files are the branch's,
+  // so the request shows the branch lens. The card is looked up in this
+  // tab's own page, which is another window's when Code is undocked.
   const loaded = code.data?.files;
   const [focusRequest, setFocusRequest] = useState(0);
   useEffect(
     () =>
-      onCodeFileRequest(() => {
+      onCodeFileRequest((asked) => {
+        if (asked !== streamId) return;
         setScope({ type: "branch" });
         setFocusRequest((count) => count + 1);
       }),
-    [],
+    [streamId],
   );
   useEffect(() => {
-    if (loaded === undefined) return;
-    const path = takeCodeFile((wanted) => loaded.some((file) => file.path === wanted));
+    const container = codeRoot.current;
+    if (loaded === undefined || container === null) return;
+    const path = takeCodeFile(
+      streamId,
+      (wanted) =>
+        loaded.some((file) => file.path === wanted) && fileCard(container, wanted) !== null,
+    );
     if (path === null) return;
-    glideToFile(path);
-  }, [loaded, focusRequest]);
+    glideToFile(container, path);
+  }, [loaded, focusRequest, streamId, codeRoot]);
   if (code.isPending)
     return (
       <div className="stream-code">
@@ -236,7 +272,7 @@ export function StreamCodeTab({
   const deletions = files.reduce((n, file) => n + file.deletions, 0);
   const included = files.filter((file) => !data.excludedPaths.includes(file.path));
   const comments = allComments(data);
-  const repliesToPost = waitingToPost(comments);
+  const step = branchStep(detail);
   const hasLocalComments =
     data.reviews.some((review) => review.commentsClearedAt === null) ||
     comments.some((c) => c.github === null);
@@ -320,24 +356,33 @@ export function StreamCodeTab({
                     </Button>
                   </>
                 )}
-                {repliesToPost.length > 0 && (
+                {step?.kind === "post" && (
                   <Button
                     size="compact"
                     variant="solid"
                     loading={syncGithub.isPending}
-                    disabled={syncGithub.isPending || code.isPlaceholderData}
+                    disabled={
+                      syncGithub.isPending || code.isPlaceholderData || step.unavailable !== null
+                    }
+                    {...(step.unavailable === null ? {} : { title: step.unavailable })}
                     onClick={() => {
-                      syncGithub.mutate(
-                        {
-                          type: "sync_review_comments_to_github",
-                          streamId,
-                          commentIds: [],
-                        },
-                        {},
-                      );
+                      syncGithub.mutate(step.action, {});
                     }}
                   >
-                    {syncGithub.isPending ? "Posting…" : postLabel(repliesToPost)}
+                    {syncGithub.isPending ? "Posting…" : step.name}
+                  </Button>
+                )}
+                {step?.kind === "update" && (
+                  <Button
+                    size="compact"
+                    variant="solid"
+                    disabled={code.isPlaceholderData || step.unavailable !== null}
+                    {...(step.unavailable === null ? {} : { title: step.unavailable })}
+                    onClick={() => {
+                      setUpdatingPr(true);
+                    }}
+                  >
+                    Update PR
                   </Button>
                 )}
                 {hasLocalComments && (
@@ -415,6 +460,14 @@ export function StreamCodeTab({
             />
             {staging.isError && <ErrorNotice error={apiErrorOf(staging.error)} />}
             {syncGithub.isError && <ErrorNotice error={apiErrorOf(syncGithub.error)} />}
+            {updatingPr && (
+              <UpdatePullRequestDialog
+                detail={detail}
+                onClose={() => {
+                  setUpdatingPr(false);
+                }}
+              />
+            )}
             {committing !== null && (
               <CommitDialog
                 detail={detail}
@@ -631,12 +684,28 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
   const unpushed = useEnvironmentInspection(detail.summary.stream.id, true).data?.unpushedCommits;
   return (
     <>
-      <span className="code-branch">{data.branch ?? "detached HEAD"}</span> →{" "}
-      <span className="code-branch">{baseName(data)}</span>
-      {" · "}
-      {data.commits.length === 0
-        ? "no commits yet"
-        : `${plural(data.commits.length, "commit")} ahead`}
+      {data.merged === null ? (
+        <>
+          <span className="code-branch">{data.branch ?? "detached HEAD"}</span> →{" "}
+          <span className="code-branch">{baseName(data)}</span>
+          {" · "}
+          {data.commits.length === 0
+            ? "no commits yet"
+            : `${plural(data.commits.length, "commit")} ahead`}
+        </>
+      ) : (
+        <>
+          Merged into <span className="code-branch">{data.merged.into}</span>
+          {data.merged.commit !== null && (
+            <>
+              {" "}
+              as <code>{data.merged.commit.slice(0, 7)}</code>
+            </>
+          )}
+          {" · "}
+          {plural(data.commits.length, "commit")}
+        </>
+      )}
       {data.uncommittedFiles > 0 && (
         <>
           {" · "}
@@ -651,8 +720,12 @@ function BranchLine({ detail, data }: { detail: StreamDetail; data: StreamCode }
           <span className="code-unpushed">{unpushed} not pushed</span>
         </>
       )}
-      {/* The website's demo doesn't mention a pull request it hasn't got. */}
-      {!(WEBSITE_DEMO && pullRequest === undefined) && (
+      {/* The website's demo doesn't mention a pull request it hasn't got, and
+          a repository without a GitHub remote can't have one. */}
+      {!(
+        pullRequest === undefined &&
+        (WEBSITE_DEMO || detail.repository?.repository.repo === null)
+      ) && (
         <>
           {" · "}
           {pullRequest === undefined
@@ -1209,29 +1282,34 @@ const STAGING: Record<CodeStaging, string> = {
   partly: "Partly staged",
 };
 
+/** A file's card in the Code tab drawn in `container`. */
+function fileCard(container: HTMLElement, path: string) {
+  return container.querySelector<HTMLDetailsElement>(`.dfile[data-path="${CSS.escape(path)}"]`);
+}
+
 /**
  * Opens a file's card and scrolls it to the top of the tab, smoothly. A tab
  * that just switched in is still laying out, so it waits two frames, then
  * corrects once if what loaded meanwhile moved the card.
  */
-function glideToFile(path: string) {
-  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const find = () =>
-    document.querySelector<HTMLDetailsElement>(`.dfile[data-path="${CSS.escape(path)}"]`);
+function glideToFile(container: HTMLElement, path: string) {
+  const view = windowOf(container);
+  const smooth = !view.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const find = () => fileCard(container, path);
   const glide = (behavior: ScrollBehavior) => {
     find()?.scrollIntoView({ block: "start", behavior });
   };
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
+  view.requestAnimationFrame(() => {
+    view.requestAnimationFrame(() => {
       const card = find();
       if (!card) return;
       card.open = true;
       glide(smooth ? "smooth" : "auto");
       card.classList.remove("dfile-flash");
-      requestAnimationFrame(() => {
+      view.requestAnimationFrame(() => {
         card.classList.add("dfile-flash");
       });
-      window.setTimeout(() => {
+      view.setTimeout(() => {
         const moved = find();
         const scroller = moved?.closest(".stream-tab-scroll");
         if (!moved || !scroller) return;

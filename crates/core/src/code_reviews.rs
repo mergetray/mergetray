@@ -381,7 +381,7 @@ impl Core {
             worktree,
         };
         let base = match comparison {
-            ReviewComparison::BranchBase => reader.base_commit(&environment, &head)?,
+            ReviewComparison::BranchBase => self.branch_base(&reader, &environment, &head)?.commit,
             ReviewComparison::PreviousReview => previous
                 .ok_or_else(|| CoreError::invalid("This review has no earlier pinned snapshot."))?,
         };
@@ -457,18 +457,11 @@ impl Core {
             }
             CommentSide::Old => {
                 // Old-side Code tab coordinates belong to the branch base, not the previous review tree.
-                let base = if environment.kind == crate::domain::EnvironmentKind::LocalCheckout {
-                    environment.base_commit
-                } else {
-                    let git = self.git()?;
-                    let worktree = std::path::Path::new(&environment.path);
-                    let base = crate::stream_code::resolve_base_ref(
-                        &git,
-                        worktree,
-                        &environment.base_ref,
-                    )?;
-                    git.merge_base(worktree, &base, &head)?
+                let reader = crate::stream_code::Reader {
+                    git: self.git()?,
+                    worktree: std::path::Path::new(&environment.path),
                 };
+                let base = self.branch_base(&reader, &environment, &head)?.commit;
                 changed_line(&command, &base, &after, path, side, line, line_text)?
                     && !changed_line(&command, &base, &before, path, side, line, line_text)?
             }

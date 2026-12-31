@@ -431,3 +431,49 @@ describe("styles.css design-system invariants", () => {
     expect(findUnlayeredBareElementResets("@keyframes pulse { from { opacity: 0; } }")).toEqual([]);
   });
 });
+
+describe("the Design tab's page frame before its page paints", () => {
+  const css = stripComments(stylesCss);
+  const rule = (selector: string) =>
+    new RegExp(`(^|\\n)${selector.replace(/[.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(
+      css,
+    )?.[2] ?? "";
+
+  // White under a loaded page without a background of its own, as in a browser.
+  it("is white under a loaded page", () => {
+    expect(rule(".design-frame")).toMatch(/background: white/);
+  });
+
+  // The app's surface until it loads, so dark mode doesn't flash white, and a
+  // light frame document, so an empty one is see-through rather than opaque white.
+  it("is the app's surface until the page loads, and see-through while empty", () => {
+    expect(rule(".design-frame:not([data-loaded])")).toMatch(/background: var\(--surface\)/);
+    expect(rule(".design-frame:not([data-loaded])")).toMatch(/color-scheme: light/);
+  });
+
+  // Once loaded, the page prefers the app's scheme, so a dark page isn't shown light.
+  it("leaves a loaded page the app's scheme", () => {
+    expect(rule(".design-frame")).not.toMatch(/color-scheme/);
+    const schemed = [
+      ...css.matchAll(/(^|\n)([^{}\n]*\.design-frame[^{}\n]*)\{[^}]*color-scheme/g),
+    ].map((match) => match[2]?.trim());
+    expect(schemed).toEqual([".design-frame:not([data-loaded])"]);
+  });
+});
+
+describe("the Design tab's panel", () => {
+  const css = stripComments(stylesCss);
+  const rule = (selector: string) =>
+    new RegExp(`(^|\\n)${selector.replace(/[.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(
+      css,
+    )?.[2] ?? "";
+
+  // The canvas fills it, side to side, and a notice taller than the panel
+  // (a preview to tear down) scrolls, so its buttons can be reached.
+  it("scrolls up and down, never sideways", () => {
+    const panel = rule(".stream-tab-scroll:has(> .design-tab)");
+    expect(panel).toMatch(/overflow-x: hidden/);
+    expect(panel).toMatch(/overflow-y: auto/);
+    expect(panel).not.toMatch(/overflow: hidden/);
+  });
+});

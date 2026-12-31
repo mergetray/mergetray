@@ -9,6 +9,11 @@ const SECOND: i64 = 1_000;
 const MINUTE: i64 = 60 * SECOND;
 
 const FOCUSED: i64 = 10 * SECOND;
+/// How often a pull request is checked just after an action on it, while
+/// GitHub settles its checks, reviewers, auto-merge and queue.
+pub(crate) const FOLLOW_UP: i64 = 2 * SECOND;
+/// How long after an action that lasts.
+pub(crate) const FOLLOW_UP_WINDOW: i64 = 20 * SECOND;
 const HOT: i64 = 15 * SECOND;
 pub(crate) const WARM: i64 = MINUTE;
 const COLD: i64 = 5 * MINUTE;
@@ -35,6 +40,13 @@ pub(crate) struct Heat {
     pub focused: bool,
     /// When this was last seen changing (or created).
     pub last_change: Option<Timestamp>,
+    /// When someone last acted on it here (opened, pushed, merged...).
+    pub acted: Option<Timestamp>,
+}
+
+/// Whether an action at `acted` is still being followed up at `now`.
+pub(crate) fn following_up(acted: Timestamp, now: Timestamp) -> bool {
+    now.as_millis() - acted.as_millis() < FOLLOW_UP_WINDOW
 }
 
 fn by_recency(heat: Heat, now: Timestamp) -> i64 {
@@ -52,6 +64,9 @@ pub(crate) fn pull_request_interval(
     heat: Heat,
     now: Timestamp,
 ) -> i64 {
+    if heat.acted.is_some_and(|acted| following_up(acted, now)) {
+        return FOLLOW_UP;
+    }
     if heat.focused {
         return FOCUSED;
     }

@@ -980,23 +980,30 @@ fn validate_attached(
     problems
 }
 
+/// Steps that need a stream's Workflow (its stages, or its worktree).
+fn attached_only(body: &NodeBody) -> bool {
+    matches!(
+        body,
+        NodeBody::Planning | NodeBody::Check { .. } | NodeBody::YourTurn { .. }
+    )
+}
+
 /// Everything that stops this definition from being a runnable workflow.
 pub fn validate(definition: &WorkflowDefinition) -> Vec<WorkflowProblem> {
     if let Some(attached) = &definition.attached {
         return validate_attached(definition, attached);
     }
-    let mut problems = Vec::new();
-    for node in &definition.nodes {
-        if matches!(
-            node.body,
-            NodeBody::Planning | NodeBody::Check { .. } | NodeBody::YourTurn { .. }
-        ) {
-            problems.push(node_problem(
+    let mut problems: Vec<WorkflowProblem> = definition
+        .nodes
+        .iter()
+        .filter(|node| attached_only(&node.body))
+        .map(|node| {
+            node_problem(
                 &node.id,
                 "Only workflows attached to a stream have this step.".to_owned(),
-            ));
-        }
-    }
+            )
+        })
+        .collect();
     if definition.overall_duration_minutes == Some(0) {
         problems.push(workflow_problem(
             "Overall duration must be at least one minute.",

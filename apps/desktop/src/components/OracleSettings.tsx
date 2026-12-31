@@ -1,26 +1,18 @@
 import type { AgentTools } from "../bindings/AgentTools";
 import type { OracleConfig } from "../bindings/OracleConfig";
 import type { OracleVoiceConfig } from "../bindings/OracleVoiceConfig";
-import type { OracleVoiceMode } from "../bindings/OracleVoiceMode";
 import type { Settings } from "../bindings/Settings";
 import { agentPath, configuredApproval, initialDefaultAgent } from "../lib/agentPreference";
 import { defaultApproval } from "../lib/approvalPreference";
 import { AGENTS } from "../lib/sessionProviders";
 import { useSetupTools } from "../lib/useSetupTools";
+import { DEFAULT_VOICE_VOLUME } from "../lib/voice/player";
 import { ApprovalPicker } from "./ApprovalPicker";
-import { Badge } from "./Badge";
 import { Box } from "./Box";
 import { Field } from "./Field";
-import { MicrophoneIcon } from "./Icons";
 import { ModelPicker } from "./ModelPicker";
 import { OracleVoiceSettings } from "./OracleVoiceSettings";
 import { Select } from "./Select";
-
-const VOICE_MODES: { value: OracleVoiceMode; label: string }[] = [
-  { value: "off", label: "Off (text only)" },
-  { value: "push_to_talk", label: "Push to talk" },
-  { value: "hands_free", label: "Hands-free conversation" },
-];
 
 const defaultVoice: OracleVoiceConfig = {
   mode: "off",
@@ -28,6 +20,8 @@ const defaultVoice: OracleVoiceConfig = {
   model: null,
   voice: null,
   speedPercent: 100,
+  volumePercent: DEFAULT_VOICE_VOLUME,
+  pause: "balanced",
 };
 
 /** Dingus's agent until someone picks one: the default agent, or else an installed one. */
@@ -58,7 +52,7 @@ export function awaitingOracleAgent(
   );
 }
 
-/** Agent and upcoming voice configuration for Dingus the Oracle. */
+/** Agent and voice configuration for Dingus the Oracle. */
 export function OracleSettings({
   settings,
   disabled: busy,
@@ -142,38 +136,13 @@ export function OracleSettings({
         </p>
       </div>
 
-      {settings.alphaFeatures.includes("voice_for_dingus") ? (
-        <OracleVoiceSettings
-          disabled={disabled}
-          config={config.voice ?? defaultVoice}
-          onChange={(voice) => {
-            updateOracle({ voice });
-          }}
-        />
-      ) : (
-        <div className="flex flex-col gap-2 border-t border-[var(--border)] pt-3">
-          <div className="flex items-center gap-2">
-            <MicrophoneIcon className="text-[var(--text-muted)]" />
-            <span className="text-sm font-medium">Two-way voice</span>
-            <Badge tone="neutral">Coming next</Badge>
-          </div>
-          <Field label="Voice mode">
-            <Select
-              size="large"
-              fill
-              label="Voice mode"
-              value={config.voice?.mode ?? "off"}
-              options={VOICE_MODES}
-              disabled
-              onChange={() => undefined}
-            />
-          </Field>
-          <p className="text-xs text-[var(--text-muted)]">
-            Voice model selection, push-to-talk, and spoken replies will plug directly into this
-            Oracle session next.
-          </p>
-        </div>
-      )}
+      <OracleVoiceSettings
+        disabled={disabled}
+        config={config.voice ?? defaultVoice}
+        onChange={(voice) => {
+          updateOracle({ voice });
+        }}
+      />
     </Box>
   );
 }

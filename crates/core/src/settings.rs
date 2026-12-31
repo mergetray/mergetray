@@ -172,6 +172,17 @@ text_enum!(
     }
 );
 
+text_enum!(
+    /// How long Dingus waits in silence before ending a spoken turn.
+    #[derive(Default)]
+    OracleVoicePause {
+        Quick => "quick",
+        #[default]
+        Balanced => "balanced",
+        Patient => "patient",
+    }
+);
+
 /// Voice settings for the Oracle, persisted alongside its agent config so
 /// two-way voice plugs in cleanly without another settings schema rewrite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -183,6 +194,8 @@ pub struct OracleVoiceConfig {
     pub model: Option<String>,
     pub voice: Option<String>,
     pub speed_percent: u8,
+    pub volume_percent: u8,
+    pub pause: OracleVoicePause,
 }
 
 impl Default for OracleVoiceConfig {
@@ -193,6 +206,8 @@ impl Default for OracleVoiceConfig {
             model: None,
             voice: None,
             speed_percent: 100,
+            volume_percent: 50,
+            pause: OracleVoicePause::Balanced,
         }
     }
 }
@@ -222,8 +237,6 @@ pub enum AlphaFeature {
     ExpandBuildPreview,
     /// Split sidebar streams into Planning and Delivery sections.
     SplitAttentionByPhase,
-    /// Talk to Dingus by voice: the mic button, and voice settings.
-    VoiceForDingus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -491,14 +504,17 @@ fn validate_settings(settings: &Settings) -> Result<(), CoreError> {
         ));
     }
     if let Some(choice) = settings.oracle.as_ref() {
-        if choice
-            .voice
-            .as_ref()
-            .is_some_and(|voice| !(75..=150).contains(&voice.speed_percent))
-        {
-            return Err(CoreError::invalid(
-                "Choose a speaking speed between 0.75× and 1.5×.",
-            ));
+        if let Some(voice) = &choice.voice {
+            if !(75..=150).contains(&voice.speed_percent) {
+                return Err(CoreError::invalid(
+                    "Choose a speaking speed between 0.75× and 1.5×.",
+                ));
+            }
+            if voice.volume_percent > 100 {
+                return Err(CoreError::invalid(
+                    "Choose a voice volume between 0% and 100%.",
+                ));
+            }
         }
         if choice
             .model

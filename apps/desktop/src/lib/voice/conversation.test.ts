@@ -15,9 +15,12 @@ import {
   type VoiceSessionView,
 } from "./conversation";
 import { encodePcm } from "./pcm";
+import { DEFAULT_DETECTOR, DEFAULT_VOICE_PAUSE, VOICE_PAUSE_TIMINGS } from "./turnDetection";
 
 const FRAME_MS = 20;
 const LOUD = 0.3;
+/** Silence long enough to finish a complete sentence and flush its audio tail. */
+const FINISHED_SILENCE_MS = VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].finishedPauseMs + 400;
 
 interface FakeBuffer {
   duration: number;
@@ -60,6 +63,7 @@ class FakeAudioContext {
   destination = {};
   audioWorklet = { addModule: () => Promise.resolve() };
   createGain = () => new FakeNode();
+  createWaveShaper = () => new FakeNode();
   createAnalyser = () => new FakeNode();
   createMediaStreamSource = () => new FakeNode();
   createBuffer = (_channels: number, length: number): FakeBuffer => ({
@@ -101,8 +105,6 @@ function core() {
   const commits: boolean[] = [];
   const chimes: string[] = [];
   const started: { text: string; files: string[] }[] = [];
-  const preparedAcks: { sessionId: string; words: string }[] = [];
-  let cancelledAcks = 0;
   /** Audio sent to be transcribed. */
   const heard = { count: 0 };
   let hearing: (event: HearingEvent) => void = () => undefined;
@@ -148,15 +150,6 @@ function core() {
       });
     },
     hasKey: () => Promise.resolve(true),
-    warm: () => Promise.resolve(),
-    prepareAck: (sessionId, words) => {
-      preparedAcks.push({ sessionId, words });
-      return Promise.resolve();
-    },
-    cancelAck: () => {
-      cancelledAcks++;
-      return Promise.resolve();
-    },
     primeChimes: () => undefined,
     chime: (which) => {
       chimes.push(which);
@@ -169,10 +162,6 @@ function core() {
     cancelled,
     chimes,
     started,
-    preparedAcks,
-    get cancelledAcks() {
-      return cancelledAcks;
-    },
     heard,
     commits,
     deps,
@@ -184,7 +173,7 @@ function core() {
     async say(words: string) {
       await frames(600, LOUD);
       hearing({ type: "words", text: words });
-      await frames(1400, 0);
+      await frames(FINISHED_SILENCE_MS, 0);
       hearing({ type: "heard", text: words });
       await vi.advanceTimersByTimeAsync(0);
     },
@@ -391,7 +380,7 @@ describe("pausing playback when the person speaks", () => {
     // Brief acknowledgement resumes playback from the paused point without cancelling.
     await frames(400, LOUD);
     dingus.hearEvent({ type: "words", text: "Okay." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     dingus.hearEvent({ type: "heard", text: "Okay." });
     await vi.advanceTimersByTimeAsync(0);
 
@@ -412,7 +401,7 @@ describe("pausing playback when the person speaks", () => {
     // Too short to be words (< 300 ms): pauses, then resumes when dropped.
     await frames(200, LOUD);
     expect(playing[0]?.stopped).toBe(true);
-    await frames(2600, 0);
+    await frames(DEFAULT_DETECTOR.endSilenceMs + 100, 0);
     expect(playing).toHaveLength(2);
     expect(playing[1]?.stopped).toBe(false);
     expect(talk.getSnapshot().phase).toBe("speaking");
@@ -439,7 +428,7 @@ describe("pausing playback when the person speaks", () => {
     stopCase.finishLine(0);
     await frames(400, LOUD);
     stopCase.hearEvent({ type: "words", text: "Stop." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     stopCase.hearEvent({ type: "heard", text: "Stop." });
     await vi.advanceTimersByTimeAsync(0);
     expect(stopCase.cancelled).toEqual(["session"]);
@@ -459,7 +448,7 @@ describe("pausing playback when the person speaks", () => {
     steerCase.speakChunk(0, 12_000);
     await frames(400, LOUD);
     steerCase.hearEvent({ type: "words", text: "Check checkout instead." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     steerCase.hearEvent({ type: "heard", text: "Check checkout instead." });
     await vi.advanceTimersByTimeAsync(0);
     expect(steerCase.cancelled).toEqual(["session"]);
@@ -481,7 +470,7 @@ describe("pausing playback when the person speaks", () => {
     expect(playing[0]?.stopped).toBe(true);
     await frames(400, LOUD);
     followCase.hearEvent({ type: "words", text: "Check checkout instead." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     followCase.hearEvent({ type: "heard", text: "Check checkout instead." });
     await vi.advanceTimersByTimeAsync(0);
     expect(followCase.cancelled).toEqual(["session"]);
@@ -511,7 +500,7 @@ describe("pausing playback when the person speaks", () => {
     // Real interruption discards the held audio and steers.
     await frames(400, LOUD);
     dingus.hearEvent({ type: "words", text: "Check checkout instead." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     dingus.hearEvent({ type: "heard", text: "Check checkout instead." });
     await vi.advanceTimersByTimeAsync(0);
     expect(playing).toHaveLength(0);
@@ -537,7 +526,7 @@ describe("pausing playback when the person speaks", () => {
     // Turn 1 ends after a brief pause; transcript hasn't returned yet.
     await frames(600, LOUD);
     listeners[0]?.({ type: "words", text: "Check payments." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     expect(overlap.getSnapshot().phase).toBe("heard");
 
     // Person resumes speaking Turn 2 before Turn 1 finishes transcribing.
@@ -557,7 +546,7 @@ describe("pausing playback when the person speaks", () => {
     overlap.update(view({ working: true }));
     await frames(400, LOUD);
     listeners[1]?.({ type: "words", text: "Actually check checkout." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     listeners[1]?.({ type: "heard", text: "Actually check checkout." });
     await vi.advanceTimersByTimeAsync(0);
     expect(playing).toHaveLength(0);
@@ -612,7 +601,7 @@ describe("keys", () => {
     await begin(dingus.deps);
     await frames(600, LOUD);
     // Past the longest pause, but not its last moment of audio.
-    await frames(2540, 0);
+    await frames(DEFAULT_DETECTOR.endSilenceMs + 40, 0);
     expect(dingus.commits).toEqual([]);
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
     await frames(400, 0);
@@ -692,6 +681,107 @@ describe("chimes", () => {
     dingus.fail("The speech service is down.");
     expect(talk.active).toBe(false);
     expect(dingus.chimes).toEqual(["on", "off", "on", "off", "on", "off"]);
+  });
+
+  it('sounds "got it" once per turn, when what they said is heard and on its way', async () => {
+    const dingus = core();
+    await begin(dingus.deps);
+    await dingus.say("Check the payments stream.");
+    expect(dingus.actions).toHaveLength(1);
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    await dingus.release();
+    await vi.advanceTimersByTimeAsync(5000);
+    // Nothing more for the same turn, his reply included.
+    dingus.speak(0);
+    finishPlaying();
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    await dingus.say("And the docs stream.");
+    expect(dingus.chimes).toEqual(["on", "gotIt", "gotIt"]);
+  });
+
+  it('sounds "got it" for a steer, a queued message, and a new chat', async () => {
+    const steer = core();
+    const steerTalk = await begin(steer.deps, view({ working: true }));
+    await steer.say("Check checkout instead.");
+    expect(steer.actions[0]?.type).toBe("steer_session");
+    expect(steer.chimes).toEqual(["on", "gotIt"]);
+    steerTalk.stop();
+
+    const queue = core();
+    const queueTalk = await begin(queue.deps, view({ working: true, provider: "antigravity" }));
+    await queue.say("Check checkout instead.");
+    expect(queue.actions[0]?.type).toBe("steer_session");
+    expect(queue.chimes).toEqual(["on", "gotIt"]);
+    queueTalk.stop();
+
+    const fresh = core();
+    await begin(fresh.deps, null);
+    await fresh.say("Check the payments stream.");
+    expect(fresh.started).toHaveLength(1);
+    expect(fresh.chimes).toEqual(["on", "gotIt"]);
+  });
+
+  it("stays quiet for a turn that's interrupted, dropped, or never sent", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps, view({ working: true }));
+    // "Stop" ends his turn: nothing was asked of him.
+    await dingus.say("Stop.");
+    expect(dingus.actions).toEqual([{ type: "interrupt_session", sessionId: "session" }]);
+    await dingus.release();
+    // A filler word while he works is ignored.
+    await dingus.say("Okay.");
+    // A phantom transcript of silence is dropped.
+    talk.update(view());
+    await dingus.say("Thank you.");
+    // Typing over what they were saying drops it.
+    await frames(600, LOUD);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await frames(FINISHED_SILENCE_MS, 0);
+    // So does muting.
+    await frames(2000, 0);
+    await frames(600, LOUD);
+    talk.toggleMute();
+    await frames(FINISHED_SILENCE_MS, 0);
+    expect(dingus.actions).toHaveLength(1);
+    expect(dingus.chimes).toEqual(["on"]);
+  });
+
+  it("stays quiet for a turn heard after voice ended", async () => {
+    const dingus = core();
+    const talk = await begin(dingus.deps);
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "Check the payments stream." });
+    await frames(FINISHED_SILENCE_MS, 0);
+    talk.stop();
+    dingus.hearEvent({ type: "heard", text: "Check the payments stream." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.actions).toEqual([]);
+    expect(dingus.chimes).toEqual(["on", "off"]);
+  });
+
+  it('doesn\'t hear its own "got it"', async () => {
+    const dingus = core();
+    let ended: () => void = () => undefined;
+    const talk = await begin({
+      ...dingus.deps,
+      chime: (which) => {
+        dingus.chimes.push(which);
+        return which === "gotIt"
+          ? new Promise<void>((resolve) => {
+              ended = resolve;
+            })
+          : Promise.resolve();
+      },
+    });
+    await dingus.say("Check the payments stream.");
+    expect(dingus.chimes).toEqual(["on", "gotIt"]);
+    // Still playing: a loud moment now isn't them talking.
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("thinking");
+    ended();
+    await frames(CHIME_TAIL_MS + FRAME_MS, 0);
+    await frames(600, LOUD);
+    expect(talk.getSnapshot().phase).toBe("hearing");
   });
 
   it("stays quiet when the mic never came on", async () => {
@@ -1088,7 +1178,7 @@ describe("pausing playback with muting and attached files", () => {
     dingus.finishLine(0);
     await frames(600, LOUD);
     dingus.hearEvent({ type: "words", text: "Okay." });
-    await frames(1400, 0);
+    await frames(FINISHED_SILENCE_MS, 0);
     talk.toggleMute();
     expect(playing).toHaveLength(1);
     expect(talk.getSnapshot().phase).toBe("heard");
@@ -1134,34 +1224,91 @@ describe("pausing playback with muting and attached files", () => {
   });
 });
 
-describe("early quick reaction", () => {
-  it("passes the active session id with the live words on a brief pause", async () => {
+describe("turn timing and pause detection", () => {
+  it("keeps a long uninterrupted message in one turn past 30 s and the idle limit", async () => {
     const dingus = core();
-    await begin(dingus.deps, view({ id: "session-42" }));
-    await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Yeah, go ahead" });
-    await frames(320, 0);
-    expect(dingus.preparedAcks).toEqual([{ sessionId: "session-42", words: "Yeah, go ahead" }]);
+    const talk = await begin(dingus.deps);
+    // Speak continuously for longer than the old 30 s cap and the 2-minute idle limit.
+    await frames(IDLE_LIMIT_MS + 10_000, LOUD);
+    expect(talk.active).toBe(true);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(dingus.commits).toEqual([]);
+    expect(dingus.actions).toEqual([]);
+
+    dingus.hearEvent({ type: "words", text: "That's the whole plan." });
+    await frames(FINISHED_SILENCE_MS, 0);
+    dingus.hearEvent({ type: "heard", text: "That's the whole plan." });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.commits).toEqual([true]);
+    expect(dingus.actions).toHaveLength(1);
   });
 
-  it("does not prepare an early reaction when no session exists yet", async () => {
+  it("survives a mid-thought pause and a brief pause between sentences under balanced timing", async () => {
     const dingus = core();
-    await begin(dingus.deps, null);
+    const talk = await begin(dingus.deps);
+
+    // Unfinished thought: 3.5 s pause to think does not cut off.
     await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Check payments" });
-    await frames(320, 0);
-    expect(dingus.preparedAcks).toEqual([]);
+    dingus.hearEvent({ type: "words", text: "I want to check the payments stream and" });
+    await frames(3500, 0);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(dingus.commits).toEqual([]);
+
+    // Resume speaking and finish sentence 1; a 1.2 s breath before sentence 2 does not cut off.
+    await frames(600, LOUD);
+    dingus.hearEvent({ type: "words", text: "I want to check the payments stream." });
+    await frames(1200, 0);
+    expect(talk.getSnapshot().phase).toBe("hearing");
+    expect(dingus.commits).toEqual([]);
+
+    // Continue with sentence 2, then pause for the finished-sentence threshold: sends promptly.
+    await frames(600, LOUD);
+    dingus.hearEvent({
+      type: "words",
+      text: "I want to check the payments stream. Also look at checkout.",
+    });
+    await frames(FINISHED_SILENCE_MS, 0);
+    dingus.hearEvent({
+      type: "heard",
+      text: "I want to check the payments stream. Also look at checkout.",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dingus.commits).toEqual([true]);
+    expect(dingus.actions).toHaveLength(1);
   });
 
-  it("drops an early reaction if the active session changes during the pause", async () => {
+  it("ends an unfinished turn at the longest pause", async () => {
     const dingus = core();
-    const talk = await begin(dingus.deps, view({ id: "session-1" }));
+    const talk = await begin(dingus.deps);
     await frames(600, LOUD);
-    dingus.hearEvent({ type: "words", text: "Yeah, go ahead" });
-    await frames(320, 0);
-    expect(dingus.preparedAcks).toHaveLength(1);
-    const before = dingus.cancelledAcks;
-    talk.update(view({ id: "session-2" }));
-    expect(dingus.cancelledAcks).toBe(before + 1);
+    dingus.hearEvent({ type: "words", text: "Check the payments stream and" });
+    await frames(VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].endSilenceMs + 400, 0);
+    expect(talk.getSnapshot().phase).toBe("heard");
+    expect(dingus.commits).toEqual([true]);
+  });
+
+  it("respects quick and patient pause presets", async () => {
+    // Quick: sends after 1 s on a finished sentence.
+    const quickCore = core();
+    const quickTalk = await begin(quickCore.deps);
+    quickTalk.setPause("quick");
+    await frames(600, LOUD);
+    quickCore.hearEvent({ type: "words", text: "What needs me?" });
+    await frames(VOICE_PAUSE_TIMINGS.quick.finishedPauseMs + 400, 0);
+    expect(quickCore.commits).toEqual([true]);
+    quickTalk.stop();
+
+    // Patient: waits past 2 s on a finished sentence, then sends after 2.5 s.
+    const patientCore = core();
+    const patientTalk = await begin(patientCore.deps);
+    patientTalk.setPause("patient");
+    await frames(600, LOUD);
+    patientCore.hearEvent({ type: "words", text: "What needs me?" });
+    await frames(2000, 0);
+    expect(patientTalk.getSnapshot().phase).toBe("hearing");
+    expect(patientCore.commits).toEqual([]);
+    await frames(900, 0);
+    expect(patientCore.commits).toEqual([true]);
+    patientTalk.stop();
   });
 });

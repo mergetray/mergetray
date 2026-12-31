@@ -11,6 +11,8 @@ Open **Code** in the stream and choose **Uncommitted** to inspect edits that hav
 
 **Last Turn** shows the most recent agent turn with a recorded change across this stream’s sessions. After a read-only turn, you’ll still see the earlier turn’s edits. Choose **Branch** to see the whole change against the base, including local edits. **Committed** shows the committed changes. Select a commit in **History** to inspect just that commit.
 
+After the stream merges, **Code** still shows what it merged, against the base it had just before the merge, so changes you brought in from the base branch stay out. The header says where it went, for example **Merged into main as 2b7a440**.
+
 ## Commit whole files
 
 From **Uncommitted**, choose **Commit**. In **Commit changes**, select the files that belong together, review the suggested title, and edit the optional description. Confirm the commit. This records the full working copy of each selected file, including any edits made after staging. Files you leave out stay available for a later commit.

@@ -15,7 +15,7 @@ publicly available at each component's listed Source URL (and via
 https://crates.io or https://www.npmjs.com).
 
 ========================================================================
-Rust Dependencies (352)
+Rust Dependencies (357)
 ========================================================================
 
 - adler2 2.0.1 (0BSD OR MIT OR Apache-2.0)
@@ -291,6 +291,9 @@ Rust Dependencies (352)
 - futures-io 0.3.34 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/futures-rs
   License text: [L66], [L67]
+- futures-lite 2.6.1 (Apache-2.0 OR MIT)
+  Source: https://github.com/smol-rs/futures-lite
+  License text: [L4], [L3], [L12]
 - futures-macro 0.3.34 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/futures-rs
   License text: [L66], [L67]
@@ -300,6 +303,9 @@ Rust Dependencies (352)
 - futures-task 0.3.34 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/futures-rs
   License text: [L66], [L67]
+- futures-timer 3.0.4 (MIT/Apache-2.0)
+  Source: https://github.com/async-rs/futures-timer
+  License text: [L4], [L24]
 - futures-util 0.3.34 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/futures-rs
   License text: [L66], [L67]
@@ -456,9 +462,9 @@ Rust Dependencies (352)
 - log 0.4.34 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/log
   License text: [L4], [L16]
-- mac-notification-sys 0.6.16 (MIT/Apache-2.0)
-  Source: https://github.com/h4llow3En/mac-notification-sys
-  Authors: Felix Döring <development@felixdoering.com>, Hendrik Sollich <hendrik@hoodie.de>
+- mac-usernotifications 0.3.1 (MIT OR Apache-2.0)
+  Source: https://github.com/hoodie/mac-usernotifications
+  Authors: Hendrik Sollich <hendrik@hoodie.de>
 - markup5ever 0.40.0 (MIT OR Apache-2.0)
   Source: https://github.com/servo/html5ever
   License text: [L4], [L76]
@@ -525,6 +531,8 @@ Rust Dependencies (352)
   Source: https://github.com/madsmtm/objc2
 - objc2-core-graphics 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   Source: https://github.com/madsmtm/objc2
+- objc2-core-location 0.3.2 (Zlib OR Apache-2.0 OR MIT)
+  Source: https://github.com/madsmtm/objc2
 - objc2-encode 4.1.0 (MIT)
   Source: https://github.com/madsmtm/objc2
   Authors: Mads Marquart <mads@marquart.dk>
@@ -540,6 +548,8 @@ Rust Dependencies (352)
 - objc2-quartz-core 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   Source: https://github.com/madsmtm/objc2
 - objc2-uniform-type-identifiers 0.3.2 (Zlib OR Apache-2.0 OR MIT)
+  Source: https://github.com/madsmtm/objc2
+- objc2-user-notifications 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   Source: https://github.com/madsmtm/objc2
 - objc2-web-kit 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   Source: https://github.com/madsmtm/objc2
@@ -558,6 +568,9 @@ Rust Dependencies (352)
 - outref 0.5.2 (MIT)
   Source: https://github.com/Nugine/outref
   License text: [L122]
+- parking 2.2.1 (Apache-2.0 OR MIT)
+  Source: https://github.com/smol-rs/parking
+  License text: [L4], [L3], [L123]
 - parking_lot 0.12.5 (MIT OR Apache-2.0)
   Source: https://github.com/Amanieu/parking_lot
   License text: [L4], [L103]
@@ -569,25 +582,25 @@ Rust Dependencies (352)
   License text: [L4], [L88]
 - phf 0.14.0 (MIT)
   Source: https://github.com/rust-phf/rust-phf
-  License text: [L123]
+  License text: [L124]
 - phf_generator 0.14.0 (MIT)
   Source: https://github.com/rust-phf/rust-phf
-  License text: [L123]
+  License text: [L124]
 - phf_macros 0.14.0 (MIT)
   Source: https://github.com/rust-phf/rust-phf
-  License text: [L123]
+  License text: [L124]
 - phf_shared 0.14.0 (MIT)
   Source: https://github.com/rust-phf/rust-phf
-  License text: [L123]
+  License text: [L124]
 - pin-project-lite 0.2.17 (Apache-2.0 OR MIT)
   Source: https://github.com/taiki-e/pin-project-lite
   License text: [L57], [L3]
 - plist 1.10.1 (MIT)
   Source: https://github.com/ebarnard/rust-plist/
-  License text: [L124]
+  License text: [L125]
 - png 0.18.1 (MIT OR Apache-2.0)
   Source: https://github.com/image-rs/image-png
-  License text: [L4], [L125]
+  License text: [L4], [L126]
 - portable-pty 0.9.0 (MIT)
   Source: https://github.com/wezterm/wezterm
   License text: [L59]
@@ -596,28 +609,28 @@ Rust Dependencies (352)
   License text: [L86]
 - powerfmt 0.2.0 (MIT OR Apache-2.0)
   Source: https://github.com/jhpratt/powerfmt
-  License text: [L126], [L127]
+  License text: [L127], [L128]
 - precomputed-hash 0.1.1 (MIT)
   Source: https://github.com/emilio/precomputed-hash
-  License text: [L128]
+  License text: [L129]
 - proc-macro2 1.0.107 (MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/proc-macro2
   License text: [L10], [L3]
 - quick-xml 0.42.0 (MIT)
   Source: https://github.com/tafia/quick-xml
-  License text: [L129]
+  License text: [L130]
 - quote 1.0.47 (MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/quote
   License text: [L10], [L3]
 - rand 0.10.5 (MIT OR Apache-2.0)
   Source: https://github.com/rust-random/rand
-  License text: [L130], [L131]
+  License text: [L131], [L132]
 - rand_core 0.10.1 (MIT OR Apache-2.0)
   Source: https://github.com/rust-random/rand_core
-  License text: [L132], [L133]
+  License text: [L133], [L134]
 - raw-window-handle 0.6.2 (MIT OR Apache-2.0 OR Zlib)
   Source: https://github.com/rust-windowing/raw-window-handle
-  License text: [L57], [L134], [L135]
+  License text: [L57], [L135], [L136]
 - ref-cast 1.0.27 (MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/ref-cast
   License text: [L10], [L3]
@@ -638,16 +651,16 @@ Rust Dependencies (352)
   License text: [L4], [L16]
 - reqwest 0.13.5 (MIT OR Apache-2.0)
   Source: https://github.com/seanmonstar/reqwest
-  License text: [L136], [L137]
+  License text: [L137], [L138]
 - rfd 0.18.0 (MIT)
   Source: https://github.com/PolyMeilex/rfd
-  License text: [L138]
+  License text: [L139]
 - ring 0.17.14 (Apache-2.0 AND ISC)
   Source: https://github.com/briansmith/ring
-  License text: [L139], [L140], [L141]
+  License text: [L140], [L141], [L142]
 - rlimit 0.12.0 (MIT)
   Source: https://github.com/Nugine/rlimit/
-  License text: [L142]
+  License text: [L143]
 - rusqlite 0.44.0 (MIT)
   Source: https://github.com/rusqlite/rusqlite
   License text: [L102]
@@ -656,43 +669,43 @@ Rust Dependencies (352)
   License text: [L10], [L3]
 - rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT)
   Source: https://github.com/bytecodealliance/rustix
-  License text: [L4], [L143], [L3]
+  License text: [L4], [L144], [L3]
 - rustls 0.23.49 (Apache-2.0 OR ISC OR MIT)
   Source: https://github.com/rustls/rustls
   License text: [L4], [L82], [L83]
 - rustls-native-certs 0.8.5 (Apache-2.0 OR ISC OR MIT)
   Source: https://github.com/rustls/rustls-native-certs
-  License text: [L144], [L4], [L82], [L83]
+  License text: [L145], [L4], [L82], [L83]
 - rustls-pki-types 1.15.1 (MIT OR Apache-2.0)
   Source: https://github.com/rustls/pki-types
-  License text: [L145], [L146]
+  License text: [L146], [L147]
 - rustls-platform-verifier 0.7.1 (MIT OR Apache-2.0)
   Source: https://github.com/rustls/rustls-platform-verifier
-  License text: [L4], [L147]
+  License text: [L4], [L148]
 - rustls-webpki 0.103.16 (ISC)
   Source: https://github.com/rustls/webpki
-  License text: [L148]
+  License text: [L149]
 - ryu 1.0.23 (Apache-2.0 OR BSL-1.0)
   Source: https://github.com/dtolnay/ryu
-  License text: [L10], [L149]
+  License text: [L10], [L150]
 - same-file 1.0.6 (Unlicense/MIT)
   Source: https://github.com/BurntSushi/same-file
-  License text: [L6], [L150], [L8]
+  License text: [L6], [L151], [L8]
 - schemars 0.8.22 (MIT)
   Source: https://github.com/GREsau/schemars
-  License text: [L151]
+  License text: [L152]
 - schemars_derive 0.8.22 (MIT)
   Source: https://github.com/GREsau/schemars
-  License text: [L151]
+  License text: [L152]
 - scopeguard 1.2.0 (MIT OR Apache-2.0)
   Source: https://github.com/bluss/scopeguard
-  License text: [L4], [L152]
+  License text: [L4], [L153]
 - security-framework 3.7.0 (MIT OR Apache-2.0)
   Source: https://github.com/kornelski/rust-security-framework
-  License text: [L4], [L153]
+  License text: [L4], [L154]
 - security-framework-sys 2.17.0 (MIT OR Apache-2.0)
   Source: https://github.com/kornelski/rust-security-framework
-  License text: [L4], [L153]
+  License text: [L4], [L154]
 - selectors 0.41.0 (MPL-2.0)
   Source: https://github.com/servo/stylo
   Authors: The Servo Project Developers
@@ -722,82 +735,82 @@ Rust Dependencies (352)
   License text: [L10], [L3]
 - serde_spanned 1.1.1 (MIT OR Apache-2.0)
   Source: https://github.com/toml-rs/toml
-  License text: [L20], [L154]
+  License text: [L20], [L155]
 - serde_with 3.23.0 (MIT OR Apache-2.0)
   Source: https://github.com/jonasbb/serde_with/
-  License text: [L4], [L155]
+  License text: [L4], [L156]
 - serde_with_macros 3.23.0 (MIT OR Apache-2.0)
   Source: https://github.com/jonasbb/serde_with/
-  License text: [L4], [L155]
+  License text: [L4], [L156]
 - serde_yaml_ng 0.10.0 (MIT)
   Source: https://github.com/acatton/serde-yaml-ng
-  License text: [L156]
+  License text: [L157]
 - serial2 0.2.38 (BSD-2-Clause OR Apache-2.0)
   Source: https://github.com/de-vri-es/serial2-rs
-  License text: [L157], [L158]
+  License text: [L158], [L159]
 - serialize-to-javascript 0.1.2 (MIT OR Apache-2.0)
   Source: https://github.com/chippers/serialize-to-javascript
-  License text: [L4], [L159]
+  License text: [L4], [L160]
 - serialize-to-javascript-impl 0.1.2 (MIT OR Apache-2.0)
   Source: https://github.com/chippers/serialize-to-javascript
-  License text: [L4], [L159]
+  License text: [L4], [L160]
 - servo_arc 0.5.0 (MIT OR Apache-2.0)
   Source: https://github.com/servo/stylo
   License text: [L4], [L3]
 - sha1 0.11.0 (MIT OR Apache-2.0)
   Source: https://github.com/RustCrypto/hashes
-  License text: [L4], [L160]
+  License text: [L4], [L161]
 - sha2 0.11.3 (MIT OR Apache-2.0)
   Source: https://github.com/RustCrypto/hashes
-  License text: [L4], [L160]
+  License text: [L4], [L161]
 - sharded-slab 0.1.7 (MIT)
   Source: https://github.com/hawkw/sharded-slab
-  License text: [L161]
+  License text: [L162]
 - shell-words 1.1.1 (MIT/Apache-2.0)
   Source: https://github.com/tmiasko/shell-words
-  License text: [L4], [L162]
+  License text: [L4], [L163]
 - signal-hook-registry 1.4.8 (MIT OR Apache-2.0)
   Source: https://github.com/vorner/signal-hook
-  License text: [L4], [L163]
+  License text: [L4], [L164]
 - simd-adler32 0.3.10 (MIT)
   Source: https://github.com/mcountryman/simd-adler32
-  License text: [L164]
+  License text: [L165]
 - siphasher 1.0.3 (MIT/Apache-2.0)
   Source: https://github.com/jedisct1/rust-siphash
-  License text: [L165]
+  License text: [L166]
 - slab 0.4.12 (MIT)
   Source: https://github.com/tokio-rs/slab
-  License text: [L166]
+  License text: [L167]
 - smallvec 1.16.1 (MIT OR Apache-2.0)
   Source: https://github.com/servo/rust-smallvec
-  License text: [L4], [L167]
+  License text: [L4], [L168]
 - socket2 0.6.5 (MIT OR Apache-2.0)
   Source: https://github.com/rust-lang/socket2
   License text: [L4], [L24]
 - stable_deref_trait 1.2.1 (MIT OR Apache-2.0)
   Source: https://github.com/storyyeller/stable_deref_trait
-  License text: [L4], [L168]
+  License text: [L4], [L169]
 - string_cache 0.11.0 (MIT OR Apache-2.0)
   Source: https://github.com/servo/string-cache
   License text: [L4], [L30]
 - strip-ansi-escapes 0.2.1 (Apache-2.0/MIT)
   Source: https://github.com/luser/strip-ansi-escapes
-  License text: [L4], [L169]
+  License text: [L4], [L170]
 - strsim 0.11.1 (MIT)
   Source: https://github.com/rapidfuzz/strsim-rs
-  License text: [L170]
+  License text: [L171]
 - strum 0.28.0 (MIT)
   Source: https://github.com/Peternator7/strum
-  License text: [L171]
+  License text: [L172]
 - strum_macros 0.28.0 (MIT)
   Source: https://github.com/Peternator7/strum
-  License text: [L171]
+  License text: [L172]
 - subtle 2.6.1 (BSD-3-Clause)
   Source: https://github.com/dalek-cryptography/subtle
-  License text: [L172]
+  License text: [L173]
 - swift-rs 1.0.9 (MIT OR Apache-2.0)
   Source: https://github.com/Brendonovich/swift-rs
-  License text: [L173], [L174]
+  License text: [L174], [L175]
 - syn 2.0.119 (MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/syn
   License text: [L10], [L3]
@@ -809,61 +822,61 @@ Rust Dependencies (352)
   License text: [L57]
 - synstructure 0.14.0 (MIT)
   Source: https://github.com/mystor/synstructure
-  License text: [L175]
+  License text: [L176]
 - system-configuration 0.7.0 (MIT OR Apache-2.0)
   Source: https://github.com/mullvad/system-configuration-rs
-  License text: [L4], [L176]
+  License text: [L4], [L177]
 - system-configuration-sys 0.6.0 (MIT OR Apache-2.0)
   Source: https://github.com/mullvad/system-configuration-rs
-  License text: [L4], [L176]
+  License text: [L4], [L177]
 - tao 0.38.0 (Apache-2.0)
   Source: https://github.com/tauri-apps/tao
-  License text: [L20], [L177]
+  License text: [L20], [L178]
 - tar 0.4.46 (MIT OR Apache-2.0)
   Source: https://github.com/composefs/tar-rs
-  License text: [L4], [L178]
+  License text: [L4], [L179]
 - tauri 2.13.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tauri-codegen 2.8.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tauri-macros 2.8.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tauri-plugin-deep-link 2.6.3 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-plugin-dialog 2.9.0 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-plugin-fs 2.8.0 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-plugin-opener 2.7.3 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-plugin-updater 2.14.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-plugin-window-state 2.5.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180], [L57], [L179]
+  License text: [L181], [L57], [L180]
 - tauri-runtime 2.13.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tauri-runtime-wry 2.14.0 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tauri-utils 2.11.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - tempfile 3.27.0 (MIT OR Apache-2.0)
   Source: https://github.com/Stebalien/tempfile
-  License text: [L4], [L181]
+  License text: [L4], [L182]
 - tendril 0.5.1 (MIT OR Apache-2.0)
   Source: https://github.com/servo/html5ever
-  License text: [L4], [L182]
+  License text: [L4], [L183]
 - termcolor 1.4.1 (Unlicense OR MIT)
   Source: https://github.com/BurntSushi/termcolor
   License text: [L6], [L7], [L8]
@@ -884,73 +897,73 @@ Rust Dependencies (352)
   License text: [L4], [L103]
 - time 0.3.55 (MIT OR Apache-2.0)
   Source: https://github.com/time-rs/time
-  License text: [L57], [L183]
+  License text: [L57], [L184]
 - time-core 0.1.9 (MIT OR Apache-2.0)
   Source: https://github.com/time-rs/time
-  License text: [L57], [L183]
+  License text: [L57], [L184]
 - time-macros 0.2.32 (MIT OR Apache-2.0)
   Source: https://github.com/time-rs/time
-  License text: [L57], [L183]
+  License text: [L57], [L184]
 - tinystr 0.8.4 (Unicode-3.0)
   Source: https://github.com/unicode-org/icu4x
   License text: [L86]
 - tokio 1.55.0 (MIT)
   Source: https://github.com/tokio-rs/tokio
-  License text: [L184]
+  License text: [L185]
 - tokio-macros 2.7.2 (MIT)
   Source: https://github.com/tokio-rs/tokio
-  License text: [L185]
+  License text: [L186]
 - tokio-rustls 0.26.6 (MIT OR Apache-2.0)
   Source: https://github.com/rustls/tokio-rustls
-  License text: [L186], [L187]
+  License text: [L187], [L188]
 - tokio-util 0.7.19 (MIT)
   Source: https://github.com/tokio-rs/tokio
-  License text: [L184]
+  License text: [L185]
 - toml 1.1.6+spec-1.1.0 (MIT OR Apache-2.0)
   Source: https://github.com/toml-rs/toml
-  License text: [L20], [L154]
+  License text: [L20], [L155]
 - toml_datetime 1.1.1+spec-1.1.0 (MIT OR Apache-2.0)
   Source: https://github.com/toml-rs/toml
-  License text: [L20], [L154]
+  License text: [L20], [L155]
 - toml_parser 1.1.3+spec-1.1.0 (MIT OR Apache-2.0)
   Source: https://github.com/toml-rs/toml
-  License text: [L20], [L154]
+  License text: [L20], [L155]
 - toml_writer 1.1.2+spec-1.1.0 (MIT OR Apache-2.0)
   Source: https://github.com/toml-rs/toml
-  License text: [L20], [L154]
+  License text: [L20], [L155]
 - tower 0.5.3 (MIT)
   Source: https://github.com/tower-rs/tower
-  License text: [L188]
+  License text: [L189]
 - tower-http 0.6.11 (MIT)
   Source: https://github.com/tower-rs/tower-http
-  License text: [L189]
+  License text: [L190]
 - tower-layer 0.3.3 (MIT)
   Source: https://github.com/tower-rs/tower
-  License text: [L188]
+  License text: [L189]
 - tower-service 0.3.3 (MIT)
   Source: https://github.com/tower-rs/tower
-  License text: [L188]
+  License text: [L189]
 - tracing 0.1.45 (MIT)
   Source: https://github.com/tokio-rs/tracing
-  License text: [L190]
+  License text: [L191]
 - tracing-attributes 0.1.32 (MIT)
   Source: https://github.com/tokio-rs/tracing
-  License text: [L190]
+  License text: [L191]
 - tracing-core 0.1.36 (MIT)
   Source: https://github.com/tokio-rs/tracing
-  License text: [L190]
+  License text: [L191]
 - tracing-log 0.2.0 (MIT)
   Source: https://github.com/tokio-rs/tracing
-  License text: [L190]
+  License text: [L191]
 - tracing-subscriber 0.3.24 (MIT)
   Source: https://github.com/tokio-rs/tracing
-  License text: [L190]
+  License text: [L191]
 - tray-icon 0.27.0 (MIT OR Apache-2.0)
   Source: https://github.com/tauri-apps/tray-icon
-  License text: [L4], [L113], [L191]
+  License text: [L4], [L113], [L192]
 - try-lock 0.2.5 (MIT)
   Source: https://github.com/seanmonstar/try-lock
-  License text: [L192]
+  License text: [L193]
 - ts-rs 12.0.1 (MIT)
   Source: https://github.com/Aleph-Alpha/ts-rs
   Authors: Moritz Bischof <moritz.bischof1@gmail.com>
@@ -959,44 +972,44 @@ Rust Dependencies (352)
   Authors: Moritz Bischof <moritz.bischof1@gmail.com>
 - tungstenite 0.30.0 (MIT OR Apache-2.0)
   Source: https://github.com/snapview/tungstenite-rs
-  License text: [L4], [L193]
+  License text: [L4], [L194]
 - typeid 1.0.3 (MIT OR Apache-2.0)
   Source: https://github.com/dtolnay/typeid
   License text: [L10], [L3]
 - typenum 1.20.1 (MIT OR Apache-2.0)
   Source: https://github.com/paholg/typenum
-  License text: [L194], [L195], [L196]
+  License text: [L195], [L196], [L197]
 - unicode-general-category 1.1.0 (Apache-2.0)
   Source: https://github.com/yeslogic/unicode-general-category
   License text: [L20]
 - unicode-ident 1.0.26 ((MIT OR Apache-2.0) AND Unicode-3.0)
   Source: https://github.com/dtolnay/unicode-ident
-  License text: [L10], [L3], [L197]
+  License text: [L10], [L3], [L198]
 - unsafe-libyaml 0.2.11 (MIT)
   Source: https://github.com/dtolnay/unsafe-libyaml
   License text: [L3]
 - untrusted 0.9.0 (ISC)
   Source: https://github.com/briansmith/untrusted
-  License text: [L198]
+  License text: [L199]
 - url 2.5.9 (MIT OR Apache-2.0)
   Source: https://github.com/servo/rust-url
   License text: [L4], [L88]
 - urlpattern 0.6.0 (MIT)
   Source: https://github.com/denoland/rust-urlpattern
-  License text: [L199]
+  License text: [L200]
 - utf8_iter 1.0.4 (Apache-2.0 OR MIT)
   Source: https://github.com/hsivonen/utf8_iter
-  License text: [L4], [L200]
+  License text: [L4], [L201]
 - uuid 1.30.0 (Apache-2.0 OR MIT)
   Source: https://github.com/uuid-rs/uuid
-  License text: [L4], [L201]
+  License text: [L4], [L202]
 - uuid-simd 0.8.0 (MIT)
   Source: https://github.com/Nugine/simd
 - vsimd 0.8.0 (MIT)
   Source: https://github.com/Nugine/simd
 - vte 0.14.1 (Apache-2.0 OR MIT)
   Source: https://github.com/alacritty/vte
-  License text: [L10], [L202]
+  License text: [L10], [L203]
 - wait-timeout 0.2.1 (MIT/Apache-2.0)
   Source: https://github.com/alexcrichton/wait-timeout
   License text: [L4], [L24]
@@ -1005,28 +1018,28 @@ Rust Dependencies (352)
   License text: [L6], [L7], [L8]
 - want 0.3.1 (MIT)
   Source: https://github.com/seanmonstar/want
-  License text: [L203]
+  License text: [L204]
 - web-time 1.1.0 (MIT OR Apache-2.0)
   Source: https://github.com/daxpedda/web-time
-  License text: [L204], [L205]
+  License text: [L205], [L206]
 - web_atoms 0.3.0 (MIT OR Apache-2.0)
   Source: https://github.com/servo/html5ever
   License text: [L4], [L76]
 - window-vibrancy 0.8.1 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri-plugin-vibrancy
-  License text: [L4], [L206], [L207]
+  License text: [L4], [L207], [L208]
 - winnow 1.0.4 (MIT)
   Source: https://github.com/winnow-rs/winnow
-  License text: [L208]
+  License text: [L209]
 - writeable 0.6.4 (Unicode-3.0)
   Source: https://github.com/unicode-org/icu4x
   License text: [L86]
 - wry 0.58.2 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/wry
-  License text: [L4], [L209], [L210]
+  License text: [L4], [L210], [L211]
 - xattr 1.6.1 (MIT OR Apache-2.0)
   Source: https://github.com/Stebalien/xattr
-  License text: [L4], [L181]
+  License text: [L4], [L182]
 - yoke 0.8.3 (Unicode-3.0)
   Source: https://github.com/unicode-org/icu4x
   License text: [L86]
@@ -1035,7 +1048,7 @@ Rust Dependencies (352)
   License text: [L86]
 - zerocopy 0.8.59 (BSD-2-Clause OR Apache-2.0 OR MIT)
   Source: https://github.com/google/zerocopy
-  License text: [L211], [L212], [L213]
+  License text: [L212], [L213], [L214]
 - zerofrom 0.1.8 (Unicode-3.0)
   Source: https://github.com/unicode-org/icu4x
   License text: [L86]
@@ -1044,7 +1057,7 @@ Rust Dependencies (352)
   License text: [L86]
 - zeroize 1.9.1 (Apache-2.0 OR MIT)
   Source: https://github.com/RustCrypto/utils
-  License text: [L4], [L214]
+  License text: [L4], [L215]
 - zeroize_derive 1.5.0 (Apache-2.0 OR MIT)
   Source: https://github.com/RustCrypto/utils
   License text: [L4], [L25]
@@ -1059,7 +1072,7 @@ Rust Dependencies (352)
   License text: [L86]
 - zlib-rs 0.6.8 (Zlib)
   Source: https://github.com/trifectatechfoundation/zlib-rs
-  License text: [L215]
+  License text: [L216]
 - zmij 1.0.23 (MIT)
   Source: https://github.com/dtolnay/zmij
   License text: [L3]
@@ -1070,282 +1083,282 @@ JavaScript Dependencies (93)
 
 - @dagrejs/dagre 3.1.4 (MIT)
   Source: https://github.com/dagrejs/dagre
-  License text: [L216]
+  License text: [L217]
 - @dagrejs/graphlib 4.0.8 (MIT)
   Source: https://github.com/dagrejs/graphlib
-  License text: [L216]
+  License text: [L217]
 - @floating-ui/core 1.8.0 (MIT)
   Source: https://github.com/floating-ui/floating-ui
-  License text: [L217]
+  License text: [L218]
 - @floating-ui/dom 1.8.0 (MIT)
   Source: https://github.com/floating-ui/floating-ui
-  License text: [L217]
+  License text: [L218]
 - @floating-ui/react 0.26.28 (MIT)
   Source: https://github.com/floating-ui/floating-ui
-  License text: [L217]
+  License text: [L218]
 - @floating-ui/react-dom 2.1.9 (MIT)
   Source: https://github.com/floating-ui/floating-ui
-  License text: [L217]
+  License text: [L218]
 - @floating-ui/utils 0.2.12 (MIT)
   Source: https://github.com/floating-ui/floating-ui
-  License text: [L217]
+  License text: [L218]
 - @headlessui/react 2.2.10 (MIT)
   Source: https://github.com/tailwindlabs/headlessui
-  License text: [L218]
+  License text: [L219]
 - @internationalized/date 3.12.4 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum/tree/main/packages/@internationalized/date
-  License text: [L219]
+  License text: [L220]
 - @internationalized/number 3.6.8 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - @internationalized/string 3.2.10 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - @mermaid-js/core 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-agentflow 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-architecture 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-block 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-c4 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-class 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-cynefin 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-er 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-eventmodeling 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-flowchart 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-gantt 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-gitgraph 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-info 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-ishikawa 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-journey 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-json 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-kanban 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-mindmap 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-packet 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-pie 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-quadrant 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-radar 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-railroad 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-requirement 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-sankey 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-sequence 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-state 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-timeline 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-treemap 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-treeview 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-usecase 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-venn 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-wardley 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-xychart 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/diagram-zenuml 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/mermaid-base 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @mermaid-js/shared 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - @react-aria/focus 3.22.1 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - @react-aria/interactions 3.28.1 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - @react-types/shared 3.36.1 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - @swc/helpers 0.5.23 (Apache-2.0)
   Source: https://github.com/swc-project/swc
-  License text: [L221]
+  License text: [L222]
 - @tanstack/query-core 5.108.7 (MIT)
   Source: https://github.com/TanStack/query
-  License text: [L222]
+  License text: [L223]
 - @tanstack/react-query 5.108.7 (MIT)
   Source: https://github.com/TanStack/query
-  License text: [L222]
+  License text: [L223]
 - @tanstack/react-virtual 3.14.13 (MIT)
   Source: https://github.com/TanStack/virtual
-  License text: [L222]
+  License text: [L223]
 - @tanstack/virtual-core 3.17.11 (MIT)
   Source: https://github.com/TanStack/virtual
-  License text: [L222]
+  License text: [L223]
 - @tauri-apps/api 2.13.0 (Apache-2.0 OR MIT)
   Source: https://github.com/tauri-apps/tauri
-  License text: [L57], [L179]
+  License text: [L57], [L180]
 - @tauri-apps/plugin-dialog 2.9.0 (MIT OR Apache-2.0)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180]
+  License text: [L181]
 - @tauri-apps/plugin-opener 2.7.3 (MIT OR Apache-2.0)
   Source: https://github.com/tauri-apps/plugins-workspace
-  License text: [L180]
+  License text: [L181]
 - @xterm/addon-fit 0.11.0 (MIT)
   Source: https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit
-  License text: [L223]
+  License text: [L224]
 - @xterm/xterm 6.0.0 (MIT)
   Source: https://github.com/xtermjs/xterm.js
-  License text: [L224]
+  License text: [L225]
 - @xyflow/react 13.1.0 (MIT)
   Source: https://github.com/xyflow/xyflow
-  License text: [L225]
+  License text: [L226]
 - @xyflow/system 1.0.2 (MIT)
   Source: https://github.com/xyflow/xyflow
-  License text: [L225]
+  License text: [L226]
 - aria-hidden 1.2.6 (MIT)
   Source: https://github.com/theKashey/aria-hidden
-  License text: [L226]
+  License text: [L227]
 - classcat 5.0.5 (MIT)
   Source: jorgebucaran/classcat
-  License text: [L227]
+  License text: [L228]
 - clsx 2.1.1 (MIT)
   Source: lukeed/clsx
-  License text: [L228]
+  License text: [L229]
 - commander 15.0.0 (MIT)
   Source: https://github.com/tj/commander.js
-  License text: [L229]
+  License text: [L230]
 - d3-color 3.1.0 (ISC)
   Source: https://github.com/d3/d3-color
-  License text: [L230]
+  License text: [L231]
 - d3-dispatch 3.0.1 (ISC)
   Source: https://github.com/d3/d3-dispatch
-  License text: [L231]
+  License text: [L232]
 - d3-drag 3.0.0 (ISC)
   Source: https://github.com/d3/d3-drag
-  License text: [L231]
+  License text: [L232]
 - d3-ease 3.0.1 (BSD-3-Clause)
   Source: https://github.com/d3/d3-ease
-  License text: [L232]
+  License text: [L233]
 - d3-interpolate 3.0.1 (ISC)
   Source: https://github.com/d3/d3-interpolate
-  License text: [L231]
+  License text: [L232]
 - d3-selection 3.0.0 (ISC)
   Source: https://github.com/d3/d3-selection
-  License text: [L231]
+  License text: [L232]
 - d3-timer 3.0.1 (ISC)
   Source: https://github.com/d3/d3-timer
-  License text: [L231]
+  License text: [L232]
 - d3-transition 3.0.1 (ISC)
   Source: https://github.com/d3/d3-transition
-  License text: [L231]
+  License text: [L232]
 - d3-zoom 3.0.0 (ISC)
   Source: https://github.com/d3/d3-zoom
-  License text: [L231]
+  License text: [L232]
 - dockview 8.11.1 (MIT)
   Source: https://github.com/dockview/dockview
-  License text: [L233]
+  License text: [L234]
 - dockview-core 8.11.1 (MIT)
   Source: https://github.com/dockview/dockview
-  License text: [L233]
+  License text: [L234]
 - dockview-react 8.11.1 (MIT)
   Source: https://github.com/dockview/dockview
-  License text: [L233]
+  License text: [L234]
 - highlight.js 11.12.0 (BSD-3-Clause)
   Source: https://github.com/highlightjs/highlight.js
-  License text: [L234]
+  License text: [L235]
 - katex 0.19.1 (MIT)
   Source: https://github.com/KaTeX/KaTeX
-  License text: [L235]
+  License text: [L236]
 - mermaid 13.0.0 (MIT)
   Source: https://github.com/mermaid-js/mermaid
-  License text: [L220]
+  License text: [L221]
 - react 19.3.1 (MIT)
   Source: https://github.com/react/react
-  License text: [L236]
+  License text: [L237]
 - react-aria 3.52.1 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - react-compiler-runtime 1.0.0 (MIT)
   Source: https://github.com/facebook/react
 - react-dom 19.3.1 (MIT)
   Source: https://github.com/react/react
-  License text: [L236]
+  License text: [L237]
 - react-stately 3.50.0 (Apache-2.0)
   Source: https://github.com/adobe/react-spectrum
-  License text: [L219]
+  License text: [L220]
 - scheduler 0.28.0 (MIT)
   Source: https://github.com/react/react
-  License text: [L236]
+  License text: [L237]
 - tabbable 6.5.0 (MIT)
   Source: https://github.com/focus-trap/tabbable
-  License text: [L237]
+  License text: [L238]
 - three 0.187.0 (MIT)
   Source: https://github.com/mrdoob/three.js
-  License text: [L238]
+  License text: [L239]
 - tslib 2.8.1 (0BSD)
   Source: https://github.com/Microsoft/tslib
-  License text: [L239]
+  License text: [L240]
 - use-sync-external-store 1.7.0 (MIT)
   Source: https://github.com/react/react
-  License text: [L236]
+  License text: [L237]
 - zustand 5.1.0 (MIT)
   Source: https://github.com/pmndrs/zustand
-  License text: [L240]
+  License text: [L241]
 
 ========================================================================
 Third-Party Notice Files (7)
@@ -2104,7 +2117,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ========================================================================
-License Texts (240)
+License Texts (241)
 ========================================================================
 
 --- [L1] Used by: adler2 2.0.1 ---
@@ -2326,7 +2339,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L3] Used by: adler2 2.0.1, allocator-api2 0.2.21, anyhow 1.0.104, atomic-waker 1.1.2, camino 1.2.6, cargo-platform 0.3.3, cargo_metadata 0.23.1, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, erased-serde 0.4.10, fastrand 2.5.0, itoa 1.0.18, once_cell 1.21.4, pin-project-lite 0.2.17, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_json 1.0.157, serde_repr 0.1.21, servo_arc 0.5.0, syn 2.0.119, syn 3.0.6, thiserror 1.0.69, thiserror 2.0.24, thiserror-impl 1.0.69, thiserror-impl 2.0.24, typeid 1.0.3, unicode-ident 1.0.26, unsafe-libyaml 0.2.11, zmij 1.0.23 ---
+--- [L3] Used by: adler2 2.0.1, allocator-api2 0.2.21, anyhow 1.0.104, atomic-waker 1.1.2, camino 1.2.6, cargo-platform 0.3.3, cargo_metadata 0.23.1, displaydoc 0.2.7, dtoa 1.0.11, dyn-clone 1.0.20, erased-serde 0.4.10, fastrand 2.5.0, futures-lite 2.6.1, itoa 1.0.18, once_cell 1.21.4, parking 2.2.1, pin-project-lite 0.2.17, proc-macro2 1.0.107, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustc-hash 2.1.3, rustix 1.1.6, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_json 1.0.157, serde_repr 0.1.21, servo_arc 0.5.0, syn 2.0.119, syn 3.0.6, thiserror 1.0.69, thiserror 2.0.24, thiserror-impl 1.0.69, thiserror-impl 2.0.24, typeid 1.0.3, unicode-ident 1.0.26, unsafe-libyaml 0.2.11, zmij 1.0.23 ---
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -2352,7 +2365,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L4] Used by: ahash 0.8.17, async-compression 0.4.54, atomic-waker 1.1.2, base64 0.21.7, base64 0.23.1, bit-set 0.11.1, bit-set 0.8.0, bit-vec 0.10.2, bit-vec 0.8.0, bitflags 2.13.2, block-buffer 0.12.2, camino 1.2.6, cfg-if 1.0.5, chacha20 0.10.2, cmov 0.5.4, compression-codecs 0.4.49, compression-core 0.4.34, const-oid 0.10.3, core-foundation 0.10.1, core-foundation 0.9.4, core-foundation-sys 0.8.7, core-graphics 0.25.0, core-graphics-types 0.2.0, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-utils 0.8.23, crypto-common 0.2.2, ctutils 0.4.9, digest 0.11.3, displaydoc 0.2.7, downcast-rs 1.2.1, embed_plist 1.2.2, equivalent 1.0.2, errno 0.3.15, fastrand 2.5.0, filetime 0.2.29, flate2 1.1.10, fnv 1.0.7, form_urlencoded 1.2.3, glob 0.3.4, hashbrown 0.12.3, hashbrown 0.17.1, hashlink 0.12.2, heck 0.5.0, hmac 0.13.0, html5ever 0.40.1, httparse 1.10.1, hybrid-array 0.4.15, hyper-rustls 0.27.10, idna 1.1.0, idna_adapter 1.2.2, indexmap 1.9.3, indexmap 2.14.2, keyboard-types 0.8.3, lazy_static 1.5.0, lock_api 0.4.14, log 0.4.34, markup5ever 0.40.0, mime 0.3.17, muda 0.22.2, num-bigint 0.4.8, num-integer 0.1.47, num-traits 0.2.19, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, png 0.18.1, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.6, rustls 0.23.49, rustls-native-certs 0.8.5, rustls-platform-verifier 0.7.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, serde_with 3.23.0, serde_with_macros 3.23.0, serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2, servo_arc 0.5.0, sha1 0.11.0, sha2 0.11.3, shell-words 1.1.1, signal-hook-registry 1.4.8, smallvec 1.16.1, socket2 0.6.5, stable_deref_trait 1.2.1, string_cache 0.11.0, strip-ansi-escapes 0.2.1, system-configuration 0.7.0, system-configuration-sys 0.6.0, tar 0.4.46, tempfile 3.27.0, tendril 0.5.1, thread_local 1.1.10, tray-icon 0.27.0, tungstenite 0.30.0, url 2.5.9, utf8_iter 1.0.4, uuid 1.30.0, wait-timeout 0.2.1, web_atoms 0.3.0, window-vibrancy 0.8.1, wry 0.58.2, xattr 1.6.1, zeroize 1.9.1, zeroize_derive 1.5.0 ---
+--- [L4] Used by: ahash 0.8.17, async-compression 0.4.54, atomic-waker 1.1.2, base64 0.21.7, base64 0.23.1, bit-set 0.11.1, bit-set 0.8.0, bit-vec 0.10.2, bit-vec 0.8.0, bitflags 2.13.2, block-buffer 0.12.2, camino 1.2.6, cfg-if 1.0.5, chacha20 0.10.2, cmov 0.5.4, compression-codecs 0.4.49, compression-core 0.4.34, const-oid 0.10.3, core-foundation 0.10.1, core-foundation 0.9.4, core-foundation-sys 0.8.7, core-graphics 0.25.0, core-graphics-types 0.2.0, cpufeatures 0.3.1, crossbeam-channel 0.5.17, crossbeam-utils 0.8.23, crypto-common 0.2.2, ctutils 0.4.9, digest 0.11.3, displaydoc 0.2.7, downcast-rs 1.2.1, embed_plist 1.2.2, equivalent 1.0.2, errno 0.3.15, fastrand 2.5.0, filetime 0.2.29, flate2 1.1.10, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.6.1, futures-timer 3.0.4, glob 0.3.4, hashbrown 0.12.3, hashbrown 0.17.1, hashlink 0.12.2, heck 0.5.0, hmac 0.13.0, html5ever 0.40.1, httparse 1.10.1, hybrid-array 0.4.15, hyper-rustls 0.27.10, idna 1.1.0, idna_adapter 1.2.2, indexmap 1.9.3, indexmap 2.14.2, keyboard-types 0.8.3, lazy_static 1.5.0, lock_api 0.4.14, log 0.4.34, markup5ever 0.40.0, mime 0.3.17, muda 0.22.2, num-bigint 0.4.8, num-integer 0.1.47, num-traits 0.2.19, once_cell 1.21.4, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, png 0.18.1, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rustix 1.1.6, rustls 0.23.49, rustls-native-certs 0.8.5, rustls-platform-verifier 0.7.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, serde_with 3.23.0, serde_with_macros 3.23.0, serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2, servo_arc 0.5.0, sha1 0.11.0, sha2 0.11.3, shell-words 1.1.1, signal-hook-registry 1.4.8, smallvec 1.16.1, socket2 0.6.5, stable_deref_trait 1.2.1, string_cache 0.11.0, strip-ansi-escapes 0.2.1, system-configuration 0.7.0, system-configuration-sys 0.6.0, tar 0.4.46, tempfile 3.27.0, tendril 0.5.1, thread_local 1.1.10, tray-icon 0.27.0, tungstenite 0.30.0, url 2.5.9, utf8_iter 1.0.4, uuid 1.30.0, wait-timeout 0.2.1, web_atoms 0.3.0, window-vibrancy 0.8.1, wry 0.58.2, xattr 1.6.1, zeroize 1.9.1, zeroize_derive 1.5.0 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -2859,7 +2872,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L12] Used by: atomic-waker 1.1.2 ---
+--- [L12] Used by: atomic-waker 1.1.2, futures-lite 2.6.1 ---
 
 ===============================================================================
 
@@ -3360,7 +3373,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L24] Used by: cfg-if 1.0.5, filetime 0.2.29, socket2 0.6.5, wait-timeout 0.2.1 ---
+--- [L24] Used by: cfg-if 1.0.5, filetime 0.2.29, futures-timer 3.0.4, socket2 0.6.5, wait-timeout 0.2.1 ---
 
 Copyright (c) 2014 Alex Crichton
 
@@ -8869,7 +8882,19 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L123] Used by: phf 0.14.0, phf_generator 0.14.0, phf_macros 0.14.0, phf_shared 0.14.0 ---
+--- [L123] Used by: parking 2.2.1 ---
+
+===============================================================================
+
+Copyright 2014-2020 The Rust Project Developers
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+option. All files in the project carrying such notice may not be
+copied, modified, or distributed except according to those terms.
+
+--- [L124] Used by: phf 0.14.0, phf_generator 0.14.0, phf_macros 0.14.0, phf_shared 0.14.0 ---
 
 The MIT License (MIT)
 
@@ -8892,7 +8917,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L124] Used by: plist 1.10.1 ---
+--- [L125] Used by: plist 1.10.1 ---
 
 Copyright (c) 2015 Edward Barnard
 
@@ -8914,7 +8939,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L125] Used by: png 0.18.1 ---
+--- [L126] Used by: png 0.18.1 ---
 
 Copyright (c) 2015 nwin
 
@@ -8942,7 +8967,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L126] Used by: powerfmt 0.2.0 ---
+--- [L127] Used by: powerfmt 0.2.0 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -9146,7 +9171,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- [L127] Used by: powerfmt 0.2.0 ---
+--- [L128] Used by: powerfmt 0.2.0 ---
 
 Copyright (c) 2023 Jacob Pratt et al.
 
@@ -9168,7 +9193,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L128] Used by: precomputed-hash 0.1.1 ---
+--- [L129] Used by: precomputed-hash 0.1.1 ---
 
 MIT License
 
@@ -9192,7 +9217,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L129] Used by: quick-xml 0.42.0 ---
+--- [L130] Used by: quick-xml 0.42.0 ---
 
 The MIT License (MIT)
 
@@ -9218,7 +9243,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L130] Used by: rand 0.10.5 ---
+--- [L131] Used by: rand 0.10.5 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -9397,7 +9422,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
---- [L131] Used by: rand 0.10.5 ---
+--- [L132] Used by: rand 0.10.5 ---
 
 Copyright 2018 Developers of the Rand project
 Copyright (c) 2014 The Rust Project Developers
@@ -9426,7 +9451,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L132] Used by: rand_core 0.10.1 ---
+--- [L133] Used by: rand_core 0.10.1 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -9616,7 +9641,7 @@ APPENDIX: How to apply the Apache License to your work.
    same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
---- [L133] Used by: rand_core 0.10.1 ---
+--- [L134] Used by: rand_core 0.10.1 ---
 
 Copyright (c) 2018-2026 The Rand Project Developers
 
@@ -9644,7 +9669,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L134] Used by: raw-window-handle 0.6.2 ---
+--- [L135] Used by: raw-window-handle 0.6.2 ---
 
 MIT License
 
@@ -9668,7 +9693,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L135] Used by: raw-window-handle 0.6.2 ---
+--- [L136] Used by: raw-window-handle 0.6.2 ---
 
 Copyright (c) 2020 Osspial
 
@@ -9682,7 +9707,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
---- [L136] Used by: reqwest 0.13.5 ---
+--- [L137] Used by: reqwest 0.13.5 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -9886,7 +9911,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L137] Used by: reqwest 0.13.5 ---
+--- [L138] Used by: reqwest 0.13.5 ---
 
 Copyright (c) 2016-2026 Sean McArthur
 
@@ -9908,7 +9933,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L138] Used by: rfd 0.18.0 ---
+--- [L139] Used by: rfd 0.18.0 ---
 
 MIT License
 
@@ -9932,7 +9957,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L139] Used by: ring 0.17.14 ---
+--- [L140] Used by: ring 0.17.14 ---
 
 *ring* uses an "ISC" license, like BoringSSL used to use, for new code
 files. See LICENSE-other-bits for the text of that license.
@@ -9944,7 +9969,7 @@ license. In each case, the license info is at the top of the file.
 See src/polyfill/once_cell/LICENSE-APACHE and src/polyfill/once_cell/LICENSE-MIT
 for the license to code that was sourced from the once_cell project.
 
---- [L140] Used by: ring 0.17.14 ---
+--- [L141] Used by: ring 0.17.14 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -10218,7 +10243,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L141] Used by: ring 0.17.14 ---
+--- [L142] Used by: ring 0.17.14 ---
 
 Copyright 2015-2025 Brian Smith.
 
@@ -10234,7 +10259,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
 OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
---- [L142] Used by: rlimit 0.12.0 ---
+--- [L143] Used by: rlimit 0.12.0 ---
 
 MIT License
 
@@ -10258,7 +10283,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L143] Used by: rustix 1.1.6 ---
+--- [L144] Used by: rustix 1.1.6 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -10479,7 +10504,7 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 
---- [L144] Used by: rustls-native-certs 0.8.5 ---
+--- [L145] Used by: rustls-native-certs 0.8.5 ---
 
 Rustls is distributed under the following three licenses:
 
@@ -10491,7 +10516,7 @@ These are included as LICENSE-APACHE, LICENSE-MIT and LICENSE-ISC
 respectively.  You may use this software under the terms of any
 of these licenses, at your option.
 
---- [L145] Used by: rustls-pki-types 1.15.1 ---
+--- [L146] Used by: rustls-pki-types 1.15.1 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -10695,7 +10720,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L146] Used by: rustls-pki-types 1.15.1 ---
+--- [L147] Used by: rustls-pki-types 1.15.1 ---
 
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
 
@@ -10723,7 +10748,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L147] Used by: rustls-platform-verifier 0.7.1 ---
+--- [L148] Used by: rustls-platform-verifier 0.7.1 ---
 
 MIT License
 
@@ -10747,7 +10772,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L148] Used by: rustls-webpki 0.103.16 ---
+--- [L149] Used by: rustls-webpki 0.103.16 ---
 
 Except as otherwise noted, this project is licensed under the following
 (ISC-style) terms:
@@ -10769,7 +10794,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 
---- [L149] Used by: ryu 1.0.23 ---
+--- [L150] Used by: ryu 1.0.23 ---
 
 Boost Software License - Version 1.0 - August 17th, 2003
 
@@ -10795,7 +10820,7 @@ FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L150] Used by: same-file 1.0.6 ---
+--- [L151] Used by: same-file 1.0.6 ---
 
 The MIT License (MIT)
 
@@ -10819,7 +10844,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L151] Used by: schemars 0.8.22, schemars_derive 0.8.22 ---
+--- [L152] Used by: schemars 0.8.22, schemars_derive 0.8.22 ---
 
 MIT License
 
@@ -10843,7 +10868,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L152] Used by: scopeguard 1.2.0 ---
+--- [L153] Used by: scopeguard 1.2.0 ---
 
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
 
@@ -10871,7 +10896,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L153] Used by: security-framework 3.7.0, security-framework-sys 2.17.0 ---
+--- [L154] Used by: security-framework 3.7.0, security-framework-sys 2.17.0 ---
 
 The MIT License (MIT)
 
@@ -10894,7 +10919,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L154] Used by: serde_spanned 1.1.1, toml 1.1.6+spec-1.1.0, toml_datetime 1.1.1+spec-1.1.0, toml_parser 1.1.3+spec-1.1.0, toml_writer 1.1.2+spec-1.1.0 ---
+--- [L155] Used by: serde_spanned 1.1.1, toml 1.1.6+spec-1.1.0, toml_datetime 1.1.1+spec-1.1.0, toml_parser 1.1.3+spec-1.1.0, toml_writer 1.1.2+spec-1.1.0 ---
 
 Copyright (c) Individual contributors
 
@@ -10916,7 +10941,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L155] Used by: serde_with 3.23.0, serde_with_macros 3.23.0 ---
+--- [L156] Used by: serde_with 3.23.0, serde_with_macros 3.23.0 ---
 
 Copyright (c) 2015
 
@@ -10944,7 +10969,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L156] Used by: serde_yaml_ng 0.10.0 ---
+--- [L157] Used by: serde_yaml_ng 0.10.0 ---
 
 MIT License
 
@@ -10969,7 +10994,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L157] Used by: serial2 0.2.38 ---
+--- [L158] Used by: serial2 0.2.38 ---
 
 Copyright 2021, Maarten de Vries <maarten@de-vri.es>
 
@@ -10985,7 +11010,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L158] Used by: serial2 0.2.38 ---
+--- [L159] Used by: serial2 0.2.38 ---
 
 BSD 2-Clause License
 
@@ -11012,7 +11037,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L159] Used by: serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2 ---
+--- [L160] Used by: serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2 ---
 
 MIT License
 
@@ -11036,7 +11061,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L160] Used by: sha1 0.11.0, sha2 0.11.3 ---
+--- [L161] Used by: sha1 0.11.0, sha2 0.11.3 ---
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -11067,7 +11092,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L161] Used by: sharded-slab 0.1.7 ---
+--- [L162] Used by: sharded-slab 0.1.7 ---
 
 Copyright (c) 2019 Eliza Weisman
 
@@ -11089,7 +11114,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L162] Used by: shell-words 1.1.1 ---
+--- [L163] Used by: shell-words 1.1.1 ---
 
 Copyright (c) 2016 Tomasz Miąsko
 
@@ -11117,7 +11142,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L163] Used by: signal-hook-registry 1.4.8 ---
+--- [L164] Used by: signal-hook-registry 1.4.8 ---
 
 Copyright (c) 2017 tokio-jsonrpc developers
 
@@ -11145,7 +11170,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L164] Used by: simd-adler32 0.3.10 ---
+--- [L165] Used by: simd-adler32 0.3.10 ---
 
 MIT License
 
@@ -11169,7 +11194,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L165] Used by: siphasher 1.0.3 ---
+--- [L166] Used by: siphasher 1.0.3 ---
 
 Copyright 2012-2016 The Rust Project Developers.
 Copyright 2016-2026 Frank Denis.
@@ -11179,7 +11204,7 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 option.
 
---- [L166] Used by: slab 0.4.12 ---
+--- [L167] Used by: slab 0.4.12 ---
 
 Copyright (c) 2019 Carl Lerche
 
@@ -11207,7 +11232,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L167] Used by: smallvec 1.16.1 ---
+--- [L168] Used by: smallvec 1.16.1 ---
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -11235,7 +11260,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L168] Used by: stable_deref_trait 1.2.1 ---
+--- [L169] Used by: stable_deref_trait 1.2.1 ---
 
 Copyright (c) 2017 Robert Grosse
 
@@ -11263,7 +11288,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L169] Used by: strip-ansi-escapes 0.2.1 ---
+--- [L170] Used by: strip-ansi-escapes 0.2.1 ---
 
 Copyright (c) 2018 Mozilla
 
@@ -11291,7 +11316,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L170] Used by: strsim 0.11.1 ---
+--- [L171] Used by: strsim 0.11.1 ---
 
 The MIT License (MIT)
 
@@ -11317,7 +11342,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L171] Used by: strum 0.28.0, strum_macros 0.28.0 ---
+--- [L172] Used by: strum 0.28.0, strum_macros 0.28.0 ---
 
 MIT License
 
@@ -11341,7 +11366,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L172] Used by: subtle 2.6.1 ---
+--- [L173] Used by: subtle 2.6.1 ---
 
 Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
 Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
@@ -11373,7 +11398,7 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L173] Used by: swift-rs 1.0.9 ---
+--- [L174] Used by: swift-rs 1.0.9 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -11577,7 +11602,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- [L174] Used by: swift-rs 1.0.9 ---
+--- [L175] Used by: swift-rs 1.0.9 ---
 
 Copyright (c) 2023 The swift-rs Developers
 
@@ -11599,7 +11624,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L175] Used by: synstructure 0.14.0 ---
+--- [L176] Used by: synstructure 0.14.0 ---
 
 Copyright 2016 Nika Layzell
 
@@ -11609,7 +11634,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L176] Used by: system-configuration 0.7.0, system-configuration-sys 0.6.0 ---
+--- [L177] Used by: system-configuration 0.7.0, system-configuration-sys 0.6.0 ---
 
 Copyright (c) 2024 Mullvad VPN AB
 
@@ -11637,7 +11662,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L177] Used by: tao 0.38.0 ---
+--- [L178] Used by: tao 0.38.0 ---
 
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
@@ -11658,7 +11683,7 @@ PackageDownloadLocation: git+https://github.com/tauri-apps/tao.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/tao.git
 Creator: Person: Daniel Thompson-Yvetot
 
---- [L178] Used by: tar 0.4.46 ---
+--- [L179] Used by: tar 0.4.46 ---
 
 Copyright (c) The tar-rs Project Contributors
 
@@ -11686,7 +11711,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L179] Used by: tauri 2.13.1, tauri-codegen 2.8.1, tauri-macros 2.8.1, tauri-plugin-deep-link 2.6.3, tauri-plugin-dialog 2.9.0, tauri-plugin-fs 2.8.0, tauri-plugin-opener 2.7.3, tauri-plugin-updater 2.14.1, tauri-plugin-window-state 2.5.1, tauri-runtime 2.13.1, tauri-runtime-wry 2.14.0, tauri-utils 2.11.1, @tauri-apps/api 2.13.0 ---
+--- [L180] Used by: tauri 2.13.1, tauri-codegen 2.8.1, tauri-macros 2.8.1, tauri-plugin-deep-link 2.6.3, tauri-plugin-dialog 2.9.0, tauri-plugin-fs 2.8.0, tauri-plugin-opener 2.7.3, tauri-plugin-updater 2.14.1, tauri-plugin-window-state 2.5.1, tauri-runtime 2.13.1, tauri-runtime-wry 2.14.0, tauri-utils 2.11.1, @tauri-apps/api 2.13.0 ---
 
 MIT License
 
@@ -11710,7 +11735,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L180] Used by: tauri-plugin-deep-link 2.6.3, tauri-plugin-dialog 2.9.0, tauri-plugin-fs 2.8.0, tauri-plugin-opener 2.7.3, tauri-plugin-updater 2.14.1, tauri-plugin-window-state 2.5.1, @tauri-apps/plugin-dialog 2.9.0, @tauri-apps/plugin-opener 2.7.3 ---
+--- [L181] Used by: tauri-plugin-deep-link 2.6.3, tauri-plugin-dialog 2.9.0, tauri-plugin-fs 2.8.0, tauri-plugin-opener 2.7.3, tauri-plugin-updater 2.14.1, tauri-plugin-window-state 2.5.1, @tauri-apps/plugin-dialog 2.9.0, @tauri-apps/plugin-opener 2.7.3 ---
 
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
@@ -11733,7 +11758,7 @@ PackageDownloadLocation: git+https://github.com/tauri-apps/tauri.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/tauri.git
 Creator: Person: Daniel Thompson-Yvetot
 
---- [L181] Used by: tempfile 3.27.0, xattr 1.6.1 ---
+--- [L182] Used by: tempfile 3.27.0, xattr 1.6.1 ---
 
 Copyright (c) 2015 Steven Allen
 
@@ -11761,7 +11786,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L182] Used by: tendril 0.5.1 ---
+--- [L183] Used by: tendril 0.5.1 ---
 
 Copyright (c) 2015 Keegan McAllister
 
@@ -11789,7 +11814,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L183] Used by: time 0.3.55, time-core 0.1.9, time-macros 0.2.32 ---
+--- [L184] Used by: time 0.3.55, time-core 0.1.9, time-macros 0.2.32 ---
 
 Copyright (c) Jacob Pratt et al.
 
@@ -11811,7 +11836,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L184] Used by: tokio 1.55.0, tokio-util 0.7.19 ---
+--- [L185] Used by: tokio 1.55.0, tokio-util 0.7.19 ---
 
 MIT License
 
@@ -11835,7 +11860,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L185] Used by: tokio-macros 2.7.2 ---
+--- [L186] Used by: tokio-macros 2.7.2 ---
 
 MIT License
 
@@ -11860,7 +11885,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L186] Used by: tokio-rustls 0.26.6 ---
+--- [L187] Used by: tokio-rustls 0.26.6 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -12064,7 +12089,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L187] Used by: tokio-rustls 0.26.6 ---
+--- [L188] Used by: tokio-rustls 0.26.6 ---
 
 Copyright (c) 2017 quininer kel
 
@@ -12092,7 +12117,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L188] Used by: tower 0.5.3, tower-layer 0.3.3, tower-service 0.3.3 ---
+--- [L189] Used by: tower 0.5.3, tower-layer 0.3.3, tower-service 0.3.3 ---
 
 Copyright (c) 2019 Tower Contributors
 
@@ -12120,7 +12145,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L189] Used by: tower-http 0.6.11 ---
+--- [L190] Used by: tower-http 0.6.11 ---
 
 Copyright (c) 2019-2021 Tower Contributors
 
@@ -12148,7 +12173,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L190] Used by: tracing 0.1.45, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24 ---
+--- [L191] Used by: tracing 0.1.45, tracing-attributes 0.1.32, tracing-core 0.1.36, tracing-log 0.2.0, tracing-subscriber 0.3.24 ---
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -12176,7 +12201,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L191] Used by: tray-icon 0.27.0 ---
+--- [L192] Used by: tray-icon 0.27.0 ---
 
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
@@ -12198,7 +12223,7 @@ PackageDownloadLocation: git+https://github.com/tauri-apps/tray-icon.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/tray-icon.git
 Creator: Person: Daniel Thompson-Yvetot
 
---- [L192] Used by: try-lock 0.2.5 ---
+--- [L193] Used by: try-lock 0.2.5 ---
 
 Copyright (c) 2018-2023 Sean McArthur
 Copyright (c) 2016 Alex Crichton
@@ -12221,7 +12246,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L193] Used by: tungstenite 0.30.0 ---
+--- [L194] Used by: tungstenite 0.30.0 ---
 
 Copyright (c) 2017 Alexey Galakhov
 Copyright (c) 2016 Jason Housley
@@ -12244,11 +12269,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L194] Used by: typenum 1.20.1 ---
+--- [L195] Used by: typenum 1.20.1 ---
 
 MIT OR Apache-2.0
 
---- [L195] Used by: typenum 1.20.1 ---
+--- [L196] Used by: typenum 1.20.1 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -12452,7 +12477,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L196] Used by: typenum 1.20.1 ---
+--- [L197] Used by: typenum 1.20.1 ---
 
 The MIT License (MIT)
 
@@ -12476,7 +12501,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L197] Used by: unicode-ident 1.0.26 ---
+--- [L198] Used by: unicode-ident 1.0.26 ---
 
 UNICODE LICENSE V3
 
@@ -12518,7 +12543,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
---- [L198] Used by: untrusted 0.9.0 ---
+--- [L199] Used by: untrusted 0.9.0 ---
 
 // Copyright 2015-2016 Brian Smith.
 //
@@ -12534,7 +12559,7 @@ authorization of the copyright holder.
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
---- [L199] Used by: urlpattern 0.6.0 ---
+--- [L200] Used by: urlpattern 0.6.0 ---
 
 MIT License
 
@@ -12558,7 +12583,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L200] Used by: utf8_iter 1.0.4 ---
+--- [L201] Used by: utf8_iter 1.0.4 ---
 
 Copyright Mozilla Foundation
 
@@ -12586,7 +12611,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L201] Used by: uuid 1.30.0 ---
+--- [L202] Used by: uuid 1.30.0 ---
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
@@ -12615,7 +12640,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L202] Used by: vte 0.14.1 ---
+--- [L203] Used by: vte 0.14.1 ---
 
 Copyright (c) 2016 Joe Wilm
 
@@ -12643,7 +12668,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L203] Used by: want 0.3.1 ---
+--- [L204] Used by: want 0.3.1 ---
 
 Copyright (c) 2018-2019 Sean McArthur
 
@@ -12665,7 +12690,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L204] Used by: web-time 1.1.0 ---
+--- [L205] Used by: web-time 1.1.0 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -12869,7 +12894,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- [L205] Used by: web-time 1.1.0 ---
+--- [L206] Used by: web-time 1.1.0 ---
 
 MIT License
 
@@ -12893,7 +12918,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L206] Used by: window-vibrancy 0.8.1 ---
+--- [L207] Used by: window-vibrancy 0.8.1 ---
 
 MIT License
 
@@ -12917,7 +12942,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L207] Used by: window-vibrancy 0.8.1 ---
+--- [L208] Used by: window-vibrancy 0.8.1 ---
 
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
@@ -12939,7 +12964,7 @@ PackageDownloadLocation: git+https://github.com/tauri-apps/window-vibrancy.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/window-vibrancy.git
 Creator: Person: Daniel Thompson-Yvetot
 
---- [L208] Used by: winnow 1.0.4 ---
+--- [L209] Used by: winnow 1.0.4 ---
 
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of this software and associated documentation files (the
@@ -12960,7 +12985,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L209] Used by: wry 0.58.2 ---
+--- [L210] Used by: wry 0.58.2 ---
 
 MIT License
 
@@ -12984,7 +13009,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L210] Used by: wry 0.58.2 ---
+--- [L211] Used by: wry 0.58.2 ---
 
 SPDXVersion: SPDX-2.1
 DataLicense: CC0-1.0
@@ -13007,7 +13032,7 @@ PackageDownloadLocation: git+https://github.com/tauri-apps/wry.git
 PackageDownloadLocation: git+ssh://github.com/tauri-apps/wry.git
 Creator: Person: Daniel Thompson-Yvetot
 
---- [L211] Used by: zerocopy 0.8.59 ---
+--- [L212] Used by: zerocopy 0.8.59 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -13211,7 +13236,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- [L212] Used by: zerocopy 0.8.59 ---
+--- [L213] Used by: zerocopy 0.8.59 ---
 
 Copyright 2019 The Fuchsia Authors.
 
@@ -13238,7 +13263,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L213] Used by: zerocopy 0.8.59 ---
+--- [L214] Used by: zerocopy 0.8.59 ---
 
 Copyright 2023 The Fuchsia Authors
 
@@ -13266,7 +13291,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L214] Used by: zeroize 1.9.1 ---
+--- [L215] Used by: zeroize 1.9.1 ---
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 
@@ -13294,7 +13319,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- [L215] Used by: zlib-rs 0.6.8 ---
+--- [L216] Used by: zlib-rs 0.6.8 ---
 
 (C) 2024 Trifecta Tech Foundation
 
@@ -13316,7 +13341,7 @@ freely, subject to the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
---- [L216] Used by: @dagrejs/dagre 3.1.4, @dagrejs/graphlib 4.0.8 ---
+--- [L217] Used by: @dagrejs/dagre 3.1.4, @dagrejs/graphlib 4.0.8 ---
 
 Copyright (c) 2012-2014 Chris Pettitt
 
@@ -13338,7 +13363,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L217] Used by: @floating-ui/core 1.8.0, @floating-ui/dom 1.8.0, @floating-ui/react 0.26.28, @floating-ui/react-dom 2.1.9, @floating-ui/utils 0.2.12 ---
+--- [L218] Used by: @floating-ui/core 1.8.0, @floating-ui/dom 1.8.0, @floating-ui/react 0.26.28, @floating-ui/react-dom 2.1.9, @floating-ui/utils 0.2.12 ---
 
 MIT License
 
@@ -13361,7 +13386,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L218] Used by: @headlessui/react 2.2.10 ---
+--- [L219] Used by: @headlessui/react 2.2.10 ---
 
 MIT License
 
@@ -13385,7 +13410,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L219] Used by: @internationalized/date 3.12.4, @internationalized/number 3.6.8, @internationalized/string 3.2.10, @react-aria/focus 3.22.1, @react-aria/interactions 3.28.1, @react-types/shared 3.36.1, react-aria 3.52.1, react-stately 3.50.0 ---
+--- [L220] Used by: @internationalized/date 3.12.4, @internationalized/number 3.6.8, @internationalized/string 3.2.10, @react-aria/focus 3.22.1, @react-aria/interactions 3.28.1, @react-types/shared 3.36.1, react-aria 3.52.1, react-stately 3.50.0 ---
 
 Apache License
                            Version 2.0, January 2004
@@ -13589,7 +13614,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- [L220] Used by: @mermaid-js/core 13.0.0, @mermaid-js/diagram-agentflow 13.0.0, @mermaid-js/diagram-architecture 13.0.0, @mermaid-js/diagram-block 13.0.0, @mermaid-js/diagram-c4 13.0.0, @mermaid-js/diagram-class 13.0.0, @mermaid-js/diagram-cynefin 13.0.0, @mermaid-js/diagram-er 13.0.0, @mermaid-js/diagram-eventmodeling 13.0.0, @mermaid-js/diagram-flowchart 13.0.0, @mermaid-js/diagram-gantt 13.0.0, @mermaid-js/diagram-gitgraph 13.0.0, @mermaid-js/diagram-info 13.0.0, @mermaid-js/diagram-ishikawa 13.0.0, @mermaid-js/diagram-journey 13.0.0, @mermaid-js/diagram-json 13.0.0, @mermaid-js/diagram-kanban 13.0.0, @mermaid-js/diagram-mindmap 13.0.0, @mermaid-js/diagram-packet 13.0.0, @mermaid-js/diagram-pie 13.0.0, @mermaid-js/diagram-quadrant 13.0.0, @mermaid-js/diagram-radar 13.0.0, @mermaid-js/diagram-railroad 13.0.0, @mermaid-js/diagram-requirement 13.0.0, @mermaid-js/diagram-sankey 13.0.0, @mermaid-js/diagram-sequence 13.0.0, @mermaid-js/diagram-state 13.0.0, @mermaid-js/diagram-timeline 13.0.0, @mermaid-js/diagram-treemap 13.0.0, @mermaid-js/diagram-treeview 13.0.0, @mermaid-js/diagram-usecase 13.0.0, @mermaid-js/diagram-venn 13.0.0, @mermaid-js/diagram-wardley 13.0.0, @mermaid-js/diagram-xychart 13.0.0, @mermaid-js/diagram-zenuml 13.0.0, @mermaid-js/mermaid-base 13.0.0, @mermaid-js/shared 13.0.0, mermaid 13.0.0 ---
+--- [L221] Used by: @mermaid-js/core 13.0.0, @mermaid-js/diagram-agentflow 13.0.0, @mermaid-js/diagram-architecture 13.0.0, @mermaid-js/diagram-block 13.0.0, @mermaid-js/diagram-c4 13.0.0, @mermaid-js/diagram-class 13.0.0, @mermaid-js/diagram-cynefin 13.0.0, @mermaid-js/diagram-er 13.0.0, @mermaid-js/diagram-eventmodeling 13.0.0, @mermaid-js/diagram-flowchart 13.0.0, @mermaid-js/diagram-gantt 13.0.0, @mermaid-js/diagram-gitgraph 13.0.0, @mermaid-js/diagram-info 13.0.0, @mermaid-js/diagram-ishikawa 13.0.0, @mermaid-js/diagram-journey 13.0.0, @mermaid-js/diagram-json 13.0.0, @mermaid-js/diagram-kanban 13.0.0, @mermaid-js/diagram-mindmap 13.0.0, @mermaid-js/diagram-packet 13.0.0, @mermaid-js/diagram-pie 13.0.0, @mermaid-js/diagram-quadrant 13.0.0, @mermaid-js/diagram-radar 13.0.0, @mermaid-js/diagram-railroad 13.0.0, @mermaid-js/diagram-requirement 13.0.0, @mermaid-js/diagram-sankey 13.0.0, @mermaid-js/diagram-sequence 13.0.0, @mermaid-js/diagram-state 13.0.0, @mermaid-js/diagram-timeline 13.0.0, @mermaid-js/diagram-treemap 13.0.0, @mermaid-js/diagram-treeview 13.0.0, @mermaid-js/diagram-usecase 13.0.0, @mermaid-js/diagram-venn 13.0.0, @mermaid-js/diagram-wardley 13.0.0, @mermaid-js/diagram-xychart 13.0.0, @mermaid-js/diagram-zenuml 13.0.0, @mermaid-js/mermaid-base 13.0.0, @mermaid-js/shared 13.0.0, mermaid 13.0.0 ---
 
 The MIT License (MIT)
 
@@ -13613,7 +13638,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L221] Used by: @swc/helpers 0.5.23 ---
+--- [L222] Used by: @swc/helpers 0.5.23 ---
 
 Apache License
                         Version 2.0, January 2004
@@ -13817,7 +13842,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- [L222] Used by: @tanstack/query-core 5.108.7, @tanstack/react-query 5.108.7, @tanstack/react-virtual 3.14.13, @tanstack/virtual-core 3.17.11 ---
+--- [L223] Used by: @tanstack/query-core 5.108.7, @tanstack/react-query 5.108.7, @tanstack/react-virtual 3.14.13, @tanstack/virtual-core 3.17.11 ---
 
 MIT License
 
@@ -13841,7 +13866,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L223] Used by: @xterm/addon-fit 0.11.0 ---
+--- [L224] Used by: @xterm/addon-fit 0.11.0 ---
 
 Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -13863,7 +13888,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L224] Used by: @xterm/xterm 6.0.0 ---
+--- [L225] Used by: @xterm/xterm 6.0.0 ---
 
 Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
@@ -13887,7 +13912,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L225] Used by: @xyflow/react 13.1.0, @xyflow/system 1.0.2 ---
+--- [L226] Used by: @xyflow/react 13.1.0, @xyflow/system 1.0.2 ---
 
 MIT License
 
@@ -13911,7 +13936,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L226] Used by: aria-hidden 1.2.6 ---
+--- [L227] Used by: aria-hidden 1.2.6 ---
 
 MIT License
 
@@ -13935,7 +13960,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L227] Used by: classcat 5.0.5 ---
+--- [L228] Used by: classcat 5.0.5 ---
 
 Copyright © Jorge Bucaran <<https://jorgebucaran.com>>
 
@@ -13945,7 +13970,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L228] Used by: clsx 2.1.1 ---
+--- [L229] Used by: clsx 2.1.1 ---
 
 MIT License
 
@@ -13957,7 +13982,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L229] Used by: commander 15.0.0 ---
+--- [L230] Used by: commander 15.0.0 ---
 
 (The MIT License)
 
@@ -13982,7 +14007,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- [L230] Used by: d3-color 3.1.0 ---
+--- [L231] Used by: d3-color 3.1.0 ---
 
 Copyright 2010-2022 Mike Bostock
 
@@ -13998,7 +14023,7 @@ OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
---- [L231] Used by: d3-dispatch 3.0.1, d3-drag 3.0.0, d3-interpolate 3.0.1, d3-selection 3.0.0, d3-timer 3.0.1, d3-transition 3.0.1, d3-zoom 3.0.0 ---
+--- [L232] Used by: d3-dispatch 3.0.1, d3-drag 3.0.0, d3-interpolate 3.0.1, d3-selection 3.0.0, d3-timer 3.0.1, d3-transition 3.0.1, d3-zoom 3.0.0 ---
 
 Copyright 2010-2021 Mike Bostock
 
@@ -14014,7 +14039,7 @@ OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
---- [L232] Used by: d3-ease 3.0.1 ---
+--- [L233] Used by: d3-ease 3.0.1 ---
 
 Copyright 2010-2021 Mike Bostock
 Copyright 2001 Robert Penner
@@ -14045,7 +14070,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L233] Used by: dockview 8.11.1, dockview-core 8.11.1, dockview-react 8.11.1 ---
+--- [L234] Used by: dockview 8.11.1, dockview-core 8.11.1, dockview-react 8.11.1 ---
 
 MIT License
 
@@ -14069,7 +14094,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L234] Used by: highlight.js 11.12.0 ---
+--- [L235] Used by: highlight.js 11.12.0 ---
 
 BSD 3-Clause License
 
@@ -14101,7 +14126,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- [L235] Used by: katex 0.19.1 ---
+--- [L236] Used by: katex 0.19.1 ---
 
 The MIT License (MIT)
 
@@ -14125,7 +14150,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L236] Used by: react 19.3.1, react-dom 19.3.1, scheduler 0.28.0, use-sync-external-store 1.7.0 ---
+--- [L237] Used by: react 19.3.1, react-dom 19.3.1, scheduler 0.28.0, use-sync-external-store 1.7.0 ---
 
 MIT License
 
@@ -14149,7 +14174,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L237] Used by: tabbable 6.5.0 ---
+--- [L238] Used by: tabbable 6.5.0 ---
 
 The MIT License (MIT)
 
@@ -14173,7 +14198,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- [L238] Used by: three 0.187.0 ---
+--- [L239] Used by: three 0.187.0 ---
 
 The MIT License
 
@@ -14197,7 +14222,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- [L239] Used by: tslib 2.8.1 ---
+--- [L240] Used by: tslib 2.8.1 ---
 
 Copyright (c) Microsoft Corporation.
 
@@ -14212,7 +14237,7 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
---- [L240] Used by: zustand 5.1.0 ---
+--- [L241] Used by: zustand 5.1.0 ---
 
 MIT License
 

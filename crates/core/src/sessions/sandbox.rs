@@ -467,7 +467,7 @@ impl Core {
                 temp: &temp,
                 home: home.as_deref(),
                 cargo_home: cargo_home.as_deref(),
-                path_env: &self.deps.tools.path_env,
+                path_env: &self.agent_path.value,
                 toolchains: &toolchains,
                 shared_temp: &shared,
             },
@@ -610,7 +610,7 @@ fn rule(
     Ok(())
 }
 
-fn shell_quote(arg: &str) -> String {
+pub(super) fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 

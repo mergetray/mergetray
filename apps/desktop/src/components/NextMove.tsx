@@ -13,6 +13,7 @@ import type { SessionId } from "../bindings/SessionId";
 import type { StreamId } from "../bindings/StreamId";
 import type { BadgeTone } from "./Badge";
 import { Button } from "./Button";
+import { CautionButton } from "./CautionButton";
 import { CheckIcon, LinkIcon, PersonIcon, RobotIcon } from "./Icons";
 import { MergeButton } from "./MergeButton";
 import { OpenOnGitHub } from "./OpenOnGitHub";
@@ -53,6 +54,8 @@ interface NextMoveProps {
   onSessionStarted: (id: SessionId) => void;
   /** Opens the commit dialog for the stream's uncommitted files. */
   onCommit: () => void;
+  /** Commits everything, then merges into this main branch. */
+  onCommitAndMerge: (into: string) => void;
   /** Opens the dialog that creates the stream's pull request. */
   onCreatePullRequest: () => void;
   /** Opens the dialog that commits what's here and pushes it to the pull request. */
@@ -104,6 +107,7 @@ export function NextMove({
   onWorkflowStarted,
   onMarkDone,
   onCommit,
+  onCommitAndMerge,
   onCreatePullRequest,
   onUpdatePullRequest,
   streamId,
@@ -247,6 +251,20 @@ export function NextMove({
                   onGo(readiness);
                 },
         };
+      case "commit_and_merge":
+        return {
+          key: action.kind,
+          label: `Commit and merge into ${action.into}`,
+          external: false,
+          run:
+            about === null
+              ? () => {
+                  onCommitAndMerge(action.into);
+                }
+              : () => {
+                  onGo(readiness);
+                },
+        };
       case "open_pull_request":
         return {
           key: action.kind,
@@ -368,8 +386,9 @@ export function NextMove({
             }}
           />
         ) : (
-          <Button
+          <CautionButton
             key={item.key}
+            caution={item.caution}
             variant={item.primary && !demotePrimary ? "solid" : "outline"}
             size="standard"
             disabled={dispatch.isPending || item.unavailable !== null}
@@ -382,7 +401,7 @@ export function NextMove({
               : { title: item.unavailable ?? item.title })}
           >
             {item.label}
-          </Button>
+          </CautionButton>
         ),
       )}
       {reviewing !== null && (

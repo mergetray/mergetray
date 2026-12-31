@@ -96,6 +96,13 @@ impl Core {
         if let Err(error) = self.send_queued_session_messages() {
             errors.push(error.to_string());
         }
+        if let Err(error) = self.restart_after_design_work() {
+            errors.push(error.to_string());
+        }
+        // What an agent or editor changed in an open sketch goes back home.
+        if let Err(error) = self.save_sketches_back() {
+            errors.push(error.to_string());
+        }
         match self.expire_bounded_workflows() {
             Ok(stopped) => pass.stopped = pass.stopped.saturating_add(stopped),
             Err(error) => errors.push(error.to_string()),

@@ -164,17 +164,16 @@ pub(crate) fn fill(node: &mut WorkflowNode, shared: &SharedNode) {
     if !own(NodeSetting::Agent) {
         *provider = settings.provider;
     }
-    // Another agent doesn't have the same models, so it uses its own default.
-    let same_agent = provider.unwrap_or(SessionProvider::Codex)
-        == settings.provider.unwrap_or(SessionProvider::Codex);
+    // Model, effort, and approval level belong to one explicit agent, so
+    // another agent — or Default agent (None) — uses its own default.
+    let same_explicit_agent = provider.is_some() && *provider == settings.provider;
     if !own(NodeSetting::Model) {
-        *model = settings.model.clone().filter(|_| same_agent);
+        *model = settings.model.clone().filter(|_| same_explicit_agent);
     }
     if !own(NodeSetting::Effort) {
-        *effort = settings.effort.clone().filter(|_| same_agent);
+        *effort = settings.effort.clone().filter(|_| same_explicit_agent);
     }
     if !own(NodeSetting::Approval) {
-        let same_explicit_agent = provider.is_some() && *provider == settings.provider;
         *approval_level = settings.approval_level.filter(|_| same_explicit_agent);
     }
 }
@@ -247,25 +246,38 @@ pub(super) fn check_links(
             return Err(CoreError::invalid("Only an agent step can be shared."));
         };
         let mut overrides = link.overrides;
+        let same_agent = provider == shared_provider;
         for (setting, changed) in [
-            (NodeSetting::Agent, provider != shared_provider),
-            // Changing only the agent leaves the node's own model and effort
-            // in an editor. Nobody chose those for the new agent.
+            (NodeSetting::Agent, !same_agent),
+            // Changing only the agent leaves the node's own model, effort, and
+            // approval level in an editor, or clears them to None. Nobody chose
+            // those for the new agent unless they picked a different value.
             (
                 NodeSetting::Model,
-                model != shared_model && *model != shared.settings.model,
+                agent_setting_changed(
+                    same_agent,
+                    model.as_ref(),
+                    shared_model.as_ref(),
+                    shared.settings.model.as_ref(),
+                ),
             ),
             (
                 NodeSetting::Effort,
-                effort != shared_effort && *effort != shared.settings.effort,
+                agent_setting_changed(
+                    same_agent,
+                    effort.as_ref(),
+                    shared_effort.as_ref(),
+                    shared.settings.effort.as_ref(),
+                ),
             ),
             (
                 NodeSetting::Approval,
-                if provider == shared_provider {
-                    approval_level != shared_approval_level
-                } else {
-                    approval_level.is_some()
-                },
+                agent_setting_changed(
+                    same_agent,
+                    approval_level.as_ref(),
+                    shared_approval_level.as_ref(),
+                    shared.settings.approval_level.as_ref(),
+                ),
             ),
         ] {
             if changed && !overrides.contains(&setting) {
@@ -288,7 +300,20 @@ pub(super) fn check_links(
     Ok(())
 }
 
-fn check_settings(settings: &mut SharedNodeSettings) -> Result<(), CoreError> {
+fn agent_setting_changed<T: PartialEq>(
+    same_agent: bool,
+    value: Option<&T>,
+    filled_value: Option<&T>,
+    shared_value: Option<&T>,
+) -> bool {
+    if same_agent {
+        value != filled_value
+    } else {
+        value.is_some() && value != shared_value
+    }
+}
+
+fn check_settings(conn: &Connection, settings: &mut SharedNodeSettings) -> Result<(), CoreError> {
     settings.name = settings.name.trim().to_owned();
     if settings.name.is_empty() {
         return Err(CoreError::invalid("A node needs a name."));
@@ -301,38 +326,25 @@ fn check_settings(settings: &mut SharedNodeSettings) -> Result<(), CoreError> {
     if settings.instructions.trim().is_empty() && settings.task_definition_id.is_none() {
         return Err(CoreError::invalid("A node needs instructions."));
     }
-    if settings.provider.is_none()
-        && (settings.model.is_some()
-            || settings.effort.is_some()
-            || settings.approval_level.is_some())
-    {
-        return Err(CoreError::invalid(
-            "Choose an agent before choosing its model, effort, or approval level.",
-        ));
-    }
-    let effective_provider = settings.provider.unwrap_or(SessionProvider::Codex);
-    crate::sessions::policy::validate(&settings.execution_policy, effective_provider)?;
-    crate::sessions::approval_level::validate(
-        settings.approval_level,
-        effective_provider,
-        &settings.execution_policy,
-    )?;
-    // A task's own schema is checked with each workflow that uses the node.
-    if settings.result_schema.is_some() || settings.task_definition_id.is_none() {
-        let schema = settings
-            .result_schema
-            .as_deref()
-            .map(|text| {
-                serde_json::from_str(text)
-                    .map_err(|error| CoreError::invalid(format!("Invalid result schema: {error}")))
-            })
-            .transpose()?;
-        if let Some(schema) = &schema {
-            crate::sessions::results::validate_schema(schema)?;
-        }
-        super::actions::check_outputs(&settings.outputs, schema.as_ref())?;
-    }
-    Ok(())
+    let default_agent = crate::settings::default_agent(conn)?;
+    super::actions::check_agent_settings(
+        &super::actions::AgentSettings {
+            label: None,
+            provider: settings.provider,
+            model: settings.model.as_deref(),
+            effort: settings.effort.as_deref(),
+            approval_level: settings.approval_level,
+            execution_policy: &settings.execution_policy,
+            result_schema: settings.result_schema.as_deref(),
+            fallback_schema: None,
+            outputs: &settings.outputs,
+            // A task's own schema is checked with each workflow that uses the node.
+            check_schema_and_outputs: settings.result_schema.is_some()
+                || settings.task_definition_id.is_none(),
+            continues_session: false,
+        },
+        default_agent,
+    )
 }
 
 fn update_uses(
@@ -460,8 +472,8 @@ impl Core {
         expected_revision: u32,
         mut settings: SharedNodeSettings,
     ) -> Result<serde_json::Value, CoreError> {
-        check_settings(&mut settings)?;
         let conn = self.lock()?;
+        check_settings(&conn, &mut settings)?;
         let node =
             load(&conn, node_id)?.ok_or_else(|| CoreError::not_found("Shared node", &node_id))?;
         if node.archived_at.is_some() {
@@ -513,7 +525,7 @@ impl Core {
         expected_revision: Option<u32>,
         mut settings: SharedNodeSettings,
     ) -> Result<ActionOutcome, CoreError> {
-        check_settings(&mut settings)?;
+        check_settings(tx, &mut settings)?;
         let now = self.now();
         let node = match node_id {
             None => SharedNode {

@@ -138,6 +138,12 @@ impl Action {
             | Action::ClearOpenAiKey
             | Action::SetDingusPersona { .. }
             | Action::ResetDingusPersona
+            | Action::SaveDingusSkin { .. }
+            | Action::RenameDingusSkin { .. }
+            | Action::DescribeDingusSkin { .. }
+            | Action::DeleteDingusSkin { .. }
+            | Action::UseDingusSkin { .. }
+            | Action::ImportDingusSkin { .. }
             | Action::SetRemoteAccessConfig { .. }
             | Action::CreatePairingCode
             | Action::CancelPairingCode
@@ -183,7 +189,16 @@ impl Action {
                 denial: "Only a person can update the app.",
                 ..HUMAN
             },
-            Action::CommentOnPullRequest { stream_id, .. }
+            Action::MergeIntoBase { stream_id }
+            | Action::CommitAndMergeIntoBase { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can merge into the main branch.",
+                wakes_runner: true,
+                ..HUMAN
+            },
+            // A workflow's commit step commits what its agents left.
+            Action::CommitChanges { stream_id, .. }
+            | Action::CommentOnPullRequest { stream_id, .. }
             | Action::PullLatest { stream_id, .. }
             | Action::RecreateEnvironment { stream_id, .. }
             | Action::RequestReview { stream_id, .. } => Policy {
@@ -196,7 +211,6 @@ impl Action {
             | Action::MarkPullRequestReady { stream_id, .. }
             | Action::ClosePullRequest { stream_id, .. }
             | Action::ReopenPullRequest { stream_id, .. }
-            | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::EditPageStyles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }
@@ -217,6 +231,18 @@ impl Action {
             | Action::StartPreview { stream_id, .. }
             | Action::OpenTerminal { stream_id, .. }
             | Action::SetUpPreview { stream_id, .. }
+            | Action::DetectDesignSystem { stream_id, .. }
+            | Action::CreateDesignSystem { stream_id, .. }
+            | Action::CreateSketch { stream_id, .. }
+            | Action::RenameSketch { stream_id, .. }
+            | Action::ReorderSketches { stream_id, .. }
+            | Action::DeleteSketch { stream_id, .. }
+            | Action::OpenSketch { stream_id, .. }
+            | Action::EditDraft { stream_id, .. }
+            | Action::UndoDraft { stream_id, .. }
+            | Action::StampDraftIds { stream_id, .. }
+            | Action::ConvertDraft { stream_id, .. }
+            | Action::AddDesignTokens { stream_id, .. }
             | Action::StartAgentTask { stream_id, .. }
             | Action::StartIssueWork { stream_id, .. }
             | Action::RespondToIssueComment { stream_id, .. }
@@ -374,6 +400,11 @@ impl Action {
                 denial: "Only a person can change a stream's workflow.",
                 ..HUMAN
             },
+            Action::SetStreamPinned { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can pin or unpin a stream.",
+                ..HUMAN
+            },
             Action::SetAttention { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::StreamTree(*stream_id),
@@ -450,6 +481,14 @@ impl Action {
             Action::SimulatorInput { stream_id, .. } => Policy {
                 stream_id: Some(*stream_id),
                 agent: AgentScope::ReviewStream(*stream_id),
+                ..HUMAN
+            },
+            // An agent restarts its own stream's servers, to check what it
+            // added; MergeTray does too, after an agent writes a design system.
+            Action::RestartPreview { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                agent: AgentScope::Preview,
+                automation: true,
                 ..HUMAN
             },
             Action::StopPreview { stream_id, .. } | Action::SavePreviewSetup { stream_id, .. } => {
@@ -798,7 +837,9 @@ impl Core {
         }
         Ok(if let Action::SavePreviewSetup { stream_id, .. } = action {
             *stream_id == session.stream_id && self.is_preview_setup(session.id)?
-        } else if let Action::StopPreview { stream_id, .. } = action {
+        } else if let Action::StopPreview { stream_id, .. }
+        | Action::RestartPreview { stream_id, .. } = action
+        {
             *stream_id == session.stream_id
         } else {
             false

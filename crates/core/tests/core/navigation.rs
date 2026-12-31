@@ -110,16 +110,19 @@ fn only_the_oracle_can_open_views_in_the_window() {
                 stream_id: target,
                 tab: Some(StreamTab::PullRequest),
                 session_id: None,
+                file: None,
             },
             OpenTarget::Stream {
                 stream_id: target,
                 tab: Some(StreamTab::Sessions),
                 session_id: Some(worker.id),
+                file: None,
             },
             OpenTarget::Stream {
                 stream_id: target,
                 tab: None,
                 session_id: None,
+                file: None,
             },
         ]
     );

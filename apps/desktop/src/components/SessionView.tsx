@@ -1813,8 +1813,6 @@ const ConversationTurn = memo(function ConversationTurn({
     const images: SessionItemRecord[] = [];
     const output: SessionItemRecord[] = [];
     const warnings: SessionItemRecord[] = [];
-    // Dingus's quick spoken reaction: right after the prompt, before the work.
-    const acknowledgements: SessionItemRecord[] = [];
     const changes: SessionItemRecord[] = [];
     const activity: SessionItemRecord[] = [];
     // In a chat: what was said after the prompt, in order.
@@ -1835,7 +1833,6 @@ const ConversationTurn = memo(function ConversationTurn({
         if (prompts.length === 0) prompts.push(record);
         else (chat ? baseSaid : activity).push(record);
       } else if (item.type === "warning") warnings.push(record);
-      else if (item.type === "acknowledgement") acknowledgements.push(record);
       // Images sit above the work so live activity streams below them.
       else if (item.type === "tool_image") images.push(record);
       else if (item.type === "agent_message" && (item.finalAnswer || chat)) {
@@ -1855,7 +1852,6 @@ const ConversationTurn = memo(function ConversationTurn({
       images,
       output,
       warnings,
-      acknowledgements,
       changes,
       activity,
       baseSaid,
@@ -1874,7 +1870,6 @@ const ConversationTurn = memo(function ConversationTurn({
     images,
     output,
     warnings,
-    acknowledgements,
     changes,
     activity,
     baseSaid,
@@ -2047,9 +2042,6 @@ const ConversationTurn = memo(function ConversationTurn({
       {prompts.map((record) => (
         <TranscriptItem key={chat ? "prompt" : record.itemId} item={record.item} agent={agent} />
       ))}
-      {acknowledgements.map((record) => (
-        <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
-      ))}
       {attached}
       {warnings.map((record) => (
         <TranscriptItem key={record.itemId} item={record.item} agent={agent} />
@@ -2208,7 +2200,6 @@ function activityHint(item: SessionItem): string | null {
       return "Writing";
     case "plan":
     case "warning":
-    case "acknowledgement":
     case "user_message":
     case "tool_image":
     case "turn_diff":
@@ -2306,7 +2297,7 @@ function ApprovalCard({
         )}
         {request.configuration !== null && (
           <details>
-            <summary>Review change</summary>
+            <summary className="cursor-pointer">Review change</summary>
             <pre className="approval-command">{JSON.stringify(request.configuration, null, 2)}</pre>
           </details>
         )}
@@ -2565,13 +2556,6 @@ const TranscriptItem = memo(function TranscriptItem({
   switch (item.type) {
     case "warning":
       return <Notice tone="warning">{item.text}</Notice>;
-    case "acknowledgement":
-      // Dingus's quick spoken reaction, before he gets to work.
-      return (
-        <div className="message message-acknowledgement">
-          <Prose text={item.text} />
-        </div>
-      );
     case "user_message":
       return (
         <div className="message message-user">

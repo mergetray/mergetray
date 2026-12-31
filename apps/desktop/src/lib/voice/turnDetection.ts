@@ -2,6 +2,7 @@
  * Hearing when the person talks to Dingus, from mic levels alone. Pure: the
  * caller feeds it a level and the time for each short audio frame.
  */
+import type { OracleVoicePause } from "../../bindings/OracleVoicePause";
 
 /** Whether Dingus is quiet (listening) or talking (so it takes more to count). */
 export type DetectorMode = "listening" | "speaking";
@@ -13,6 +14,22 @@ export type DetectorEvent =
   | { type: "speech_end"; durationMs: number }
   /** Too short to be words: throw it away. */
   | { type: "dropped" };
+
+export interface PauseTiming {
+  /** A pause this long ends the turn when the words so far sound finished. */
+  finishedPauseMs: number;
+  /** The longest pause before the turn ends anyway, however unfinished it sounds. */
+  endSilenceMs: number;
+}
+
+/** Silence thresholds for each pause preset. */
+export const VOICE_PAUSE_TIMINGS: Record<OracleVoicePause, PauseTiming> = {
+  quick: { finishedPauseMs: 1000, endSilenceMs: 3000 },
+  balanced: { finishedPauseMs: 1500, endSilenceMs: 4500 },
+  patient: { finishedPauseMs: 2500, endSilenceMs: 6000 },
+};
+
+export const DEFAULT_VOICE_PAUSE: OracleVoicePause = "balanced";
 
 export interface DetectorConfig {
   /** The lowest level that can start speech while Dingus is quiet. */
@@ -31,8 +48,8 @@ export interface DetectorConfig {
   endSilenceMs: number;
   /** Anything shorter is a cough or a click. */
   minSpeechMs: number;
-  /** A turn this long is sent even without a pause. */
-  maxSpeechMs: number;
+  /** Optional cap on continuous speech; null lets a person talk until they pause. */
+  maxSpeechMs: number | null;
 }
 
 export const DEFAULT_DETECTOR: DetectorConfig = {
@@ -42,10 +59,10 @@ export const DEFAULT_DETECTOR: DetectorConfig = {
   interruptMargin: 0.25,
   endLevel: 0.08,
   startMs: 120,
-  // Long enough to think mid-sentence; a finished sentence ends much sooner.
-  endSilenceMs: 2500,
+  // Long enough to think mid-sentence; a finished sentence ends sooner.
+  endSilenceMs: VOICE_PAUSE_TIMINGS[DEFAULT_VOICE_PAUSE].endSilenceMs,
   minSpeechMs: 300,
-  maxSpeechMs: 30_000,
+  maxSpeechMs: null,
 };
 
 /** A frame's loudness (RMS of samples in -1…1) as a level from 0 (−50 dB) to 1 (0 dB). */
@@ -56,7 +73,7 @@ export function levelOf(rms: number): number {
 }
 
 export class TurnDetector {
-  private readonly config: DetectorConfig;
+  private config: DetectorConfig;
   /** The room's noise, learned while nobody talks. */
   private floor = 0;
   private seeded = false;
@@ -66,6 +83,11 @@ export class TurnDetector {
 
   constructor(config: Partial<DetectorConfig> = {}) {
     this.config = { ...DEFAULT_DETECTOR, ...config };
+  }
+
+  /** Updates detector thresholds in place (for example when the pause setting changes). */
+  configure(config: Partial<DetectorConfig>): void {
+    this.config = { ...this.config, ...config };
   }
 
   /** Whether the person is talking right now. */
@@ -108,7 +130,7 @@ export class TurnDetector {
     }
 
     const started = this.speechSince;
-    if (now - started >= c.maxSpeechMs) {
+    if (c.maxSpeechMs !== null && now - started >= c.maxSpeechMs) {
       this.reset();
       return { type: "speech_end", durationMs: now - started };
     }
@@ -188,6 +210,30 @@ const TRAILING = new Set([
   "just",
   "maybe",
   "er",
+  "hmm",
+  "mm",
+  "our",
+  "their",
+  "its",
+  "while",
+  "unless",
+  "whether",
+  "although",
+  "until",
+  "i'm",
+  "we're",
+  "you're",
+  "they're",
+  "it's",
+  "let's",
+  "i'll",
+  "we'll",
+  "i've",
+  "we've",
+  "i'd",
+  "we'd",
+  "there's",
+  "here's",
 ]);
 
 /**

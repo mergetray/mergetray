@@ -294,14 +294,25 @@ it("shows a wakeup as from MergeTray, not the person", async () => {
   ];
   detail.items = [
     {
+      itemId: "person",
+      turnId: "turn",
+      completedAt: 1,
+      item: { type: "user_message", text: "MergeTray: fix the sidebar" },
+    },
+    {
       itemId: "wake",
       turnId: "turn",
       completedAt: 1,
-      item: { type: "user_message", text: "MergeTray: something you were watching happened." },
+      item: {
+        type: "user_message",
+        text: "MergeTray: something you were watching happened.\n\nEvents:\n- session_failed",
+      },
     },
   ];
   await mountSession();
-  expect(host.querySelector(".message-user .message-author")?.textContent).toBe("MergeTray");
+  expect(
+    [...host.querySelectorAll(".message-user .message-author")].map((el) => el.textContent),
+  ).toEqual(["You", "MergeTray"]);
 });
 
 it("follows content growth until the reader scrolls up and resumes at the bottom", async () => {

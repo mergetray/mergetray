@@ -402,7 +402,7 @@ mod tests {
         let schema: Value =
             serde_json::from_str(include_str!("configuration.json")).expect("configuration.json");
         let listed = person_started_rules(&schema);
-        let binding = include_str!("../../../../apps/desktop/src/bindings/RuleId.ts");
+        let binding = <RuleId as ts_rs::TS>::decl(&ts_rs::Config::default());
         let declared: Vec<String> = binding
             .split('"')
             .skip(1)
@@ -411,7 +411,7 @@ mod tests {
             .collect();
         assert!(
             declared.iter().all(|rule| RuleId::parse(rule).is_some()),
-            "RuleId.ts is out of date: run pnpm bindings"
+            "RuleId declaration contains an unknown rule"
         );
         assert_eq!(listed, declared);
     }

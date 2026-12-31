@@ -314,8 +314,7 @@ fn describe(event: &Event) -> Result<String, CoreError> {
     Ok(line)
 }
 
-/// The message that wakes the session. The interface labels messages that
-/// start with "MergeTray: " as MergeTray's (`lib/eventWatch.ts`).
+/// The interface recognizes this message's header in `lib/eventWatch.ts`.
 fn message(events: &[Event], targets: &[TargetState], cursor: i64) -> Result<String, CoreError> {
     let mut text = "MergeTray: something you were watching happened.\n\nEvents:\n".to_owned();
     for event in events.iter().take(MAX_LISTED_EVENTS) {

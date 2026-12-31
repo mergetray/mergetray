@@ -79,6 +79,21 @@ pub enum Request {
     OracleStream,
     /// What a new Dingus conversation would be told, part by part.
     DingusPrompt,
+    /// The saved Dingus skins and the one in use.
+    DingusSkins,
+    /// Has the default agent write a skin from a description, or revise
+    /// `previous` as `feedback` asks. Nothing is saved.
+    GenerateDingusSkin {
+        description: String,
+        #[serde(default)]
+        previous: Option<String>,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
+    /// A saved skin as a file to share.
+    ExportDingusSkin {
+        skin_id: crate::ids::DingusSkinId,
+    },
     StreamCode {
         stream_id: StreamId,
         scope: CodeScope,
@@ -218,6 +233,9 @@ pub enum Response {
     Streams(Vec<StreamSummary>),
     OracleStream(Option<Box<StreamDetail>>),
     DingusPrompt(Box<crate::sessions::DingusPrompt>),
+    DingusSkins(crate::dingus_skins::DingusSkins),
+    DingusSkinDraft(crate::dingus_skins::DingusSkinDraft),
+    DingusSkinFile(crate::dingus_skins::DingusSkinFile),
     StreamCode(Option<StreamCode>),
     StreamDetail(Box<StreamDetail>),
     StreamSessions(Vec<SessionSummary>),
@@ -274,6 +292,9 @@ impl Response {
             Self::Streams(value) => serde_json::to_value(value),
             Self::OracleStream(value) => serde_json::to_value(value),
             Self::DingusPrompt(value) => serde_json::to_value(value),
+            Self::DingusSkins(value) => serde_json::to_value(value),
+            Self::DingusSkinDraft(value) => serde_json::to_value(value),
+            Self::DingusSkinFile(value) => serde_json::to_value(value),
             Self::StreamCode(value) => serde_json::to_value(value),
             Self::StreamDetail(value) => serde_json::to_value(value),
             Self::StreamSessions(value) => serde_json::to_value(value),
@@ -365,6 +386,19 @@ impl Core {
             Request::ListStreams => Response::Streams(self.list_streams()?),
             Request::OracleStream => Response::OracleStream(self.oracle_stream()?.map(Box::new)),
             Request::DingusPrompt => Response::DingusPrompt(Box::new(self.dingus_prompt()?)),
+            Request::DingusSkins => Response::DingusSkins(self.dingus_skins()?),
+            Request::GenerateDingusSkin {
+                description,
+                previous,
+                feedback,
+            } => Response::DingusSkinDraft(self.generate_dingus_skin(
+                &description,
+                previous.as_deref(),
+                feedback.as_deref(),
+            )?),
+            Request::ExportDingusSkin { skin_id } => {
+                Response::DingusSkinFile(self.export_dingus_skin(skin_id)?)
+            }
             Request::StreamCode { stream_id, scope } => {
                 Response::StreamCode(self.stream_code(stream_id, scope)?)
             }

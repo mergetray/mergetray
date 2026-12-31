@@ -243,6 +243,10 @@ pub enum EventPayload {
         from: crate::domain::StreamKind,
         to: crate::domain::StreamKind,
     },
+    /// The stream was pinned to, or unpinned from, the top of the sidebar.
+    StreamPinnedChanged {
+        pinned: bool,
+    },
     SourceLinked {
         external_id: String,
         url: String,
@@ -285,6 +289,13 @@ pub enum EventPayload {
         sha: String,
         title: String,
         files: u32,
+    },
+    /// A person merged the stream's branch into the repository's main branch
+    /// in its main checkout, which is now at `sha`.
+    MergedLocally {
+        branch: String,
+        into: String,
+        sha: String,
     },
     EnvironmentPulled {
         environment_id: EnvironmentId,
@@ -414,6 +425,27 @@ pub enum EventPayload {
         number: u32,
         changes: Vec<PullRequestChange>,
     },
+    /// A person made a sketch: a free design board of the repository's.
+    SketchCreated {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    SketchRenamed {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    SketchesReordered {
+        sketch_ids: Vec<crate::ids::SketchId>,
+    },
+    SketchDeleted {
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    /// A person opened a sketch in this stream, from the one that had it open.
+    SketchOpened {
+        sketch_id: crate::ids::SketchId,
+        from_stream_id: Option<StreamId>,
+    },
     /// A person added or changed a trigger.
     TriggerSaved {
         trigger_id: TriggerId,
@@ -529,6 +561,7 @@ impl EventPayload {
             Self::NoteCleared { .. } => "note_cleared",
             Self::WorkTypeChanged { .. } => "work_type_changed",
             Self::StreamKindChanged { .. } => "stream_kind_changed",
+            Self::StreamPinnedChanged { .. } => "stream_pinned_changed",
             Self::SourceLinked { .. } => "source_linked",
             Self::SourceUnlinked { .. } => "source_unlinked",
             Self::EnvironmentCreated { .. } => "environment_created",
@@ -538,6 +571,7 @@ impl EventPayload {
             Self::WorktreesPruned { .. } => "worktrees_pruned",
             Self::EnvironmentRecreated { .. } => "environment_recreated",
             Self::ChangesCommitted { .. } => "changes_committed",
+            Self::MergedLocally { .. } => "merged_locally",
             Self::EnvironmentPulled { .. } => "environment_pulled",
             Self::TerminalOpened { .. } => "terminal_opened",
             Self::TerminalClosed { .. } => "terminal_closed",
@@ -569,6 +603,11 @@ impl EventPayload {
             Self::SessionNeedsYou { .. } => "session_needs_you",
             Self::PullRequestAttached { .. } => "pull_request_attached",
             Self::PullRequestChanged { .. } => "pull_request_changed",
+            Self::SketchCreated { .. } => "sketch_created",
+            Self::SketchRenamed { .. } => "sketch_renamed",
+            Self::SketchesReordered { .. } => "sketches_reordered",
+            Self::SketchDeleted { .. } => "sketch_deleted",
+            Self::SketchOpened { .. } => "sketch_opened",
             Self::TriggerSaved { .. } => "trigger_saved",
             Self::TriggerDeleted { .. } => "trigger_deleted",
             Self::TriggerSourceChanged { .. } => "trigger_source_changed",
