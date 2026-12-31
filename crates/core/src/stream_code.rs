@@ -862,11 +862,22 @@ fn outcome_to_probe(
 impl Core {
     pub(crate) fn probe_inputs(&self, stream: StreamId) -> Result<ProbeInputs, CoreError> {
         use crate::code_reviews::ReviewKind;
-        let conn = self.lock()?;
-        let pull = crate::pulls::store::for_stream(&conn, stream)?;
+        let (pull, merged_locally) = {
+            let conn = self.lock()?;
+            (
+                crate::pulls::store::for_stream(&conn, stream)?,
+                crate::local_merge::merged_into(&conn, stream)?,
+            )
+        };
+        // Merged through its pull request, or locally with nothing new since,
+        // its work is finished.
         let merged = pull
             .as_ref()
-            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged);
+            .is_some_and(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Merged)
+            || self
+                .local_merge_still_current(stream, merged_locally)?
+                .is_some();
+        let conn = self.lock()?;
         let open = pull
             .filter(|pull| pull.snapshot.state == crate::pulls::PullRequestState::Open)
             .map(|pull| pull.snapshot);
@@ -1581,6 +1592,19 @@ pub(crate) struct CommittedChanges {
 }
 
 impl Core {
+    /// Every file in `worktree` that differs from HEAD, untracked ones
+    /// included.
+    pub(crate) fn uncommitted_paths(&self, worktree: &Path) -> Result<BTreeSet<String>, CoreError> {
+        let reader = Reader {
+            git: self.git()?,
+            worktree,
+        };
+        let mut changed =
+            reader.paths(&["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])?;
+        changed.extend(reader.paths(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        Ok(changed.into_iter().collect())
+    }
+
     /// Commits every uncommitted file, untracked ones included, for an action
     /// that records the commit inside its own `Core::commit` transaction.
     /// Returns `None` when there's nothing to commit. The caller holds the
@@ -1633,7 +1657,7 @@ impl Core {
     }
 
     /// The caller holds the stream's preparation guard and environment claim.
-    fn commit_paths_in(
+    pub(crate) fn commit_paths_in(
         &self,
         path: &Path,
         paths: &[String],

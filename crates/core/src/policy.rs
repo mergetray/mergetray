@@ -188,7 +188,16 @@ impl Action {
                 denial: "Only a person can update the app.",
                 ..HUMAN
             },
-            Action::CommentOnPullRequest { stream_id, .. }
+            Action::MergeIntoBase { stream_id }
+            | Action::CommitAndMergeIntoBase { stream_id, .. } => Policy {
+                stream_id: Some(*stream_id),
+                denial: "Only a person can merge into the main branch.",
+                wakes_runner: true,
+                ..HUMAN
+            },
+            // A workflow's commit step commits what its agents left.
+            Action::CommitChanges { stream_id, .. }
+            | Action::CommentOnPullRequest { stream_id, .. }
             | Action::PullLatest { stream_id, .. }
             | Action::RecreateEnvironment { stream_id, .. }
             | Action::RequestReview { stream_id, .. } => Policy {
@@ -201,7 +210,6 @@ impl Action {
             | Action::MarkPullRequestReady { stream_id, .. }
             | Action::ClosePullRequest { stream_id, .. }
             | Action::ReopenPullRequest { stream_id, .. }
-            | Action::CommitChanges { stream_id, .. }
             | Action::StageFiles { stream_id, .. }
             | Action::EditPageStyles { stream_id, .. }
             | Action::UnstageFiles { stream_id, .. }

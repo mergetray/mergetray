@@ -2211,16 +2211,40 @@ function mockSteps(
     const first = agents(rule === "local_comments_open" ? open : null).map((action) =>
       step(action),
     );
+    const into = repositoryOf(streamId)?.defaultBranch ?? "main";
     return [
       ...lead(first, first.length > 0),
       commit,
-      ...(mockLocalOnly(stream) ? [] : [create]),
+      ...(mockLocalOnly(stream)
+        ? dirty
+          ? [step({ kind: "commit_and_merge", into })]
+          : []
+        : [create]),
       ...(planning ? [step(build)] : []),
     ];
   }
   if (rule === "local_ready_to_commit") return [{ ...commit, primary: true }];
+  const base = repositoryOf(streamId)?.defaultBranch ?? "main";
   if (rule === "local_ready_to_merge")
-    return [step({ kind: "open_place", name: "Open Code", place: "code" })];
+    return [
+      {
+        ...step({
+          kind: "run_action",
+          name: `Merge into ${base}`,
+          action: { type: "merge_into_base", streamId },
+        }),
+        primary: true,
+        caution: `This merges the stream's branch into ${base} in the main checkout. MergeTray can't undo it.`,
+      },
+    ];
+  if (rule === "local_merged")
+    return [
+      step({
+        kind: "run_action",
+        name: "Archive",
+        action: { type: "set_attention", streamId, change: { state: "done" } },
+      }),
+    ];
   if (rule === "pr_ready_to_create")
     return [{ ...create, primary: true }, commit, ...(planning ? [step(build)] : [])];
   const pr = openPull(streamId);
@@ -2296,6 +2320,9 @@ function mockLocalOnly(stream: Stream) {
     null
   );
 }
+
+/** The main branch each stream was merged into locally, as `merged_locally` events record. */
+const mockMergedLocally = new Map<StreamId, string>();
 
 /** The core's `local_change_rules` and `local_comment_rules`, approximately. */
 function mockLocalRule(stream: Stream): [RuleId, string] | null {
@@ -2811,7 +2838,8 @@ function mockReadiness(stream: Stream): Readiness {
       asked.length === 0 ? "pr_review_not_requested" : "pr_awaiting_review",
     );
   }
-  const local = mockLocalRule(stream);
+  // As in the core, a stream merged locally has no local changes left to handle.
+  const local = mockMergedLocally.has(stream.id) ? null : mockLocalRule(stream);
   if (local) {
     const [rule, label] = local;
     return make(
@@ -2822,6 +2850,14 @@ function mockReadiness(stream: Stream): Readiness {
     );
   }
   if (workflowResult) return resultOf(workflowResult);
+  const mergedInto = mockMergedLocally.get(stream.id);
+  if (mergedInto !== undefined)
+    return make(
+      "quiet",
+      `Merged into ${mergedInto}: archive the stream`,
+      { kind: "worktree" },
+      "local_merged",
+    );
   const finished =
     mockPulls.find((p) => p.streamId === stream.id && p.snapshot.state === "merged") ??
     streamPull(stream.id);
@@ -3943,6 +3979,66 @@ function execute(action: Action, notify = true): ActionOutcome {
           now,
         );
         return changed;
+      }
+      case "merge_into_base":
+      case "commit_and_merge_into_base": {
+        const stream = findStream(action.streamId);
+        const repository = repositoryOf(stream.id);
+        // Only a repository with no GitHub remote merges locally.
+        const into = repository?.repo === null ? repository.defaultBranch : null;
+        if (into === null)
+          fail({
+            kind: "invalid",
+            message: "This repository is on GitHub. Merge its pull request instead.",
+          });
+        const environment = environments.get(stream.id);
+        if (environment?.kind !== "worktree")
+          fail({ kind: "invalid", message: "This stream has no worktree to merge." });
+        if (action.type === "commit_and_merge_into_base") {
+          if (action.title.trim() === "")
+            fail({ kind: "invalid", message: "Give the commit a message." });
+          const commit = {
+            type: "commit_changes" as const,
+            streamId: stream.id,
+            paths: action.paths,
+            title: action.title,
+            body: action.body,
+            staged: false,
+          };
+          const committed = changeMockCode(environment, commit);
+          if (committed !== null)
+            emit(
+              actionId,
+              stream,
+              {
+                type: "changes_committed",
+                sha: committed,
+                title: action.title,
+                files: new Set(action.paths).size,
+              },
+              now,
+            );
+        }
+        if (hasUncommittedChanges(stream.id))
+          fail({
+            kind: "invalid",
+            message: "Commit or discard the stream's uncommitted changes before merging.",
+          });
+        if (mockCode(environment, { type: "uncommitted" }, null).commits.length === 0)
+          fail({
+            kind: "invalid",
+            message: `Nothing to merge: this stream has no commits that aren't on ${into}.`,
+          });
+        const sha = crypto.randomUUID().replaceAll("-", "").slice(0, 40);
+        mockMergedLocally.set(stream.id, into);
+        emit(
+          actionId,
+          stream,
+          { type: "merged_locally", branch: environment.branch, into, sha },
+          now,
+        );
+        attachedMock.mergedLocally(stream.id);
+        return { type: "merged_into_base", stream, into, sha, fastForward: true };
       }
       case "stage_files":
       case "unstage_files":
@@ -9437,6 +9533,7 @@ export const mockBackend: Backend = {
             primary: false,
             unavailable: null,
             provider: m.session.provider,
+            caution: null,
           });
         } else if (m.session.state === "waiting_for_input") {
           interruptActions.push({
@@ -9447,6 +9544,7 @@ export const mockBackend: Backend = {
             primary: false,
             unavailable: null,
             provider: m.session.provider,
+            caution: null,
           });
         }
       }

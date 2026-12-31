@@ -17,15 +17,19 @@ import { Spinner } from "./Spinner";
  * Commit some of the stream's uncommitted files. The message is drafted from
  * the files you pick, until you edit it; files you leave out stay uncommitted.
  * From the Staged lens it commits what's staged, as staged: no picking, and
- * unstaged edits stay out.
+ * unstaged edits stay out. With `mergeInto`, it commits every file and then
+ * merges into that main branch, as one action.
  */
 export function CommitDialog({
   detail,
   staged,
+  mergeInto = null,
   onClose,
 }: {
   detail: StreamDetail;
   staged: boolean;
+  /** The main branch to merge into once it's committed, without a GitHub remote. */
+  mergeInto?: string | null;
   onClose: () => void;
 }) {
   const { stream } = detail.summary;
@@ -34,7 +38,9 @@ export function CommitDialog({
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const [edited, setEdited] = useState<{ title: string; body: string } | null>(null);
   const files = code.data?.files ?? [];
-  const picked = staged ? files : files.filter((file) => !excluded.has(file.path));
+  // Merging takes everything: what's left out would still be unmerged.
+  const everything = staged || mergeInto !== null;
+  const picked = everything ? files : files.filter((file) => !excluded.has(file.path));
   const issue = detail.links[0] ? sourceFacts(detail.links[0].source).reference : null;
   const message =
     edited ??
@@ -53,15 +59,24 @@ export function CommitDialog({
     message.title.trim() !== "";
   const commit = () => {
     if (!canCommit) return;
+    const paths = picked.map((file) => file.path);
     dispatch.mutate(
-      {
-        type: "commit_changes",
-        streamId: stream.id,
-        paths: picked.map((file) => file.path),
-        title: message.title,
-        body: message.body,
-        staged,
-      },
+      mergeInto === null
+        ? {
+            type: "commit_changes",
+            streamId: stream.id,
+            paths,
+            title: message.title,
+            body: message.body,
+            staged,
+          }
+        : {
+            type: "commit_and_merge_into_base",
+            streamId: stream.id,
+            paths,
+            title: message.title,
+            body: message.body,
+          },
       {
         onSuccess: onClose,
       },
@@ -70,7 +85,13 @@ export function CommitDialog({
   return (
     <Modal
       open
-      title={staged ? "Commit staged changes" : "Commit changes"}
+      title={
+        mergeInto !== null
+          ? `Commit and merge into ${mergeInto}`
+          : staged
+            ? "Commit staged changes"
+            : "Commit changes"
+      }
       busy={dispatch.isPending}
       onClose={onClose}
       footer={
@@ -85,11 +106,15 @@ export function CommitDialog({
             disabled={!canCommit}
             onClick={commit}
           >
-            {dispatch.isPending
-              ? "Committing…"
-              : picked.length < files.length
-                ? `Commit ${String(picked.length)} of ${String(files.length)}`
-                : "Commit"}
+            {mergeInto !== null
+              ? dispatch.isPending
+                ? "Merging…"
+                : "Commit and merge"
+              : dispatch.isPending
+                ? "Committing…"
+                : picked.length < files.length
+                  ? `Commit ${String(picked.length)} of ${String(files.length)}`
+                  : "Commit"}
           </Button>
         </>
       }
@@ -101,15 +126,17 @@ export function CommitDialog({
       ) : (
         <div className="commit-dialog">
           <p className="code-head-meta">
-            {staged
-              ? "Commit the index as staged. Later edits stay uncommitted."
-              : "Commit the full working copy of each selected file."}
+            {mergeInto !== null
+              ? `Commit every change, then merge the stream's branch into ${mergeInto} in the main checkout. MergeTray can't undo the merge.`
+              : staged
+                ? "Commit the index as staged. Later edits stay uncommitted."
+                : "Commit the full working copy of each selected file."}
           </p>
           <ul className="commit-files" aria-label="Files to commit">
             {files.map((file) => (
               <li key={file.path}>
                 <label>
-                  {!staged && (
+                  {!everything && (
                     <Checkbox
                       hideLabel
                       label={file.path}

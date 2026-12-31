@@ -432,6 +432,25 @@ pub enum Action {
         body: String,
         staged: bool,
     },
+    /// Merge the stream's branch into the main branch of a repository with no
+    /// GitHub remote, in its main checkout: a fast-forward when it can be,
+    /// otherwise a merge commit. Refused, leaving everything as it was, when
+    /// the stream has uncommitted changes or nothing to merge, or the main
+    /// checkout isn't on the main branch, has uncommitted changes, or the
+    /// merge would conflict. Only a person can merge, and it isn't undone.
+    MergeIntoBase {
+        stream_id: StreamId,
+    },
+    /// Commit every uncommitted change in the stream's worktree with the
+    /// message given (`paths` must be all of them), then merge as
+    /// `MergeIntoBase` does. What would refuse the merge whatever was
+    /// committed refuses before committing. Only a person can do it.
+    CommitAndMergeIntoBase {
+        stream_id: StreamId,
+        paths: Vec<String>,
+        title: String,
+        body: String,
+    },
     /// Comment on a line of the stream's diff. `line_text` is that line, so
     /// the comment can find it again as the code moves.
     AddReviewComment {
@@ -1633,6 +1652,8 @@ impl Action {
             | Self::SetInvolvement { .. }
             | Self::SetAttention { .. }
             | Self::CommitChanges { .. }
+            | Self::MergeIntoBase { .. }
+            | Self::CommitAndMergeIntoBase { .. }
             | Self::AddReviewComment { .. }
             | Self::AddReviewFinding { .. }
             | Self::ReportReviewCoverage { .. }
@@ -1961,6 +1982,13 @@ pub enum ActionOutcome {
         stream: Stream,
         sha: String,
     },
+    /// The stream's branch is in the main branch now, at `sha`.
+    MergedIntoBase {
+        stream: Stream,
+        into: String,
+        sha: String,
+        fast_forward: bool,
+    },
     PageStylesEdited {
         stream_id: StreamId,
         edit: crate::page_styles::StyleEdit,
@@ -2136,6 +2164,7 @@ impl ActionOutcome {
             | Self::InvolvementSet { stream, .. }
             | Self::AttentionSet { stream }
             | Self::ChangesCommitted { stream, .. }
+            | Self::MergedIntoBase { stream, .. }
             | Self::NoteSet { stream }
             | Self::WorkTypeSet { stream }
             | Self::StreamKindSet { stream }
@@ -2273,6 +2302,7 @@ impl ActionOutcome {
             | Self::AgentContextEdited { .. }
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
+            | Self::MergedIntoBase { .. }
             | Self::PageStylesEdited { .. }
             | Self::SketchesChanged { .. }
             | Self::DraftEdited { .. }

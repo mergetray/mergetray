@@ -115,6 +115,8 @@ function show(shown: AttachedWorkflowView, merge: MergeStep | null = null) {
           pending={false}
           onAction={onAction}
           onCreatePullRequest={onCreatePullRequest}
+          onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
           onOpenStream={onOpenStream}
@@ -194,6 +196,7 @@ it("renders multiple active state-action choices and dispatches start_state_acti
       primary: true,
       unavailable: null,
       provider: "codex",
+      caution: null,
     },
     {
       id: "state:rebase-branch",
@@ -223,6 +226,7 @@ it("renders multiple active state-action choices and dispatches start_state_acti
       primary: false,
       unavailable: null,
       provider: "codex",
+      caution: null,
     },
   ];
   show(view(run({ kind: "your_turn", task: "respond_to_pull_request" }), stateActions));
@@ -283,6 +287,8 @@ it("uses the workflow name as the heading for a state-action-only workflow", () 
           pending={false}
           onAction={onAction}
           onCreatePullRequest={onCreatePullRequest}
+          onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
           onOpenStream={onOpenStream}
@@ -328,6 +334,7 @@ it("demotes panel primary actions to outline when the header already owns the pr
     primary: true,
     unavailable: null,
     provider: "codex",
+    caution: null,
   };
   act(() => {
     root.render(
@@ -343,6 +350,8 @@ it("demotes panel primary actions to outline when the header already owns the pr
           pending={false}
           onAction={onAction}
           onCreatePullRequest={onCreatePullRequest}
+          onCommit={vi.fn()}
+          onCommitAndMerge={vi.fn()}
           onUpdatePullRequest={onUpdatePullRequest}
           onOpenSession={onOpenSession}
           onOpenStream={onOpenStream}
@@ -373,6 +382,8 @@ it("points to the session composer for planning, since there's no Plan button", 
             pending={false}
             onAction={onAction}
             onCreatePullRequest={onCreatePullRequest}
+            onCommit={vi.fn()}
+            onCommitAndMerge={vi.fn()}
             onUpdatePullRequest={onUpdatePullRequest}
             onOpenSession={onOpenSession}
             onOpenStream={onOpenStream}

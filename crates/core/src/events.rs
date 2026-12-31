@@ -290,6 +290,13 @@ pub enum EventPayload {
         title: String,
         files: u32,
     },
+    /// A person merged the stream's branch into the repository's main branch
+    /// in its main checkout, which is now at `sha`.
+    MergedLocally {
+        branch: String,
+        into: String,
+        sha: String,
+    },
     EnvironmentPulled {
         environment_id: EnvironmentId,
     },
@@ -550,6 +557,7 @@ impl EventPayload {
             Self::WorktreesPruned { .. } => "worktrees_pruned",
             Self::EnvironmentRecreated { .. } => "environment_recreated",
             Self::ChangesCommitted { .. } => "changes_committed",
+            Self::MergedLocally { .. } => "merged_locally",
             Self::EnvironmentPulled { .. } => "environment_pulled",
             Self::TerminalOpened { .. } => "terminal_opened",
             Self::TerminalClosed { .. } => "terminal_closed",

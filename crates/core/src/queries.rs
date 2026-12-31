@@ -2080,6 +2080,7 @@ fn base_summaries(
             has_repository: false,
             local_only: false,
             default_branch: "",
+            merged_locally: None,
             has_title: false,
             planning: readiness::Planning::No,
             intent: "",
@@ -2194,6 +2195,8 @@ struct ReadinessInputs {
     agent_reviews: HashMap<StreamId, readiness::AgentReviewFact>,
     /// Streams whose Workflow is at Planning.
     planning: HashSet<StreamId>,
+    /// The main branch each stream was merged into locally.
+    merged_locally: HashMap<StreamId, String>,
     /// Filled in once the stream tree is known.
     progress: HashMap<StreamId, crate::lifecycle::TreeProgress>,
     /// Each Issue's newest Delivery sub-stream that isn't done.
@@ -2680,6 +2683,7 @@ impl ReadinessInputs {
             workflow_results: pending_workflow_results(conn, scope)?,
             attached_runs: crate::workflows::attached::activity(conn, scope)?,
             planning: crate::stream_workflow::planning(conn, scope)?,
+            merged_locally: crate::local_merge::merged_by_stream(conn, scope)?,
         })
     }
 
@@ -2692,6 +2696,18 @@ impl ReadinessInputs {
             .environments
             .get(&stream.id)
             .map(|environment| environments::quick_health(environment, repository));
+        // The probe reports no changes while a local merge still covers the
+        // stream's work. New commits or edits since are work to merge again.
+        let merged_locally = self
+            .merged_locally
+            .get(&stream.id)
+            .filter(|_| {
+                !matches!(
+                    self.local_changes.get(&stream.id),
+                    Some(Ok(code)) if code.has_commits || code.dirty
+                )
+            })
+            .map(String::as_str);
         Facts {
             default_agent: self.default_agent,
             local_changes: self.local_changes.get(&stream.id).cloned(),
@@ -2707,12 +2723,14 @@ impl ReadinessInputs {
             has_repository: repository.is_some(),
             local_only: repository.is_some_and(|repository| repository.repo.is_none()),
             default_branch: repository.map_or("", |repository| &repository.default_branch),
+            merged_locally,
             has_title: !stream.title.trim().is_empty()
                 && stream.title != crate::domain::UNTITLED_STREAM,
             planning: if stream.kind == crate::domain::StreamKind::Issue {
                 readiness::Planning::Issue
             } else if self.planning.contains(&stream.id)
                 && self.pull_requests.get(&stream.id).is_none_or(Vec::is_empty)
+                && merged_locally.is_none()
             {
                 readiness::Planning::Open
             } else {

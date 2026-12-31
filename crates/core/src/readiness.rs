@@ -194,6 +194,8 @@ text_enum!(
         /// Reviewed commits in a repository with no GitHub remote: keep
         /// building, or merge them into the main branch.
         LocalReadyToMerge => "local_ready_to_merge",
+        /// A person merged the stream into the main branch locally.
+        LocalMerged => "local_merged",
         /// Retired: unread output no longer decides readiness. Kept so saved
         /// workflows that name it still load.
         UnreadUpdates => "unread_updates",
@@ -264,6 +266,7 @@ impl RuleId {
             | Self::PrBranchUpdateAvailable
             | Self::LocalReadyToCommit
             | Self::LocalReadyToMerge
+            | Self::LocalMerged
             | Self::UnreadUpdates => None,
         }
     }
@@ -319,7 +322,7 @@ impl RuleId {
             Self::SessionInterrupted | Self::Planning | Self::ReadyToBuild => 33,
             Self::AutomationUnresolved => 34,
             Self::UnreadUpdates => 35,
-            Self::PrMerged => 36,
+            Self::PrMerged | Self::LocalMerged => 36,
             Self::PrClosed => 37,
             Self::NoIntent => 38,
             Self::NoSessions => 39,
@@ -533,6 +536,9 @@ pub enum CallToAction {
     RequestReview { number: u32 },
     /// Choose uncommitted files to commit.
     Commit,
+    /// Commit every uncommitted file, then merge into `into`, the main branch
+    /// of a repository with no GitHub remote.
+    CommitAndMerge { into: String },
     /// Commit what's here and push it to the stream's open pull request.
     UpdatePullRequest,
     /// Go to where the step is done, when no button can do it.
@@ -565,6 +571,7 @@ impl CallToAction {
             Self::OpenIssueComment { .. } => "Reply on GitHub".to_owned(),
             Self::RequestReview { .. } => "Request review".to_owned(),
             Self::Commit => "Commit".to_owned(),
+            Self::CommitAndMerge { into } => format!("Commit and merge into {into}"),
             Self::UpdatePullRequest => "Update PR".to_owned(),
         }
     }
@@ -1072,6 +1079,49 @@ fn commit_step(facts: &Facts<'_>) -> NextStep {
     }
 }
 
+/// Without a GitHub remote, uncommitted changes can be committed and merged
+/// into the main branch in one go.
+fn commit_and_merge_step(facts: &Facts<'_>) -> Option<NextStep> {
+    let dirty = facts
+        .local_changes
+        .as_ref()
+        .is_some_and(|code| code.as_ref().is_ok_and(|code| code.dirty));
+    dirty.then(|| {
+        step(CallToAction::CommitAndMerge {
+            into: facts.default_branch.to_owned(),
+        })
+    })
+}
+
+/// Merging into the main branch locally, after a confirmation, and archiving
+/// once it's merged.
+fn local_merge_steps(facts: &Facts<'_>, rule: RuleId) -> Vec<NextStep> {
+    if rule == RuleId::LocalMerged {
+        return vec![step(run(
+            "Archive",
+            Action::SetAttention {
+                stream_id: facts.stream_id,
+                change: AttentionChange::Done,
+            },
+        ))];
+    }
+    lead(
+        [NextStep {
+            caution: Some(format!(
+                "This merges the stream's branch into {} in the main checkout. MergeTray can't undo it.",
+                facts.default_branch
+            )),
+            ..step(run(
+                &format!("Merge into {}", facts.default_branch),
+                Action::MergeIntoBase {
+                    stream_id: facts.stream_id,
+                },
+            ))
+        }],
+        true,
+    )
+}
+
 /// Why GitHub won't merge the pull request yet, in plain words.
 fn merge_blocker(pr: &PullRequestSnapshot) -> Option<String> {
     let reason = if can_merge(pr) {
@@ -1113,6 +1163,7 @@ fn counted(actions: Vec<CallToAction>, count: u32) -> Vec<CallToAction> {
             | CallToAction::OpenIssueComment { .. }
             | CallToAction::RequestReview { .. }
             | CallToAction::Commit
+            | CallToAction::CommitAndMerge { .. }
             | CallToAction::UpdatePullRequest
             | CallToAction::OpenPlace { .. }
             | CallToAction::OpenStream { .. }) => other,
@@ -1288,7 +1339,11 @@ fn next_steps(
     {
         steps.push(build_step(facts));
     }
-    if let Some(RunActivity::ManualBuild { run_id, visit }) = &facts.attached_run
+    if let Some(RunActivity::ManualBuild {
+        run_id,
+        visit,
+        review,
+    }) = &facts.attached_run
         && readiness.from_stream.is_none()
         && !matches!(
             readiness.rule,
@@ -1299,30 +1354,32 @@ fn next_steps(
             .iter()
             .any(|session| session.state.is_active())
     {
+        // Without a GitHub remote, new work since a review is back at Build:
+        // its review leads again too.
         let promote_primary = matches!(
             readiness.rule,
             RuleId::LocalReviewAvailable
                 | RuleId::SessionFinished
                 | RuleId::SessionReviewedChanges
                 | RuleId::Nothing
-        );
+        ) || (facts.local_only
+            && readiness.rule == RuleId::LocalReReviewAvailable);
         if promote_primary {
             for existing in &mut steps {
                 existing.primary = false;
             }
         }
+        let (name, action) = crate::workflows::attached::ready_for_review(
+            (*run_id, *visit),
+            *review,
+            facts.local_only,
+            facts.default_agent,
+        );
         let ready = NextStep {
             primary: promote_primary,
             ..step(CallToAction::RunAction {
-                name: "Ready for review".to_owned(),
-                action: Box::new(Action::ContinueStreamRun {
-                    run_id: *run_id,
-                    visit: *visit,
-                    choice: crate::workflows::attached::StreamRunChoice::Follow {
-                        port: "next".to_owned(),
-                        agent: None,
-                    },
-                }),
+                name,
+                action: Box::new(action),
             })
         };
         if promote_primary {
@@ -1395,14 +1452,15 @@ fn rule_steps(
             let primary = !agents.is_empty();
             let mut steps = lead(agents.into_iter().map(step), primary);
             steps.push(commit_step(facts));
-            if !facts.local_only {
+            if facts.local_only {
+                steps.extend(commit_and_merge_step(facts));
+            } else {
                 steps.push(step(CallToAction::PreparePullRequest));
             }
             steps
         }
         RuleId::LocalReadyToCommit => lead([commit_step(facts)], true),
-        // Merging locally has no button yet: Code shows what would merge.
-        RuleId::LocalReadyToMerge => vec![step(open_place("Open Code", StreamPlace::Code))],
+        RuleId::LocalReadyToMerge | RuleId::LocalMerged => local_merge_steps(facts, readiness.rule),
         RuleId::PrReadyToCreate => lead(
             [step(CallToAction::PreparePullRequest), commit_step(facts)],
             true,
@@ -1485,6 +1543,7 @@ fn where_to_do_it(readiness: &Readiness) -> CallToAction {
         | RuleId::PrReadyToCreate
         | RuleId::LocalReadyToCommit
         | RuleId::LocalReadyToMerge
+        | RuleId::LocalMerged
         | RuleId::LocalReviewAvailable
         | RuleId::LocalReReviewAvailable
         | RuleId::LocalChangesUncommitted
@@ -1714,6 +1773,9 @@ pub(crate) struct Facts<'a> {
     pub local_only: bool,
     /// The repository's main branch, which local work merges into.
     pub default_branch: &'a str,
+    /// The main branch a person merged the stream into locally. Like a
+    /// merged pull request, that finishes its work.
+    pub merged_locally: Option<&'a str>,
     /// Whether the stream has a title of its own, not "Untitled stream".
     /// A title is enough context to start building.
     pub has_title: bool,
@@ -2846,7 +2908,10 @@ pub(crate) fn candidates(facts: &Facts<'_>) -> Vec<Candidate> {
     if out.iter().any(|c| {
         (c.readiness.category == ReadinessCategory::Waiting
             && matches!(c.readiness.target, ReadinessTarget::PullRequest { .. }))
-            || matches!(c.readiness.rule, RuleId::PrMerged | RuleId::PrClosed)
+            || matches!(
+                c.readiness.rule,
+                RuleId::PrMerged | RuleId::PrClosed | RuleId::LocalMerged
+            )
     }) && let Some(answer) = out
         .iter_mut()
         .find(|c| c.readiness.rule == RuleId::SessionFinished)
@@ -3000,6 +3065,9 @@ pub(crate) fn local_change_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
         }
     };
     if facts.open_local_comments > 0 || (!code.has_commits && !code.dirty) {
+        return;
+    }
+    if facts.merged_locally.is_some() {
         return;
     }
     if facts.local_only {
@@ -3298,7 +3366,11 @@ fn session_rules(facts: &Facts<'_>, fixing: Option<(u32, String)>, out: &mut Vec
             }
         }
         // Reviewed changes with no pull request yet: the natural next step.
-        SessionState::Idle if facts.pull_requests.is_empty() && latest.changed_files => {
+        SessionState::Idle
+            if facts.pull_requests.is_empty()
+                && facts.merged_locally.is_none()
+                && latest.changed_files =>
+        {
             out.push(reviewed_changes(facts));
         }
         SessionState::Interrupted => out.push(result(
@@ -3381,6 +3453,17 @@ fn quiet_rules(facts: &Facts<'_>, out: &mut Vec<Readiness>) {
                 can_merge: false,
                 merge_queue_enabled: merged.merge_queue_enabled,
             },
+        ));
+    }
+    if let Some(into) = facts.merged_locally
+        && !facts.sessions.iter().any(|s| s.state.is_active())
+        && facts.open_work == 0
+    {
+        out.push(result(
+            Quiet,
+            format!("Merged into {into}: archive the stream"),
+            RuleId::LocalMerged,
+            ReadinessTarget::Worktree,
         ));
     }
     if !any_open
@@ -3716,6 +3799,7 @@ mod tests {
             has_repository: true,
             local_only: false,
             default_branch: "main",
+            merged_locally: None,
             has_title: false,
             planning: Planning::No,
             intent: "Do the thing",
@@ -4431,6 +4515,9 @@ mod tests {
                     | CallToAction::OpenStream { name, .. } => name.clone(),
                     CallToAction::PreparePullRequest => "Create PR".to_owned(),
                     CallToAction::Commit => "Commit".to_owned(),
+                    CallToAction::CommitAndMerge { into } => {
+                        format!("Commit and merge into {into}")
+                    }
                     CallToAction::UpdatePullRequest => "Update PR".to_owned(),
                     CallToAction::RequestReview { .. } => "Request review".to_owned(),
                     other @ (CallToAction::OpenPullRequest { .. }
@@ -4524,12 +4611,75 @@ mod tests {
             (
                 R::LocalReviewAvailable,
                 "Review changes before committing".to_owned(),
-                labels(["*Agent review", "Commit"])
+                labels(["*Agent review", "Commit", "Commit and merge into trunk"])
             )
         );
         f.open_local_comments = 1;
-        assert_eq!(next(&f).2, labels(["*Address comments (1)", "Commit"]));
+        assert_eq!(
+            next(&f).2,
+            labels([
+                "*Address comments (1)",
+                "Commit",
+                "Commit and merge into trunk"
+            ])
+        );
         f.open_local_comments = 0;
+
+        // Built in a session, waiting in Build: the workflow's agent review
+        // leads, where GitHub's says it's ready for review.
+        let review = crate::workflows::attached::NextReview {
+            automatic: true,
+            provider: None,
+        };
+        let manual = Facts {
+            attached_run: Some(RunActivity::ManualBuild {
+                run_id: crate::ids::StreamRunId::generate(),
+                visit: 2,
+                review: Some(review),
+            }),
+            ..f.clone()
+        };
+        let plain = Facts {
+            local_changes: code(false, true, LocalReviewState::Missing),
+            ..manual.clone()
+        };
+        assert_eq!(
+            shown(&evaluate(&plain)),
+            labels(["*Agent review", "Commit", "Commit and merge into trunk"])
+        );
+        assert_eq!(
+            shown(&evaluate(&github(&plain))),
+            labels(["*Ready for review", "Commit", "Create PR"])
+        );
+        // New work since the review, back at Build: its review leads again
+        // without a GitHub remote; GitHub's buttons stay as they were.
+        let reworked = Facts {
+            local_changes: code(true, true, LocalReviewState::Outdated),
+            ..manual.clone()
+        };
+        assert_eq!(
+            shown(&evaluate(&reworked)),
+            labels(["*Agent review", "Commit", "Commit and merge into trunk"])
+        );
+        assert_eq!(
+            shown(&evaluate(&github(&reworked)))
+                .last()
+                .map(String::as_str),
+            Some("Ready for review")
+        );
+        // A workflow with no agent review after Build keeps Ready for review.
+        let no_review = Facts {
+            attached_run: Some(RunActivity::ManualBuild {
+                run_id: crate::ids::StreamRunId::generate(),
+                visit: 2,
+                review: None,
+            }),
+            ..plain.clone()
+        };
+        assert_eq!(
+            shown(&evaluate(&no_review)),
+            labels(["*Ready for review", "Commit", "Commit and merge into trunk"])
+        );
 
         // Reviewed, uncommitted.
         f.local_changes = code(false, true, LocalReviewState::Current);
@@ -4558,19 +4708,42 @@ mod tests {
         f.local_changes = code(true, false, LocalReviewState::Missing);
         assert_eq!(next(&f).1, "Review changes before merging");
 
-        // Reviewed and committed: merging is still done by hand.
+        // Reviewed and committed: a person merges, after a confirmation.
         f.local_changes = code(true, false, LocalReviewState::Current);
         assert_eq!(
             next(&f),
             (
                 R::LocalReadyToMerge,
                 "Continue building or merge into trunk".to_owned(),
-                labels(["OpenPlace { name: \"Open Code\", place: Code }"])
+                labels(["*Merge into trunk?"])
             )
         );
         let readiness = evaluate(&f);
         assert_eq!(readiness.category, ReadinessCategory::NeedsYou);
         assert_eq!(readiness.target, ReadinessTarget::Worktree);
+        assert!(matches!(
+            &readiness.actions[0].action,
+            CallToAction::RunAction { action, .. }
+                if **action == Action::MergeIntoBase { stream_id: f.stream_id }
+        ));
+
+        // Merged locally: like a merged pull request, it's finished.
+        f.merged_locally = Some("trunk");
+        let merged = evaluate(&f);
+        assert_eq!(
+            (merged.rule, merged.next_action.as_str(), shown(&merged)),
+            (
+                R::LocalMerged,
+                "Merged into trunk: archive the stream",
+                labels(["Archive"])
+            )
+        );
+        assert_eq!(merged.category, ReadinessCategory::Quiet);
+        // An agent still working comes first.
+        f.sessions[0].state = SessionState::Working;
+        assert_eq!(evaluate(&f).rule, R::SessionWorking);
+        f.sessions[0].state = SessionState::Idle;
+        f.merged_locally = None;
 
         // Nothing left to merge: a reviewed session no longer points at a
         // pull request.

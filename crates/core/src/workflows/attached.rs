@@ -570,6 +570,7 @@ pub(crate) fn activity(
             (StreamRunState::NeedsYou, None) if run.is_manual_build() => RunActivity::ManualBuild {
                 run_id: run.id,
                 visit: run.visit,
+                review: next_review(&run),
             },
             _ => continue,
         };
@@ -585,7 +586,72 @@ pub(crate) enum RunActivity {
     /// Stopped for this reason, and needs a person.
     Stopped(String),
     /// A manual session moved this run into Build; the person says when it's ready.
-    ManualBuild { run_id: StreamRunId, visit: u32 },
+    ManualBuild {
+        run_id: StreamRunId,
+        visit: u32,
+        /// The agent review that comes next, if one does.
+        review: Option<NextReview>,
+    },
+}
+
+/// The agent review step that follows Build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NextReview {
+    /// It starts on its own once the run gets there.
+    pub automatic: bool,
+    /// Its own agent, if it names one.
+    pub provider: Option<SessionProvider>,
+}
+
+/// The agent review the run goes to next from where it is, if it does.
+pub(crate) fn next_review(run: &StreamRun) -> Option<NextReview> {
+    let next = run.target("next")?;
+    let node = run.definition.nodes.iter().find(|node| node.id == next)?;
+    let NodeBody::AgentTask {
+        purpose: Some(AgentTaskKind::LocalReview),
+        provider,
+        ..
+    } = &node.body
+    else {
+        return None;
+    };
+    Some(NextReview {
+        automatic: place(&run.definition, &next).is_some_and(|place| place.automatic),
+        provider: *provider,
+    })
+}
+
+/// How a person moves on from a Build they did in a session. Without a GitHub
+/// remote, it's named for the agent review that follows, and starts it.
+pub(crate) fn ready_for_review(
+    (run_id, visit): (StreamRunId, u32),
+    review: Option<NextReview>,
+    local_only: bool,
+    default_agent: SessionProvider,
+) -> (String, Action) {
+    let review = review.filter(|_| local_only);
+    let agent = review
+        .filter(|review| !review.automatic)
+        .map(|review| StepAgent {
+            provider: review.provider.unwrap_or(default_agent),
+            ..StepAgent::default()
+        });
+    let name = if review.is_some() {
+        "Agent review"
+    } else {
+        "Ready for review"
+    };
+    (
+        name.to_owned(),
+        Action::ContinueStreamRun {
+            run_id,
+            visit,
+            choice: StreamRunChoice::Follow {
+                port: "next".to_owned(),
+                agent,
+            },
+        },
+    )
 }
 
 /// Outcome of advancing an attached workflow from a completed build classification.
@@ -939,6 +1005,17 @@ impl ActiveRunProbe {
             && self.steps.last().is_some_and(|step| step.automatic)
     }
 
+    /// Without a pull request, whether work since the last review could send
+    /// this run back to Build. A cheap stand-in for
+    /// [`StreamRun::may_need_rework`]; the full check runs outside the lock.
+    fn may_need_rework(&self) -> bool {
+        self.state == StreamRunState::NeedsYou
+            && self.active_state_action.is_none()
+            && self
+                .place()
+                .is_some_and(|place| place.stage == WorkflowStage::LocalReview)
+    }
+
     fn needs_workflow_tracking(&self) -> bool {
         let waits_for_update = self.state == StreamRunState::NeedsYou
             && self.place().is_some_and(|place| place.while_changed);
@@ -1123,11 +1200,19 @@ fn probe_has_matching_state_action(
     Ok(false)
 }
 
+/// Streams the runner pass found eligible for a closer look.
+struct ProbeStreams {
+    /// Waiting runs whose automatic state actions may start.
+    auto_eligible: HashSet<StreamId>,
+    /// Waiting runs, with no pull request, whose stream was merged locally.
+    merged_locally: HashSet<StreamId>,
+}
+
 fn classify_probe_action(
     conn: &Connection,
     probe: &ActiveRunProbe,
     pull_state: Option<PullRequestState>,
-    auto_eligible: &HashSet<StreamId>,
+    streams: &ProbeStreams,
     contexts: &std::collections::HashMap<StreamId, crate::queries::StreamRuleContext>,
     now: Timestamp,
     errors: &mut Vec<String>,
@@ -1135,12 +1220,21 @@ fn classify_probe_action(
     if let Some(transition) = probe.pr_transition_action(pull_state) {
         return Some(transition);
     }
+    // Without a pull request, a local merge finishes the run and new work
+    // after a review sends it back to Build. Both need git, so they're
+    // checked outside the lock.
+    if pull_state.is_none()
+        && probe.state == StreamRunState::NeedsYou
+        && (streams.merged_locally.contains(&probe.stream_id) || probe.may_need_rework())
+    {
+        return Some(RunAction::CheckOutsideLock);
+    }
     match probe.state {
         StreamRunState::Ready => Some(RunAction::CheckOutsideLock),
         StreamRunState::Running => probe
             .maybe_timed_out(now)
             .then_some(RunAction::CheckOutsideLock),
-        StreamRunState::NeedsYou if auto_eligible.contains(&probe.stream_id) => {
+        StreamRunState::NeedsYou if streams.auto_eligible.contains(&probe.stream_id) => {
             let Some(context) = contexts.get(&probe.stream_id) else {
                 errors.push(CoreError::not_found("Stream", &probe.stream_id).to_string());
                 return None;
@@ -1287,6 +1381,9 @@ fn attach_stage(previous: Option<&StreamRun>, tracking: Tracking) -> WorkflowSta
         None => tracking.stage,
     }
     .unwrap_or(WorkflowStage::Planning);
+    if tracking.merged_locally {
+        return WorkflowStage::Done;
+    }
     // Done without a pull request means it was never built (the old Findings
     // only), so it's planned again rather than starting at "Merged".
     if stage == WorkflowStage::Done && tracking.pull.is_none() {
@@ -1862,7 +1959,14 @@ fn apply_advance_destination(
             run.enter(&node);
         }
         Destination::Finish => {
-            run.merged(now);
+            run.merged(
+                if tracking.merged_locally {
+                    "It was merged into the main branch."
+                } else {
+                    "The pull request merged."
+                },
+                now,
+            );
             resolve_stream = ends_resolving(run);
             stopped = session;
         }
@@ -1876,6 +1980,7 @@ fn apply_advance_destination(
             stopped = session;
         }
         Destination::Reopened => run.reopened()?,
+        Destination::ReturnToBuild => run.return_to_build(now),
         Destination::TimedOut(minutes) => {
             run.time_out(minutes, now);
             stopped = session;
@@ -1991,7 +2096,34 @@ impl Core {
             detailed: None,
             decision: None,
             pull,
+            merged_locally: self.current_local_merge(run.stream_id)?.is_some(),
+            reworked: pull.is_none() && self.reworked_since_review(run)?,
         })
+    }
+
+    /// Without a GitHub remote, whether the code changed after the run's last
+    /// agent review: new commits or edits, from any session or by hand. Only
+    /// looked at where it would move the run.
+    fn reworked_since_review(&self, run: &StreamRun) -> Result<bool, CoreError> {
+        if !run.may_need_rework() {
+            return Ok(false);
+        }
+        let local = {
+            let conn = self.lock()?;
+            let stream = db::require_stream(&conn, run.stream_id)?;
+            match stream.repository_id {
+                Some(id) => db::load_repository(&conn, id)?.is_some_and(|repo| repo.repo.is_none()),
+                None => false,
+            }
+        };
+        if !local {
+            return Ok(false);
+        }
+        Ok(self
+            .local_change_probe(run.stream_id, false)
+            .ok()
+            .and_then(|probe| probe.facts)
+            .is_some_and(|code| code.review == crate::readiness::LocalReviewState::Outdated))
     }
 
     pub(crate) fn approve_workflow(
@@ -2498,8 +2630,26 @@ impl Core {
         } else {
             eligible_automatic_streams(&conn, &auto_candidates)?
         };
+        let local_candidates: Vec<StreamId> = probes
+            .iter()
+            .filter(|(probe, pull_state)| {
+                probe.is_active() && pull_state.is_none() && probe.state == StreamRunState::NeedsYou
+            })
+            .map(|(probe, _)| probe.stream_id)
+            .collect();
+        let merged_locally: HashSet<StreamId> = if local_candidates.is_empty() {
+            HashSet::new()
+        } else {
+            crate::local_merge::merged_by_stream(&conn, Some(&local_candidates))?
+                .into_keys()
+                .collect()
+        };
         let mut context_set: HashSet<StreamId> = rearm_streams.into_iter().collect();
         context_set.extend(auto_eligible.iter().copied());
+        let streams = ProbeStreams {
+            auto_eligible,
+            merged_locally,
+        };
         let context_streams: Vec<StreamId> = context_set.into_iter().collect();
         let contexts = if context_streams.is_empty() {
             std::collections::HashMap::new()
@@ -2520,15 +2670,9 @@ impl Core {
                     errors.push(CoreError::not_found("Stream", &probe.stream_id).to_string());
                 }
             }
-            if let Some(action) = classify_probe_action(
-                &conn,
-                probe,
-                *pull_state,
-                &auto_eligible,
-                &contexts,
-                now,
-                errors,
-            ) {
+            if let Some(action) =
+                classify_probe_action(&conn, probe, *pull_state, &streams, &contexts, now, errors)
+            {
                 pending.push((probe.id, action));
             }
         }
@@ -2719,11 +2863,11 @@ impl Core {
             NodeBody::Check { .. } => return self.run_check(id, run, node, pull),
             NodeBody::DirectAction { action } => {
                 let action = match action {
-                    super::DirectActionKind::MarkStreamDone => done(),
-                    super::DirectActionKind::RetireWorktree => Action::RetireEnvironment {
+                    super::DirectActionKind::MarkStreamDone => Some(done()),
+                    super::DirectActionKind::RetireWorktree => Some(Action::RetireEnvironment {
                         stream_id: run.stream_id,
                         force: false,
-                    },
+                    }),
                     super::DirectActionKind::CommentOnPullRequest
                     | super::DirectActionKind::RequestReview => {
                         return Err(CoreError::invalid(
@@ -2731,7 +2875,9 @@ impl Core {
                         ));
                     }
                 };
-                let _outcome = self.dispatch(Actor::Automation, action)?;
+                if let Some(action) = action {
+                    let _outcome = self.dispatch(Actor::Automation, action)?;
+                }
             }
             NodeBody::End { resolve_stream, .. } => {
                 if *resolve_stream {

@@ -29,6 +29,7 @@ pub mod handoff;
 mod jsx;
 mod lifecycle;
 pub mod links;
+mod local_merge;
 pub mod local_socket;
 pub mod metrics;
 mod module_complete;

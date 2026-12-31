@@ -780,6 +780,121 @@ impl Git {
         })
     }
 
+    /// Whether tracked files in `repo` differ from HEAD, staged or not.
+    /// Untracked files don't count.
+    pub fn has_tracked_changes(&self, repo: &Path) -> Result<bool, ToolError> {
+        Ok(!self
+            .stdout(
+                repo,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                    "--ignore-submodules=none",
+                ],
+            )?
+            .trim()
+            .is_empty())
+    }
+
+    /// Untracked files in `repo` that aren't ignored.
+    pub fn untracked_paths(&self, repo: &Path) -> Result<HashSet<String>, ToolError> {
+        let files = self.stdout(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        Ok(files
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// The files `branch` changed since it left `into`: what merging it
+    /// would write.
+    pub fn changed_paths_between(
+        &self,
+        repo: &Path,
+        into: &str,
+        branch: &str,
+    ) -> Result<Vec<String>, ToolError> {
+        let into = check_ref_arg(into, "revision")?;
+        let branch = check_ref_arg(branch, "revision")?;
+        let range = format!("{into}...{branch}");
+        let files = self.stdout(
+            repo,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--end-of-options",
+                &range,
+                "--",
+            ],
+        )?;
+        Ok(files
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// The files merging `branch` into `into` would conflict in, worked out
+    /// without touching any checkout. Empty when it merges cleanly.
+    pub fn merge_conflicts(
+        &self,
+        repo: &Path,
+        into: &str,
+        branch: &str,
+    ) -> Result<Vec<String>, ToolError> {
+        let into = check_ref_arg(into, "revision")?;
+        let branch = check_ref_arg(branch, "revision")?;
+        let invocation = self.in_repo(repo).args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            into,
+            branch,
+        ]);
+        let output = invocation.output()?;
+        match output.code {
+            Some(0) => Ok(Vec::new()),
+            // The written tree, then each conflicted file.
+            Some(1) => Ok(output
+                .stdout
+                .split('\0')
+                .skip(1)
+                .filter(|path| !path.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()),
+            code => Err(ToolError::Failed {
+                command: invocation.display(),
+                code,
+                stderr: output.stderr.trim().to_owned(),
+            }),
+        }
+    }
+
+    /// Merges `branch` into the branch checked out in `repo`: a fast-forward
+    /// when it can be, otherwise a merge commit. A merge that stops partway
+    /// is aborted, so the checkout is left as it was.
+    pub fn merge_branch(&self, repo: &Path, branch: &str) -> Result<(), ToolError> {
+        let branch = check_ref_arg(branch, "branch")?;
+        let merged = self
+            .in_repo(repo)
+            .args(["merge", "--ff", "--no-edit", "--quiet", branch])
+            .run();
+        if merged.is_err()
+            && self
+                .git_dir(repo)
+                .is_ok_and(|dir| dir.join("MERGE_HEAD").exists())
+        {
+            let _aborted = self.in_repo(repo).args(["merge", "--abort"]).run();
+        }
+        merged.map(|_output| ())
+    }
+
     /// The branch checked out in `worktree`, or `None` when HEAD is detached.
     pub fn current_branch(&self, worktree: &Path) -> Result<Option<String>, ToolError> {
         let output = self.lookup(worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
