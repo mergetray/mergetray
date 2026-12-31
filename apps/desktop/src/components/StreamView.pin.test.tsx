@@ -74,6 +74,7 @@ it("toggles pin state from the stream header utility bar", async () => {
           onSelectStream={() => undefined}
           onLeaving={() => () => undefined}
           onMaximizePreview={() => undefined}
+          onDismiss={() => undefined}
         />
       </QueryClientProvider>,
     );
@@ -110,6 +111,71 @@ it("toggles pin state from the stream header utility bar", async () => {
     expect(repinButton.getAttribute("aria-pressed")).toBe("false");
     const unpinnedDetail = await mockBackend.streamDetail(streamId);
     expect(unpinnedDetail.summary.stream.pinnedAt).toBeNull();
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
+});
+
+it("closes the stream from the header without changing it", async () => {
+  const [widgets] = await mockBackend.listRepositories();
+  if (!widgets) throw new Error("Expected a preview repository");
+  const created = await mockBackend.dispatch({
+    type: "create_stream",
+    title: "Stream to close",
+    intent: "Look at it, then close it",
+    repositoryId: widgets.repository.id,
+    parentId: null,
+    source: null,
+    localCheckout: false,
+    kind: "issue",
+  });
+  if (created.type !== "stream_created") throw new Error("Expected a created stream");
+  const streamId = created.stream.id;
+  const attentionBefore = created.stream.attention;
+
+  rememberTab(streamId, "context");
+  const onDismiss = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <StreamView
+          chrome={null}
+          streamId={streamId}
+          onOpenWorkflow={() => undefined}
+          onOpenWorkflowRun={() => undefined}
+          onSelectStream={() => undefined}
+          onLeaving={() => () => undefined}
+          onMaximizePreview={() => undefined}
+          onDismiss={onDismiss}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  try {
+    const closeButton = await eventually(
+      () => host.querySelector<HTMLButtonElement>('button[aria-label="Close stream"]'),
+      "Close stream button",
+    );
+    await settle();
+    const dispatch = vi.spyOn(mockBackend, "dispatch");
+
+    act(() => {
+      closeButton.click();
+    });
+    await settle();
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+    const detail = await mockBackend.streamDetail(streamId);
+    expect(detail.summary.stream.attention).toBe(attentionBefore);
   } finally {
     act(() => {
       root.unmount();

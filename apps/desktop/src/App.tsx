@@ -729,6 +729,9 @@ export function App() {
         }}
         onLeaving={onLeaving}
         onMaximizePreview={maximizePreview}
+        onDismiss={() => {
+          navigate({ kind: "home", mode: overviewMode });
+        }}
       />
     );
   } else if (view.kind === "metrics") {

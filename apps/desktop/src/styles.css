@@ -1832,13 +1832,21 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
+  /* Same as within the utility icons, so the Git menu sits like the pin beside it. */
+  gap: 2px;
 }
 
 .stream-utility-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+/* Icon-only header menus (Git, Snooze) match the 28px square icon buttons. */
+.stream-actions button[aria-haspopup]:has(> .sr-only) {
+  justify-content: center;
+  width: 28px;
+  padding: 0;
 }
 
 /* The stream's note to yourself: a sticky note under the header. */
@@ -2809,14 +2817,36 @@ button.entity-card:hover {
   gap: 2px;
 }
 
-/* Separate the bordered Archive button from preceding bare utility icon buttons. */
+/* Space the bordered Archive button from preceding bare utility icon buttons. */
 .stream-utility-actions > button + .attention-controls > .attention-archive,
 .attention-controls > button + .attention-archive {
   display: inline-flex;
   align-items: center;
   margin-left: 6px;
-  padding-left: 10px;
+}
+
+/* A pipe between Archive and the stream's close button, with equal space on each side. */
+.stream-utility-actions > .attention-controls:has(> .attention-archive) + .stream-dismiss {
+  position: relative;
+  /* With the row's 2px gap, 15px between Archive and X. */
+  margin-left: 13px;
+  overflow: visible;
+}
+
+.stream-utility-actions > .attention-controls:has(> .attention-archive) + .stream-dismiss::before {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  /* 7px from X: its 1px border plus 7px, measured from the padding box. */
+  left: -9px;
   border-left: 1px solid var(--border);
+  content: "";
+  pointer-events: none;
+}
+
+/* The X's strokes read low at the box's center; lift it to the Archive label's midline. */
+.stream-dismiss svg {
+  translate: 0 -0.5px;
 }
 
 /* ---- Action log ------------------------------------------------------------ */
@@ -5607,7 +5637,6 @@ button.action-summary:hover .action-chevron {
 
   .stream-toolbar .stream-actions {
     margin-left: 10px;
-    gap: 6px;
   }
 
   .stream-toolbar .next-move {
