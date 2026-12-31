@@ -68,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_stream_pinned.sql"),
     include_str!("migrations/0038_sketches.sql"),
     include_str!("migrations/0039_stream_merges.sql"),
+    include_str!("migrations/0040_pull_request_metric_changes.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -3381,5 +3382,157 @@ mod tests {
             )
             .unwrap();
         assert_eq!(projected_session_output(&conn, "sess-a", "t-unread"), None);
+    }
+
+    fn projected_pr_metric_changes(
+        conn: &Connection,
+    ) -> Vec<(String, i64, String, String, String, i64)> {
+        conn.prepare(
+            "SELECT event_id, change_index, stream_id, pull_request_id, change_type, occurred_at
+             FROM pull_request_metric_changes
+             ORDER BY occurred_at, event_id, change_index",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_0040_backfills_and_tracks_pull_request_metric_changes() {
+        let mut conn = connection_at_version(39);
+        for stream in ["stream-a", "stream-b"] {
+            let _rows = conn
+                .execute(
+                    "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                     VALUES (?1, ?1, '', 'user', 'active', 0, 0)",
+                    [stream],
+                )
+                .unwrap();
+        }
+        insert_pr_changed_event(&conn, "ev-noise", "stream-a", r#"[{"type":"pushed"}]"#, 10);
+        insert_pr_changed_event(
+            &conn,
+            "ev-multi",
+            "stream-a",
+            r#"[{"type":"pushed"},{"type":"checks_failed","checks":["ci"]},{"type":"changes_requested","by":"bob"}]"#,
+            20,
+        );
+        insert_pr_changed_event(&conn, "ev-merged", "stream-b", r#"[{"type":"merged"}]"#, 30);
+
+        migrate(&mut conn).unwrap();
+
+        assert_eq!(
+            projected_pr_metric_changes(&conn),
+            vec![
+                (
+                    "ev-multi".to_owned(),
+                    1,
+                    "stream-a".to_owned(),
+                    "pr-1".to_owned(),
+                    "checks_failed".to_owned(),
+                    20,
+                ),
+                (
+                    "ev-multi".to_owned(),
+                    2,
+                    "stream-a".to_owned(),
+                    "pr-1".to_owned(),
+                    "changes_requested".to_owned(),
+                    20,
+                ),
+                (
+                    "ev-merged".to_owned(),
+                    0,
+                    "stream-b".to_owned(),
+                    "pr-1".to_owned(),
+                    "merged".to_owned(),
+                    30,
+                ),
+            ]
+        );
+
+        // Live INSERT trigger projects only metric-relevant changes.
+        insert_pr_changed_event(
+            &conn,
+            "ev-live-noise",
+            "stream-a",
+            r#"[{"type":"checks_passed"},{"type":"updated"}]"#,
+            40,
+        );
+        insert_pr_changed_event(
+            &conn,
+            "ev-live-fail",
+            "stream-a",
+            r#"[{"type":"checks_failed","checks":["lint"]}]"#,
+            50,
+        );
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 4);
+
+        // Live UPDATE trigger refreshes projected rows (and clears when no longer metric-relevant).
+        let _rows = conn
+            .execute(
+                "UPDATE events SET payload_json = ?1, occurred_at = 55 WHERE id = 'ev-live-fail'",
+                [r#"{"type":"pull_request_changed","pullRequestId":"pr-2","number":2,"changes":[{"type":"merged"}]}"#],
+            )
+            .unwrap();
+        assert!(projected_pr_metric_changes(&conn).contains(&(
+            "ev-live-fail".to_owned(),
+            0,
+            "stream-a".to_owned(),
+            "pr-2".to_owned(),
+            "merged".to_owned(),
+            55,
+        )));
+        let _rows = conn
+            .execute(
+                "UPDATE events SET payload_json = ?1 WHERE id = 'ev-live-fail'",
+                [r#"{"type":"pull_request_changed","pullRequestId":"pr-2","number":2,"changes":[{"type":"pushed"}]}"#],
+            )
+            .unwrap();
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 3);
+
+        // Explicit DELETE trigger clears projected rows even with foreign_keys = OFF.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let _rows = conn
+            .execute("DELETE FROM events WHERE id = 'ev-multi'", [])
+            .unwrap();
+        assert_eq!(
+            projected_pr_metric_changes(&conn),
+            vec![(
+                "ev-merged".to_owned(),
+                0,
+                "stream-b".to_owned(),
+                "pr-1".to_owned(),
+                "merged".to_owned(),
+                30,
+            )]
+        );
+    }
+
+    #[test]
+    fn migration_0040_is_idempotent_on_version_rewind() {
+        let mut conn = open(None).unwrap();
+        let _rows = conn
+            .execute(
+                "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
+                 VALUES ('stream-a', 'stream-a', '', 'user', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        insert_pr_changed_event(&conn, "ev-m", "stream-a", r#"[{"type":"merged"}]"#, 10);
+        conn.pragma_update(None, "user_version", 39_i64).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(projected_pr_metric_changes(&conn).len(), 1);
     }
 }
