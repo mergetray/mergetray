@@ -27,7 +27,7 @@ Open required sub-streams keep a stream open. When archiving a branch, a blocker
 
 ## Reopen the work
 
-Right after archiving, you can choose **Undo** on the confirmation toast to restore the stream (and any sub-streams archived with it) immediately. Later, in **Overview → Archived**, filter by repository or history range and choose the stream by title to read its context and session history, or choose **Reactivate** on the row (or inside the stream) to bring it back into active work. For example, reopen the original sign-in investigation if a user reports the same symptom and the earlier evidence is still relevant.
+Right after archiving, you can choose **Undo** on the confirmation toast to restore the stream (and any sub-streams archived with it) immediately. Later, in **Overview → Archived**, filter by repository or by when streams were closed (from **Today** to **All history**, or a **Custom range** of dates) and choose the stream by title to read its context and session history, or choose **Reactivate** on the row (or inside the stream) to bring it back into active work. For example, reopen the original sign-in investigation if a user reports the same symptom and the earlier evidence is still relevant.
 
 ## What happens to the files?
 

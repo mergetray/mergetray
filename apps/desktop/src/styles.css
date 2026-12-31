@@ -1,3 +1,11 @@
+/* Registered so it computes to pixels, for script that reads it
+   (`panelWindowTitleBarHeight` in StreamToolDock.tsx). */
+@property --titlebar-height {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 46px;
+}
+
 /* Design tokens. Light by default, dark when selected or requested by macOS. */
 :root {
   /* The focus ring, wherever focus shows: buttons, fields, and the voice bar. */
@@ -62,10 +70,14 @@
   --radius: 8px;
   --radius-large: 12px;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
-  --titlebar-height: 46px;
   --sidebar-width: 264px;
   /* The app's page zoom (View → Zoom In and Zoom Out), set from Rust. */
   --app-zoom: 1;
+  /* The window's top row. The macOS window buttons (`trafficLightPosition` in
+     tauri.conf.json) don't scale with the zoom and sit centered in a 46pt row,
+     so zoomed out the row keeps that size on screen. Zoomed in it grows with
+     the page so its controls still fit. `titleBarHeight` in lib/zoom.ts. */
+  --titlebar-height: max(46px, calc(46px / var(--app-zoom)));
 
   --syntax-comment: #616168;
   --syntax-keyword: #8250df;
@@ -7946,6 +7958,13 @@ button.action-summary:hover .action-chevron {
   min-width: 0;
 }
 
+.overview-date-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
 .overview-toolbar-sort {
   flex: none;
   margin-left: auto;
@@ -8113,9 +8132,10 @@ button.action-summary:hover .action-chevron {
 .overview-table th:first-child {
   padding-left: calc(var(--overview-cell-start) + var(--overview-marker) + var(--overview-gap));
 }
-/* Fits the widest next move across all group tables (set from Home), capped. */
+/* Fits the widest next move across all group tables (set from Home in pixels,
+   already capped): fixed tables treat a width mixing pixels and percentages as auto. */
 .overview-table th:nth-child(2) {
-  width: min(var(--overview-next-width, 28%), 40%);
+  width: var(--overview-next-width, 28%);
 }
 .overview-table td:nth-child(2),
 .overview-table td:nth-child(2) button {
@@ -17088,16 +17108,21 @@ button.cc-quote:hover:not(:disabled) {
   cursor: grabbing;
 }
 
-/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. It fades
-   in from the top like the bubbles do. */
+/* A soft shadow behind the whole chat, so the app showing through the gaps is quieter. The shade
+   is even across the chat, so its text reads the same everywhere, and feathers out past its edges.
+   The spread matches the blur, so the feather starts at full strength where the solid shade ends.
+   A box-shadow, not a blur filter: WebKit can clip a filter's blur to the box, leaving hard edges.
+   Once the transcript scrolls, its top bubbles fade out, so the solid shade starts as far down as
+   they fade (`--oracle-shade-top`, set by `fadeScrolledTop`). The top then feathers over those
+   faded bubbles instead of leaving a dark slab above them. */
 .oracle-flyout-content::before {
   content: "";
   position: absolute;
-  inset: -8px -16px -4px;
+  inset: var(--oracle-shade-top, 0px) 0 0;
   z-index: -1;
-  border-radius: 48px;
-  background: linear-gradient(to bottom, transparent, var(--oracle-shade) min(120px, 45%));
-  filter: blur(22px);
+  border-radius: 32px;
+  background: var(--oracle-shade);
+  box-shadow: 0 0 36px 36px var(--oracle-shade);
   pointer-events: none;
 }
 

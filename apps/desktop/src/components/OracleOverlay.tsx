@@ -18,6 +18,7 @@ import { apiErrorOf } from "../api";
 import {
   useAssistantName,
   useDispatch,
+  useInterfaceZoom,
   useLoadSession,
   useOracleStream,
   useSettings,
@@ -32,6 +33,7 @@ import { isContentEditableTarget, openDialog } from "../lib/keyboardTargets";
 import { bubbleLanding, createChatMotion, handOff, type ChatMotion } from "../lib/chatMotion";
 import { promptText } from "../lib/pendingMessages";
 import { cancelPoof, glideFrom, poofIn, poofOut, settleIn } from "../lib/poof";
+import { windowOf } from "../lib/realms";
 import {
   DEFAULT_DOCK_WIDTH,
   MIN_DOCK_WIDTH,
@@ -65,6 +67,7 @@ import { withStreamMention, type StreamMention } from "../lib/streamMention";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
+import { titleBarHeight } from "../lib/zoom";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
 import { ErrorNotice } from "./ErrorNotice";
@@ -102,6 +105,8 @@ const HIDDEN_KEY = "mergetray.oracleHidden";
 const DRAG_THRESHOLD_PX = 5;
 /** How tall the transcript's top fade grows as it scrolls. */
 const MAX_FADE_PX = 96;
+/** The most of the transcript's height the top fade takes, as in its mask in styles.css. */
+const MAX_FADE_SHARE = 0.35;
 /** The app itself, which full screen covers. */
 const APP_BEHIND = ".app-chrome, .sidebar-slot, .main";
 const ORACLE_NEW_CHAT_DRAFT_KEY = "oracle:new";
@@ -206,13 +211,56 @@ function focusFlyout(flyout: HTMLElement) {
 /**
  * Fade the transcript's top edge by as much as it has scrolled, so the first message
  * is never faded once it's fully in view. Read by `.session-scroll`'s mask in styles.css.
+ * The chat's shade starts where that fade ends (`--oracle-shade-top`, capped like the mask),
+ * so it feathers over faded bubbles rather than sitting on them as a dark slab.
  */
 function fadeScrolledTop({ target }: UIEvent<HTMLElement>) {
   // Code blocks and tables inside a bubble scroll too.
   if (!(target instanceof HTMLElement) || !target.classList.contains("session-scroll")) return;
-  const fade = `${String(Math.min(MAX_FADE_PX, Math.max(0, Math.round(target.scrollTop))))}px`;
+  const fade = `${String(scrolledFade(target))}px`;
+  placeShadeTop(target);
+  watchShadeTop(target);
   if (target.style.getPropertyValue("--oracle-fade") === fade) return;
   target.style.setProperty("--oracle-fade", fade);
+}
+
+function scrolledFade(scroller: HTMLElement): number {
+  return Math.min(MAX_FADE_PX, Math.max(0, Math.round(scroller.scrollTop)));
+}
+
+function placeShadeTop(scroller: HTMLElement) {
+  const shadeTop = Math.min(
+    scrolledFade(scroller),
+    Math.round(scroller.clientHeight * MAX_FADE_SHARE),
+  );
+  const content = scroller.closest<HTMLElement>(".oracle-flyout-content");
+  content?.style.setProperty("--oracle-shade-top", `${String(shadeTop)}px`);
+}
+
+/** Transcripts whose size the shade's top follows, once they've scrolled. */
+const shadeWatched = new WeakSet<HTMLElement>();
+
+/**
+ * The mask's 35% follows the transcript's height, which shrinks without a scroll when the
+ * composer grows or the chat is resized, so the shade's top follows it too.
+ */
+function watchShadeTop(scroller: HTMLElement) {
+  const view = windowOf(scroller);
+  if (shadeWatched.has(scroller) || typeof view.ResizeObserver === "undefined") return;
+  shadeWatched.add(scroller);
+  const observer = new view.ResizeObserver(() => {
+    // The transcript went with its conversation, or with the chat.
+    if (!scroller.isConnected) {
+      observer.disconnect();
+      shadeWatched.delete(scroller);
+      return;
+    }
+    const content = scroller.closest<HTMLElement>(".oracle-flyout-content");
+    // Cleared since: this transcript isn't the one showing, or hasn't scrolled again.
+    if (content?.style.getPropertyValue("--oracle-shade-top") === "") return;
+    placeShadeTop(scroller);
+  });
+  observer.observe(scroller);
 }
 
 /** `--oracle-height` lets styles.css fit the footer to the room the chat has. */
@@ -360,7 +408,8 @@ export function OracleOverlay({
   const dockLimits = { min: MIN_DOCK_WIDTH, max: maxDockWidth(viewport.width, sidebarWidth) };
   const dockWidth = Math.min(chosenDockWidth, dockLimits.max);
   const docked = dockSide !== null && open;
-  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth);
+  const headerHeight = titleBarHeight(useInterfaceZoom());
+  const dockedAt = (side: DockSide) => dockedGeometry(viewport, side, dockWidth, headerHeight);
   /** Where he is while his chat is open, unless it's full screen. */
   const restingPlace = (side: DockSide | null) => (side === null ? fabPos : dockedAt(side).fab);
   /** Full screen and the dock have their own place for them, so nothing there can be dragged. */
@@ -1110,6 +1159,13 @@ function OracleFlyout({
     // The chips come before the text, so its start is just after them.
     field.setSelectionRange(0, 0);
   }, [askedCount, tab, loading, detail, activeSessionKey, flyoutRef]);
+
+  // The transcript the shade's top followed is gone (another conversation, Memory, or loading),
+  // and what replaced it hasn't scrolled, so the shade covers the whole chat again.
+  const hasDetail = detail !== null;
+  useLayoutEffect(() => {
+    contentRef.current?.style.removeProperty("--oracle-shade-top");
+  }, [contentRef, tab, loading, hasDetail, activeSessionKey]);
 
   // Voice talks in whichever conversation shows, and shows the one it starts.
   const voice = useOracleVoice();

@@ -768,6 +768,66 @@ pub enum Action {
         #[ts(optional = nullable)]
         provider: Option<SessionProvider>,
     },
+    /// Make a sketch of the stream's repository and open it in the stream.
+    CreateSketch {
+        stream_id: StreamId,
+        name: String,
+    },
+    /// Rename a sketch. Its folder keeps the key it was made with.
+    RenameSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        name: String,
+    },
+    /// Put the repository's sketches in this order; any left out follow.
+    ReorderSketches {
+        stream_id: StreamId,
+        sketch_ids: Vec<crate::ids::SketchId>,
+    },
+    /// Delete a sketch and its drafts, wherever it's open.
+    DeleteSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// Open a sketch in the stream's worktree, saving it back from the
+    /// stream that had it open.
+    OpenSketch {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// One gesture on a sketch open in the stream: its changes to the drafts,
+    /// written all at once or not at all. One step of undo.
+    EditDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        ops: Vec<crate::sketches::DraftOp>,
+    },
+    /// Give an id to each element in the sketch's drafts that has none, such
+    /// as one an agent added, so the canvas can select it. Not a step of undo.
+    StampDraftIds {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+    },
+    /// Undo (or with `redo`, redo) the sketch's last gesture.
+    UndoDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        #[serde(default)]
+        redo: bool,
+    },
+    /// Turn a drawn frame into a real component in the stream's worktree,
+    /// with an instance in its place, and start an agent that writes its
+    /// design file.
+    ConvertDraft {
+        stream_id: StreamId,
+        sketch_id: crate::ids::SketchId,
+        node: String,
+        name: String,
+        /// Where under `components/` it goes, such as `ui`.
+        folder: String,
+        #[serde(default)]
+        props: Vec<crate::sketches::DraftProp>,
+    },
     /// Start an agent session that adds the design tokens a person approved
     /// to the stream's repository's own theme (Tailwind `@theme` or config,
     /// or CSS variables), light and dark, without changing any usage.
@@ -1621,6 +1681,15 @@ impl Action {
             | Self::SetUpPreview { .. }
             | Self::DetectDesignSystem { .. }
             | Self::CreateDesignSystem { .. }
+            | Self::CreateSketch { .. }
+            | Self::RenameSketch { .. }
+            | Self::ReorderSketches { .. }
+            | Self::DeleteSketch { .. }
+            | Self::OpenSketch { .. }
+            | Self::EditDraft { .. }
+            | Self::UndoDraft { .. }
+            | Self::StampDraftIds { .. }
+            | Self::ConvertDraft { .. }
             | Self::AddDesignTokens { .. }
             | Self::SavePreviewSetup { .. }
             | Self::OpenSetupTerminal { .. }
@@ -1874,6 +1943,20 @@ pub enum ActionOutcome {
         stream: Stream,
         comment_id: crate::ids::ContextCommentId,
     },
+    /// The repository's sketches, after one was made, renamed, reordered,
+    /// deleted or opened. `sketch_id` is the one made, renamed or opened.
+    SketchesChanged {
+        stream_id: StreamId,
+        sketches: Vec<crate::sketches::Sketch>,
+        sketch_id: Option<crate::ids::SketchId>,
+    },
+    /// A sketch's board after a gesture (or its undo). `created` names the
+    /// layers the gesture's creating ops made, in order.
+    DraftEdited {
+        stream_id: StreamId,
+        board: Box<crate::sketches::SketchBoard>,
+        created: Vec<String>,
+    },
     ChangesCommitted {
         stream: Stream,
         sha: String,
@@ -2105,6 +2188,8 @@ impl ActionOutcome {
             | Self::TaskDefinitionSaved { .. }
             | Self::TaskMappingSaved { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SketchesChanged { .. }
+            | Self::DraftEdited { .. }
             | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }
@@ -2189,6 +2274,8 @@ impl ActionOutcome {
             | Self::ContextCommentsChanged { .. }
             | Self::ChangesCommitted { .. }
             | Self::PageStylesEdited { .. }
+            | Self::SketchesChanged { .. }
+            | Self::DraftEdited { .. }
             | Self::SimulatorInputSent { .. }
             | Self::StagingChanged { .. }
             | Self::StreamDiscarded { .. }

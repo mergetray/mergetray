@@ -11,6 +11,7 @@ import {
   useQueryClient,
   type QueryClient,
   type Query,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   createContext,
@@ -1892,7 +1893,13 @@ export function dispatchOptions(
               : undefined,
           ),
     }),
-    onSuccess: (outcome) => {
+    onSuccess: (outcome, action) => {
+      if (
+        (outcome.type === "pull_request_recorded" || outcome.type === "pull_request_updated") &&
+        !READS_PULL_REQUEST.has(action.type)
+      ) {
+        followUpPullRequest(outcome.pullRequest.streamId);
+      }
       if (outcome.type === "device_renamed") {
         client.setQueryData(queryKeys.deviceIdentity, outcome.device);
       } else if (outcome.type === "pairing_code_created") {
@@ -2082,6 +2089,44 @@ export function useSnoozeWakeups(streams: readonly StreamSummary[] | undefined) 
 const stateRefreshes = new WeakMap<Query, () => void>();
 /** How long state changes gather before a query refreshes. */
 const STATE_REFRESH_MS = 1000;
+/**
+ * Just after an action on a pull request, the core follows it up on GitHub
+ * every few seconds (`pulls/schedule.rs` `FOLLOW_UP_WINDOW`). Show what that
+ * finds without the usual gathering delay.
+ */
+const FOLLOW_UP_REFRESH_MS = 100;
+const FOLLOW_UP_WINDOW_MS = 20_000;
+/**
+ * Actions that read a pull request already on GitHub. Like the core's
+ * `follows_up` (`service.rs`), they leave nothing there to settle.
+ */
+const READS_PULL_REQUEST = new Set<Action["type"]>([
+  "attach_pull_request",
+  "link_pull_request",
+  "track_pull_request",
+  "refresh_pull_request",
+]);
+/** When each stream's pull request follow-up ends. */
+const followingUp = new Map<StreamId, number>();
+function followUpPullRequest(streamId: StreamId) {
+  followingUp.set(streamId, Date.now() + FOLLOW_UP_WINDOW_MS);
+}
+/**
+ * Whether `queryKey` shows a pull request being followed up: the stream list
+ * and pull requests (sidebar) while any is, and that stream's own detail
+ * (header). Everything else keeps gathering changes as usual, so an agent
+ * working elsewhere doesn't refetch the whole app every 100ms.
+ */
+function showsFollowUp(queryKey: QueryKey): boolean {
+  const now = Date.now();
+  for (const [streamId, until] of followingUp) {
+    if (until <= now) followingUp.delete(streamId);
+  }
+  if (followingUp.size === 0) return false;
+  const [root, id] = queryKey;
+  if (root === queryKeys.streams[0] || root === queryKeys.pullRequests[0]) return true;
+  return root === queryKeys.stream("")[0] && typeof id === "string" && followingUp.has(id);
+}
 /** Worktree inspections run git, so a working agent refreshes them less often. */
 const ENVIRONMENT_REFRESH_MS = 10_000;
 /** Queries that don't need 1s refetching on every background state-changed event. */
@@ -2117,17 +2162,20 @@ export function requestStateRefresh(client: QueryClient) {
     let request = stateRefreshes.get(query);
     if (request === undefined) {
       // The website's demo shows code comments as they're written.
-      const delay =
+      const slow =
         !WEBSITE_DEMO &&
-        [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]))
-          ? ENVIRONMENT_REFRESH_MS
-          : STATE_REFRESH_MS;
+        [queryKeys.environment("")[0], "stream-code"].includes(String(query.queryKey[0]));
       let dirty = false;
       let scheduled = false;
       const refresh = () => {
         dirty = true;
         if (scheduled) return;
         scheduled = true;
+        const delay = slow
+          ? ENVIRONMENT_REFRESH_MS
+          : showsFollowUp(query.queryKey)
+            ? FOLLOW_UP_REFRESH_MS
+            : STATE_REFRESH_MS;
         setTimeout(() => {
           dirty = false;
           // Let in-flight fetches settle, then deliver changes received during them.

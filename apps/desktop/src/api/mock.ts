@@ -5551,6 +5551,15 @@ function execute(action: Action, notify = true): ActionOutcome {
         return { type: "repository_commands_saved", repository: { ...view.repository } };
       }
       case "edit_page_styles":
+      case "create_sketch":
+      case "rename_sketch":
+      case "reorder_sketches":
+      case "delete_sketch":
+      case "open_sketch":
+      case "edit_draft":
+      case "undo_draft":
+      case "stamp_draft_ids":
+      case "convert_draft":
         return fail({ kind: "invalid", message: "The browser preview can't write files." });
       case "simulator_input": {
         const stream = findStream(action.streamId);

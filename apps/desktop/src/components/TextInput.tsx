@@ -43,6 +43,8 @@ interface TextInputProps extends Pick<
   onEscape?: () => void;
   /** A number, or a `YYYY-MM-DD` string for date inputs. */
   min?: number | string;
+  /** A number, or a `YYYY-MM-DD` string for date inputs. */
+  max?: number | string;
   step?: number;
   list?: string;
   className?: string;
@@ -83,6 +85,7 @@ export function TextInput({
   onSubmit,
   onEscape,
   min,
+  max,
   step,
   list,
   className,
@@ -153,6 +156,7 @@ export function TextInput({
         autoCapitalize={noAutoCorrect ? "none" : undefined}
         spellCheck={noAutoCorrect ? false : undefined}
         min={min}
+        max={max}
         step={step}
         list={list}
         className={[

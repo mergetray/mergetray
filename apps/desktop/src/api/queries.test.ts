@@ -267,6 +267,72 @@ it("inspects a worktree with git at most every ten seconds while an agent works"
   client.clear();
 });
 
+it("shows a pull request follow-up quickly in the sidebar and that stream's header only", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  vi.useFakeTimers();
+  const pullRequest: PullRequest = { ...samplePr, streamId: "a" };
+  const client = new QueryClient();
+  const fetches = { streams: 0, acted: 0, other: 0 };
+  const watch = (queryKey: readonly unknown[], counter: keyof typeof fetches) => {
+    client.setQueryData(queryKey, "before");
+    return new QueryObserver(client, {
+      queryKey,
+      queryFn: () => {
+        fetches[counter] += 1;
+        return Promise.resolve("after");
+      },
+      staleTime: Infinity,
+    }).subscribe(() => undefined);
+  };
+  const stops = [
+    watch(queryKeys.streams, "streams"),
+    watch(queryKeys.stream("a"), "acted"),
+    watch(queryKeys.stream("b"), "other"),
+  ];
+  const settle = async () => {
+    requestStateRefresh(client);
+    await vi.advanceTimersByTimeAsync(200);
+  };
+  const mutation = new MutationObserver(client, dispatchOptions(client, { quiet: true }));
+  const outcome = {
+    type: "pull_request_updated",
+    stream,
+    pullRequest,
+    repliesError: null,
+  } as const;
+
+  // Reading a pull request leaves nothing on GitHub to follow up.
+  dispatch.mockResolvedValueOnce(outcome);
+  const reading = mutation.mutate({ type: "refresh_pull_request", pullRequestId: pullRequest.id });
+  await vi.advanceTimersByTimeAsync(1000);
+  await reading;
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 0, acted: 0, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+
+  dispatch.mockResolvedValueOnce(outcome);
+  const pushing = mutation.mutate({ type: "push_pull_request", streamId: "a" });
+  await vi.advanceTimersByTimeAsync(1000);
+  await pushing;
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 1, acted: 1, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetches.other).toBe(1);
+
+  // The follow-up ends with the core's.
+  await vi.advanceTimersByTimeAsync(20_000);
+  Object.assign(fetches, { streams: 0, acted: 0, other: 0 });
+  await settle();
+  expect(fetches).toEqual({ streams: 0, acted: 0, other: 0 });
+  await vi.advanceTimersByTimeAsync(1000);
+  for (const stop of stops) stop();
+  client.clear();
+});
+
 it("keeps an optimistic action through delayed dispatch and revalidation, then clears it", async () => {
   vi.useFakeTimers();
   const action = { type: "set_attention", streamId: "a", change: { state: "done" } } as const;

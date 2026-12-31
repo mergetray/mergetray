@@ -4,6 +4,61 @@
 //
 // Each control names the CSS it's for. `createProperties` collects those
 // names, so the helper reads exactly what's shown.
+// How a layer in an auto layout frame is sized on one axis, as design tools
+// say it: Fixed (a length), Hug (its contents) or Fill (the room there is).
+// Along the frame's direction Fill is grow; across it, stretch.
+// Several layers selected (a sketch's board): one set of properties, with
+// what they share and, in `mixed`, what differs between them.
+window.mergeProperties = (list) => {
+  const [first, ...rest] = list;
+  if (!rest.length) return first;
+  const same = (read) => rest.every((each) => read(each) === read(first));
+  const css = { ...first.css };
+  const mixed = [];
+  for (const name of Object.keys(first.css ?? {})) if (!same((each) => each.css?.[name])) mixed.push(name);
+  // Texts that differ are Mixed, not missing: the Content field can still set them all.
+  const texts = list.every((each) => each.text !== null);
+  if (texts && !same((each) => each.text)) mixed.push("#text");
+  return {
+    ...first,
+    css,
+    mixed,
+    count: list.length,
+    label: `${list.length} layers`,
+    tag: "",
+    // A kind's own sections only when every layer is that kind.
+    words: list.every((each) => each.words),
+    text: same((each) => each.text) ? first.text : texts ? "" : null,
+    parent: same((each) => each.parent) ? first.parent : "",
+    parentDirection: same((each) => each.parentDirection) ? first.parentDirection : "",
+    drawn: same((each) => each.drawn) ? first.drawn : null,
+    changed: [...new Set(list.flatMap((each) => each.changed ?? []))],
+  };
+};
+
+window.sizeModeOf = ({ axis, sized, grow, alignSelf, parentDirection, parentAlign }) => {
+  const main = (parentDirection ?? "row").startsWith("column") ? "height" : "width";
+  const size = String(sized?.[axis] ?? "auto");
+  if (axis === main && Number.parseFloat(grow) > 0) return "fill";
+  // Across, a layer with no size of its own stretches, unless the frame lines its layers up otherwise.
+  const stretches = alignSelf === "stretch" || (alignSelf === "auto" && /^(normal|stretch)$/.test(parentAlign ?? "normal"));
+  if (axis !== main && stretches && size === "auto") return "fill";
+  if (size === "100%") return "fill";
+  if (/^-?[\d.]+px$/.test(size)) return "fixed";
+  return "hug";
+};
+// On a sketch, null takes the class out. On a page, null only undoes the inspector's
+// own change and leaves the page's CSS, so `page` writes neutral values instead.
+window.sizeModeCss = ({ axis, mode, parentDirection, size, page = false }) => {
+  const main = (parentDirection ?? "row").startsWith("column") ? "height" : "width";
+  const along = axis === main;
+  const off = (neutral) => (page ? neutral : null);
+  if (mode === "fill") return along ? { "flex-grow": "1", "flex-basis": "0%", [axis]: off("auto") } : { "align-self": "stretch", [axis]: off("auto") };
+  const rest = along ? { "flex-grow": off("0"), "flex-basis": off("auto") } : { "align-self": off("auto") };
+  if (mode === "hug") return { [axis]: "fit-content", ...rest };
+  return { [axis]: `${Math.round(size?.[axis] ?? 0)}px`, ...rest };
+};
+
 window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   // Each kind of element gets the sections that matter most to it first.
   const ORDERS = {
@@ -16,10 +71,11 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     down: "M3.5 6 8 10.5 12.5 6",
     right: "M5.5 3 10.5 8 5.5 13",
     back: "M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H7",
-    row: "M2.5 5.5h4v5h-4zM9.5 5.5h4v5h-4z",
-    column: "M5.5 2.5h5v4h-5zM5.5 9.5h5v4h-5z",
-    rowBack: "M13.5 8h-11M5.5 5l-3 3 3 3",
-    columnBack: "M8 13.5v-11M5 5.5l3-3 3 3",
+    // Direction: two layers and a triangle pointing the way they flow.
+    row: "M1.5 6.25h3.5v3.5h-3.5zM6.5 6.25h3.5v3.5h-3.5zM11.75 5.5 14.5 8l-2.75 2.5z",
+    column: "M6.25 1.5h3.5v3.5h-3.5zM6.25 6.5h3.5v3.5h-3.5zM5.5 11.75 8 14.5l2.5-2.75z",
+    rowBack: "M11 6.25h3.5v3.5h-3.5zM6 6.25h3.5v3.5h-3.5zM4.25 5.5 1.5 8l2.75 2.5z",
+    columnBack: "M6.25 11h3.5v3.5h-3.5zM6.25 6h3.5v3.5h-3.5zM5.5 4.25 8 1.5l2.5 2.75z",
     start: "M2.5 2.5v11M5.5 5h8M5.5 11h5",
     center: "M8 2.5v11M3.5 5h9M5 11h6",
     end: "M13.5 2.5v11M10.5 5h-8M10.500 11h-5",
@@ -141,6 +197,40 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     Object.entries(changes).every(([name, value]) => /^[@#]/.test(name) || value === null || value === "" || CSS.supports(name, value));
 
   /* Building blocks */
+  /**
+   * A control whose value differs between the selected layers says "Mixed",
+   * and stays as it is until someone sets it: then it's set on every one.
+   */
+  function showMixed(element, mixed) {
+    element.classList.toggle("mixed", mixed);
+    for (const input of element.querySelectorAll("input, textarea")) {
+      if (mixed) {
+        // The hint its update just gave it, for when it isn't mixed any more.
+        if (input.placeholder !== "Mixed") input.dataset.hint = input.placeholder;
+        if (document.activeElement !== input) input.value = "";
+        input.placeholder = "Mixed";
+        input.dataset.mixed = "1";
+      } else if (input.dataset.mixed) {
+        // An update that sets its own hint has; one that doesn't gets the saved one back.
+        if (input.placeholder === "Mixed") input.placeholder = input.dataset.hint ?? "";
+        delete input.dataset.mixed;
+      }
+    }
+    for (const select of element.querySelectorAll("select")) {
+      let option = select.querySelector("option[data-mixed]");
+      if (mixed && !option) {
+        option = make("option", "", "Mixed");
+        option.value = "";
+        option.dataset.mixed = "";
+        option.disabled = true;
+        select.prepend(option);
+      }
+      if (mixed && document.activeElement !== select) select.value = "";
+      if (!mixed) option?.remove();
+    }
+    if (mixed) for (const button of element.querySelectorAll(".choice button")) button.setAttribute("aria-pressed", "false");
+    element.querySelector(".swatch")?.style.setProperty("--color", mixed ? "transparent" : element.querySelector(".swatch").style.getPropertyValue("--color"));
+  }
   /** Selects the whole value on the way in, so typing replaces it. */
   function selects(input) {
     let entering = false;
@@ -212,6 +302,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       if (input.value !== text) input.value = text;
     };
     const put = (text) => {
+      // Left empty while it says "Mixed": nothing was set.
+      if (input.dataset.mixed && !text.trim()) return;
       // Nothing in it takes the value out of the code.
       const none = clears && !text.trim();
       const changes = none ? Object.fromEntries(props.map((prop) => [prop, ""])) : write(text.trim());
@@ -624,7 +716,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     picking = { from, put };
     hsv = toHsv(rgba(color));
     $("used").replaceChildren(
-      ...data.colors.slice(0, 18).map(({ color: used }) => {
+      ...(data?.colors ?? []).slice(0, 18).map(({ color: used }) => {
         const swatch = button("swatch", `#${hex(rgba(used))}`);
         swatch.style.setProperty("--color", used);
         swatch.addEventListener("click", () => picked(toHsv(rgba(used))));
@@ -661,6 +753,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     });
     const typedIn = () => {
       if (code.value === shown[0] && alpha.value === shown[1]) return;
+      if (code.dataset.mixed && !code.value.trim()) return;
       const bare = code.value.trim();
       const color = /^([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(bare) ? `#${bare}` : bare;
       if (CSS.supports("color", color) || bare === "None") {
@@ -834,6 +927,9 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   ]);
 
   section("In its parent", (each) => inFlex(each) || inGrid(each), () => [
+    // In an auto layout frame: Fixed, Hug or Fill on each axis, whichever way the frame runs.
+    // Fill means another property in a row than in a column: several layers in both kinds can't share one.
+    only((each) => inFlex(each) && !(each.count && !each.parentDirection), line(sizeMode("width", "W"), sizeMode("height", "H"))),
     choose("align-self", [
       ["auto", "Auto"], ["flex-start", "top", "Start"], ["center", "middle", "Center"], ["flex-end", "bottom", "End"], ["stretch", "stretch", "Stretch"],
     ], { name: "Align self" }),
@@ -847,6 +943,25 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     num("order", { name: "Order", unit: "" }),
   ]);
 
+  /** Fixed, Hug or Fill for one axis of a layer in an auto layout frame. */
+  function sizeMode(axis, name) {
+    const facts = () => ({
+      axis,
+      sized: data.sized,
+      grow: data.css["flex-grow"],
+      alignSelf: data.css["align-self"],
+      parentDirection: data.parentDirection,
+      parentAlign: data.parentAlign,
+    });
+    const made = choose(axis, [["fixed", "Fixed", "Fixed: a set size"], ["hug", "Hug", "Hug: as big as its contents"], ["fill", "Fill", "Fill: the room in its frame"]], {
+      name,
+      read: () => window.sizeModeOf(facts()),
+      write: (mode) => window.sizeModeCss({ axis, mode, parentDirection: data.parentDirection, size: data.size, page: !data.drawn && !data.count }),
+    });
+    // What the mode is read from, so the helper reads it too.
+    collecting?.push("flex-grow", "align-self");
+    return made;
+  }
   /* Where children sit. Which property is across depends on the direction. */
   const spots = ["flex-start", "center", "flex-end"];
   const plain = (value) => ({ start: "flex-start", end: "flex-end", normal: "flex-start", stretch: "flex-start", left: "flex-start", right: "flex-end" })[value] ?? value;
@@ -1401,7 +1516,9 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     $("sections").scrollTop = 0;
   }
   function show(next) {
-    const other = next?.id !== data?.id;
+    // Several layers (a sketch's board): what they share, "Mixed" where they differ.
+    if (next?.others?.length) next = window.mergeProperties([next, ...next.others]);
+    const other = next?.id !== data?.id || next?.count !== data?.count;
     // A list open for the element before: its choice is for that element.
     if (!next || other) closeList();
     if (!next) {
@@ -1418,7 +1535,11 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     }
     data = next;
     arrange(next);
-    $("what").replaceChildren(data.tag, make("i", "", data.label));
+    // A sketch's layer shows its kind's icon, as in Layers (board.js layerIcon).
+    const icon = data.drawn && window.sketchBoard && window.mergetrayLayerIcon
+      ? [make("span", "kind", window.mergetrayLayerIcon(window.sketchBoard.layerIcon({ kind: data.drawn, layout: data.layout })))]
+      : [];
+    $("what").replaceChildren(...icon, ...(data.count ? [] : [data.tag]), make("i", "", data.label));
     const changes = data.changed.length;
     $("undo-all").hidden = !changes;
     $("undo-all").lastChild.textContent = `Reset ${changes}`;
@@ -1429,6 +1550,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     for (const each of [...controls]) {
       each.update();
       each.element?.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
+      // A control with no values of its own (a wrapper, like a four-way's) leaves its fields' Mixed alone.
+      if (each.element && each.props.length) showMixed(each.element, each.props.some((prop) => data.mixed?.includes(prop)));
     }
     drawPalette();
     for (const each of sections) {
@@ -1436,7 +1559,19 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       each.element.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
     }
   }
-  return { show, want, closePicker };
+  /**
+   * A section in the inspector's own look with one color control, for what
+   * isn't an element on the page, such as a sketch's board behind its drafts.
+   */
+  function colorSection(title, name, get, put) {
+    const field = colorField(get, (color) => put(color));
+    const row = make("div", "control", make("span", "name", name), field);
+    const summary = make("summary", "", make("span", "", title), make("em"), svg("right"));
+    const details = make("details", "", summary, make("div", "fields", row));
+    details.open = true;
+    return { element: details, show: () => field.show(true) };
+  }
+  return { show, want, closePicker, colorSection };
 };
 
 /* Writes what's changed in the inspector into the CSS it comes from. */

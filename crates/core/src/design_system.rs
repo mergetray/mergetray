@@ -229,6 +229,33 @@ Then describe them for MergeTray's Design canvas:\n\n{LAYOUT}\n\n{CHECK}\n\nThen
     )
 }
 
+/// What the agent is asked after a sketch's frame became a component.
+pub(crate) fn convert_prompt(
+    repository: &Repository,
+    component: &str,
+    file: &str,
+    props: &[String],
+) -> String {
+    let props = if props.is_empty() {
+        String::new()
+    } else {
+        let listed = props
+            .iter()
+            .map(|prop| format!("`{prop}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            " Its text props are {listed}, each `{{ type: \"text\", default }}` with the default it has in the file."
+        )
+    };
+    format!(
+        "Add the new component `{component}` to the design system in {repository}\n\n\
+MergeTray just wrote `{file}` from a frame drawn on a sketch in the Design canvas.{props} Keep its markup and classes as they are: the person drew them. Only fix what doesn't type-check, and don't commit or push: your changes are reviewed as a diff.\n\n\
+Beside it, add `{}.design.tsx` with `meta` and one example (`Default`), the way the other components' `*.design.tsx` files do, and add it to `.mergetray/library.ts` with the others in its folder.\n\n{CHECK}\n\nThen say in one line what you added.",
+        file.trim_end_matches(".tsx")
+    )
+}
+
 /// The files the Design canvas reads. The layout and the JSON are what it
 /// reads (`library_of` and `canvas.html` in the desktop app).
 const LAYOUT: &str = "1. Beside each component, add `<name>.design.tsx`. It exports `meta` and one or more named examples. `meta` is `{ component, file, props }`: the component's name, its file from the repo's root, and its props, each `{ type: \"select\", options, default }`, `{ type: \"boolean\", default }` or `{ type: \"text\", default }`, taken from the component's own types and variants (for `cva`, its `variants` and `defaultVariants`). Each example is a function returning one element of that component with realistic content in the app's voice, for example `export const Default = () => <Button>Launch</Button>`.\n\
