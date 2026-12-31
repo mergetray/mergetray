@@ -1034,6 +1034,9 @@ function StreamViewContent({
                   onCreatePullRequest={() => {
                     setCreatingPr(true);
                   }}
+                  onUpdatePullRequest={() => {
+                    setUpdatingPr(true);
+                  }}
                   onOpenWorkflow={onOpenWorkflow}
                   onOpenWorkflowRun={(workflowId, runId) => {
                     setPendingRun({ workflowId, runId });

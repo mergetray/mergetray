@@ -1,5 +1,11 @@
+import type { Action } from "../bindings/Action";
 import type { MergeMethod } from "../bindings/MergeMethod";
 import type { MergeMethods } from "../bindings/MergeMethods";
+import type { PullRequestSnapshot } from "../bindings/PullRequestSnapshot";
+import type { Readiness } from "../bindings/Readiness";
+import type { StreamId } from "../bindings/StreamId";
+
+type MergeAction = Extract<Action, { type: "merge_pull_request" }>;
 
 const LABEL: Record<MergeMethod, string> = {
   merge: "Merge",
@@ -53,5 +59,110 @@ export function mergeButtonState(
     others: (methods?.allowed ?? [])
       .filter((method) => method !== preferred)
       .map((method) => ({ method, label: name(method) })),
+  };
+}
+
+export type PullRequestMergeAction =
+  | { kind: "ready_for_review"; primary: boolean }
+  | {
+      kind: "merge";
+      action: MergeAction;
+      primary: boolean;
+      mergeQueue: boolean;
+      unavailable: string | null;
+      caution: string | null;
+    };
+
+function fallbackMergeBlocker(pr: PullRequestSnapshot): string {
+  if (pr.mergeable === "conflicting") return "It has merge conflicts";
+  if (pr.checks.state === "pending") return "Checks are running";
+  if (pr.checks.state === "failing") return "Checks are failing";
+  if (pr.reviewDecision === "changes_requested") return "Changes were requested";
+  if (pr.reviewDecision === "review_required") return "It needs an approving review";
+  if (
+    pr.mergeState === "blocked" &&
+    pr.mergeable === "mergeable" &&
+    pr.checks.state === "none" &&
+    pr.unresolvedThreads === 0
+  ) {
+    return "Checks haven't run yet";
+  }
+  return "GitHub can't merge it yet";
+}
+
+/**
+ * The merge action shown at the bottom of the pull request page. Prefers the
+ * core's readiness merge step when present, and falls back to the PR snapshot
+ * when another readiness rule preempts the pull request.
+ */
+export function pullRequestMergeAction({
+  streamId,
+  pr,
+  readiness,
+  ahead,
+  uncommittedFiles,
+}: {
+  streamId: StreamId;
+  pr: PullRequestSnapshot;
+  readiness: Readiness;
+  ahead: boolean;
+  uncommittedFiles: number;
+}): PullRequestMergeAction | null {
+  if (pr.state !== "open" || !pr.viewerIsAuthor) return null;
+  if (pr.isDraft) {
+    return {
+      kind: "ready_for_review",
+      primary: readiness.fromStream === null && readiness.rule === "pr_draft",
+    };
+  }
+  if (pr.inMergeQueue || pr.autoMerge) return null;
+
+  if (readiness.fromStream === null) {
+    for (const step of readiness.actions) {
+      if (step.action.kind === "run_action" && step.action.action.type === "merge_pull_request") {
+        return {
+          kind: "merge",
+          action: step.action.action,
+          primary: step.primary,
+          mergeQueue: pr.mergeQueueEnabled,
+          unavailable: step.unavailable,
+          caution: step.caution,
+        };
+      }
+    }
+  }
+
+  const hasLocalWork = ahead || uncommittedFiles > 0;
+  const whenReady =
+    !hasLocalWork &&
+    pr.headSha !== "" &&
+    pr.mergeable !== "conflicting" &&
+    pr.checks.state === "pending";
+  const canMergeNow =
+    pr.headSha !== "" &&
+    pr.mergeable === "mergeable" &&
+    pr.reviewDecision !== "review_required" &&
+    pr.reviewDecision !== "changes_requested" &&
+    (pr.checks.state === "passing" || pr.checks.state === "none") &&
+    ["clean", "has_hooks", "unstable"].includes(pr.mergeState);
+  const unavailable = hasLocalWork
+    ? "Push your changes first"
+    : whenReady || canMergeNow
+      ? null
+      : fallbackMergeBlocker(pr);
+
+  return {
+    kind: "merge",
+    action: {
+      type: "merge_pull_request",
+      streamId,
+      method: null,
+      leaveLocalWork: false,
+      whenReady,
+    },
+    primary: false,
+    mergeQueue: pr.mergeQueueEnabled,
+    unavailable,
+    caution: null,
   };
 }
