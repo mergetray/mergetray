@@ -159,7 +159,7 @@ import coderabbitDescription from "../lib/fixtures/coderabbit-description.md?raw
 import coderabbitReview from "../lib/fixtures/coderabbit-review.md?raw";
 import { setTask } from "../lib/markdownTasks";
 import { previewSetupProposal } from "../lib/previewSetupProposal";
-import { waitingToPost } from "../lib/reviewReplies";
+import { postLabel, waitingToPost } from "../lib/reviewReplies";
 
 /** GitHub avatar addresses for the mock's people and apps; others show initials. */
 const MOCK_AVATARS = Object.fromEntries(
@@ -2286,6 +2286,18 @@ function mockSteps(
         ? `#${String(pr.snapshot.number)} doesn't have your uncommitted changes.`
         : null,
     };
+    // As in the core, posting the waiting replies is the whole step.
+    if (rule === "pr_review_sync_pending")
+      return [
+        {
+          ...step({
+            kind: "run_action",
+            name: postLabel(waitingToPost(mockComments(streamId))),
+            action: { type: "sync_review_comments_to_github", streamId, commentIds: [] },
+          }),
+          primary: true,
+        },
+      ];
     if (rule === "pr_draft")
       return [
         {
@@ -2553,6 +2565,22 @@ function mockReadiness(stream: Stream): Readiness {
         mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
       },
       "pr_push_needed",
+    );
+  // As in the core, replies waiting to go to GitHub come next once the
+  // worktree has nothing the pull request doesn't (Update PR posts them then).
+  const repliesToPost = pr?.snapshot.viewerIsAuthor ? waitingToPost(mockComments(stream.id)) : [];
+  if (pr && repliesToPost.length > 0)
+    return make(
+      "needs_you",
+      `${postLabel(repliesToPost).replace(/ (to|on) GitHub$/, "")} on #${String(pr.snapshot.number)}`,
+      {
+        kind: "pull_request",
+        number: pr.snapshot.number,
+        url: pr.snapshot.url,
+        canMerge: false,
+        mergeQueueEnabled: pr.snapshot.mergeQueueEnabled,
+      },
+      "pr_review_sync_pending",
     );
   const changesRequested =
     pr !== undefined &&
@@ -8663,6 +8691,79 @@ function seedActivity(
     unresolvedThreads: fixedHere.length,
     reviewThreads: fixedHere,
   });
+  // A reviewer's thread answered here, its reply not yet on GitHub. With a
+  // clean worktree the Code tab offers Post; with local changes, Update PR.
+  const replyWaiting = (title: string, number: number, dirty: boolean) => {
+    const id = create(title, "Tidy up the booking emails.", null);
+    const commentId = crypto.randomUUID();
+    const thread = `PRRT_${String(number)}_0`;
+    const path = "src/email/booking.ts";
+    pull(id, number, {
+      mergeState: "clean",
+      unresolvedThreads: 1,
+      commentedBy: ["ana"],
+      reviewThreads: [
+        {
+          id: thread,
+          resolved: false,
+          outdated: false,
+          path,
+          line: 18,
+          side: "new",
+          author: "ana",
+          body: "The subject line still says “Order” instead of “Booking”.",
+          url: `https://github.com/acme/widgets/pull/${String(number)}#discussion_r1`,
+          reviewId: `PRR_ana_${String(number)}`,
+          diffHunk: "",
+          createdAt: "2026-12-20T10:00:00Z",
+          comments: 1,
+          threadComments: [],
+          commentsComplete: true,
+        },
+      ],
+    });
+    mockComments(id).push({
+      id: commentId,
+      path,
+      side: "new",
+      line: 18,
+      lineText: "",
+      anchor: null,
+      author: { type: "github", login: "ana", isBot: false },
+      severity: null,
+      reviewId: null,
+      body: "The subject line still says “Order” instead of “Booking”.",
+      edited: false,
+      status: "resolved",
+      resolvedBy: { type: "person" },
+      fixingBy: null,
+      createdAt: Date.now(),
+      replies: [
+        {
+          id: crypto.randomUUID(),
+          author: { type: "person" },
+          body: "Fixed: the subject now says “Booking confirmed”.",
+          edited: false,
+          createdAt: Date.now(),
+          githubCommentId: null,
+          githubUrl: null,
+          pendingSync: true,
+        },
+      ],
+      github: {
+        threadId: thread,
+        url: `https://github.com/acme/widgets/pull/${String(number)}#discussion_r1`,
+        resolved: false,
+        outdated: false,
+        pendingSync: true,
+        pendingStatus: "resolve",
+      },
+    });
+    ensureMockEnvironment(findStream(id), Date.now());
+    if (!dirty) setMockCodeChanges(id, []);
+  };
+  replyWaiting("Rename booking emails", 104, false);
+  replyWaiting("Reword booking reminders", 105, true);
   const runs = (states: ("passing" | "pending" | "failing")[]) =>
     states.map((state, index) => ({
       name:

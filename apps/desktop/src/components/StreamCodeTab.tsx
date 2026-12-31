@@ -12,7 +12,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { onCodeFileRequest, takeCodeFile } from "../lib/codeFocus";
-import { allComments, postLabel, waitingToPost } from "../lib/reviewReplies";
+import { allComments } from "../lib/reviewReplies";
 
 import { apiErrorOf } from "../api";
 import {
@@ -55,6 +55,9 @@ import type { TypedRow } from "../lib/typedDiff";
 import { useCardMotion, useHandEdits, useTypedRows } from "./useHandEdits";
 import { useFindingNavigation, type FindingTarget } from "./useFindingNavigation";
 import { CommitDialog } from "./CommitDialog";
+import { UpdatePullRequestDialog } from "./UpdatePullRequestDialog";
+import type { NextStep } from "../bindings/NextStep";
+import type { Action } from "../bindings/Action";
 
 import {
   CommentStream,
@@ -67,6 +70,31 @@ import {
 import type { CodeComment } from "../bindings/CodeComment";
 import { ExplodedModule } from "./ExplodedModule";
 import { windowOf } from "../lib/realms";
+
+/**
+ * The Code tab's solid button: readiness's lead step, when it's one this tab
+ * does (posting review replies, or updating the pull request, which posts them
+ * after the push). Any other step has no button here.
+ */
+function branchStep(detail: StreamDetail):
+  | {
+      kind: "post";
+      name: string;
+      action: Extract<Action, { type: "sync_review_comments_to_github" }>;
+      unavailable: string | null;
+    }
+  | { kind: "update"; unavailable: string | null }
+  | null {
+  const { readiness } = detail.summary;
+  if (readiness.fromStream !== null) return null;
+  const lead: NextStep | undefined = readiness.actions[0];
+  if (!lead?.primary) return null;
+  const { action, unavailable } = lead;
+  if (action.kind === "update_pull_request") return { kind: "update", unavailable };
+  if (action.kind === "run_action" && action.action.type === "sync_review_comments_to_github")
+    return { kind: "post", name: action.name, action: action.action, unavailable };
+  return null;
+}
 
 /** Commits shown before folding the older ones away. */
 const HISTORY_SHOWN = 6;
@@ -134,6 +162,7 @@ export function StreamCodeTab({
     setFoldRequest({ paths, open });
   };
   const [committing, setCommitting] = useState<boolean | null>(null);
+  const [updatingPr, setUpdatingPr] = useState(false);
   const staging = useDispatch();
   const stageFiles = staging.mutate;
   const move = useCallback(
@@ -243,7 +272,7 @@ export function StreamCodeTab({
   const deletions = files.reduce((n, file) => n + file.deletions, 0);
   const included = files.filter((file) => !data.excludedPaths.includes(file.path));
   const comments = allComments(data);
-  const repliesToPost = waitingToPost(comments);
+  const step = branchStep(detail);
   const hasLocalComments =
     data.reviews.some((review) => review.commentsClearedAt === null) ||
     comments.some((c) => c.github === null);
@@ -327,24 +356,33 @@ export function StreamCodeTab({
                     </Button>
                   </>
                 )}
-                {repliesToPost.length > 0 && (
+                {step?.kind === "post" && (
                   <Button
                     size="compact"
                     variant="solid"
                     loading={syncGithub.isPending}
-                    disabled={syncGithub.isPending || code.isPlaceholderData}
+                    disabled={
+                      syncGithub.isPending || code.isPlaceholderData || step.unavailable !== null
+                    }
+                    {...(step.unavailable === null ? {} : { title: step.unavailable })}
                     onClick={() => {
-                      syncGithub.mutate(
-                        {
-                          type: "sync_review_comments_to_github",
-                          streamId,
-                          commentIds: [],
-                        },
-                        {},
-                      );
+                      syncGithub.mutate(step.action, {});
                     }}
                   >
-                    {syncGithub.isPending ? "Posting…" : postLabel(repliesToPost)}
+                    {syncGithub.isPending ? "Posting…" : step.name}
+                  </Button>
+                )}
+                {step?.kind === "update" && (
+                  <Button
+                    size="compact"
+                    variant="solid"
+                    disabled={code.isPlaceholderData || step.unavailable !== null}
+                    {...(step.unavailable === null ? {} : { title: step.unavailable })}
+                    onClick={() => {
+                      setUpdatingPr(true);
+                    }}
+                  >
+                    Update PR
                   </Button>
                 )}
                 {hasLocalComments && (
@@ -422,6 +460,14 @@ export function StreamCodeTab({
             />
             {staging.isError && <ErrorNotice error={apiErrorOf(staging.error)} />}
             {syncGithub.isError && <ErrorNotice error={apiErrorOf(syncGithub.error)} />}
+            {updatingPr && (
+              <UpdatePullRequestDialog
+                detail={detail}
+                onClose={() => {
+                  setUpdatingPr(false);
+                }}
+              />
+            )}
             {committing !== null && (
               <CommitDialog
                 detail={detail}
