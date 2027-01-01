@@ -218,6 +218,59 @@ fn updating_commits_what_is_here_and_pushes_it_to_the_pull_request() {
     );
 }
 
+#[test]
+fn updating_the_pull_request_refuses_before_committing_on_a_different_branch() {
+    let h = harness();
+    let fixture = h.register_clone("widgets-wrong-branch");
+    let stream = h.create("Update wrong branch", Some(fixture.repository), None);
+    let _pr = h.open_pr(stream, "Update wrong branch").unwrap();
+    let environment = h.environment(stream);
+    let worktree = Path::new(&environment.path);
+    let remote_before = git_output(worktree, &["ls-remote", "origin", &environment.branch]);
+
+    for switch in [
+        &["checkout", "-q", "-b", "other-branch"][..],
+        &["checkout", "-q", "--detach"][..],
+    ] {
+        git(worktree, switch);
+        std::fs::write(worktree.join("stray.ts"), "do not commit\n").unwrap();
+        let head = git_output(worktree, &["rev-parse", "HEAD"]);
+        let error = h
+            .dispatch(Action::UpdatePullRequest {
+                stream_id: stream,
+                title: "Should fail".to_owned(),
+                body: String::new(),
+                reply_comment_ids: Vec::new(),
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "The worktree is on a different branch. Restore the stream's branch first."
+        );
+        assert_eq!(git_output(worktree, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git_output(worktree, &["status", "--porcelain"]),
+            "?? stray.ts"
+        );
+        assert_eq!(
+            git_output(worktree, &["ls-remote", "origin", &environment.branch]),
+            remote_before
+        );
+        std::fs::remove_file(worktree.join("stray.ts")).unwrap();
+    }
+    assert!(
+        !h.detail(stream)
+            .events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ChangesCommitted { .. }))
+    );
+    assert_eq!(
+        last_log(&h),
+        ("update_pull_request".to_owned(), ActionStatus::Failed)
+    );
+}
+
 const AVATAR: &str = "https://avatars.githubusercontent.com/u/4500952?s=64&v=4";
 
 #[test]

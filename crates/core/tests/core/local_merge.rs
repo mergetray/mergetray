@@ -475,3 +475,67 @@ fn only_a_person_can_commit_and_merge() {
         "?? idea.txt"
     );
 }
+
+#[test]
+fn merging_locally_refuses_when_worktree_is_on_a_different_branch_or_detached() {
+    let l = local("Add idea");
+    let stream_branch = git_output(&l.worktree, &["branch", "--show-current"]);
+    let _committed = l.commit_in_worktree("idea.txt", "draft\n");
+    let main_head = git_output(&l.main, &["rev-parse", "HEAD"]);
+
+    // Switch the stream's worktree to another branch with uncommitted work.
+    git(&l.worktree, &["checkout", "-q", "-b", "other-branch"]);
+    std::fs::write(l.worktree.join("extra.txt"), "wrong branch\n").unwrap();
+    let other_head = git_output(&l.worktree, &["rev-parse", "HEAD"]);
+
+    let commit_and_merge_error = commit_and_merge(&l, &["extra.txt"])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        commit_and_merge_error,
+        "The worktree is on a different branch. Restore the stream's branch first."
+    );
+    assert_eq!(
+        git_output(&l.worktree, &["rev-parse", "HEAD"]),
+        other_head,
+        "must not commit onto the other branch"
+    );
+    assert_eq!(
+        git_output(&l.worktree, &["status", "--porcelain"]),
+        "?? extra.txt"
+    );
+    assert_eq!(git_output(&l.main, &["rev-parse", "HEAD"]), main_head);
+
+    std::fs::remove_file(l.worktree.join("extra.txt")).unwrap();
+    assert_eq!(
+        l.refused(),
+        "The worktree is on a different branch. Restore the stream's branch first."
+    );
+
+    // Detached HEAD is refused the same way.
+    git(&l.worktree, &["checkout", "-q", "--detach"]);
+    assert_eq!(
+        l.refused(),
+        "The worktree is on a different branch. Restore the stream's branch first."
+    );
+
+    let events = l.h.detail(l.stream).events;
+    assert!(
+        !events.iter().any(|event| matches!(
+            event.payload,
+            EventPayload::ChangesCommitted { .. } | EventPayload::MergedLocally { .. }
+        )),
+        "refused merges must record neither a commit nor a merge"
+    );
+    assert_eq!(
+        l.h.log("commit_and_merge_into_base")
+            .last()
+            .map(|record| record.status),
+        Some(ActionStatus::Failed)
+    );
+
+    // Restoring the stream's branch lets the merge proceed.
+    git(&l.worktree, &["checkout", "-q", &stream_branch]);
+    let _merged = l.merge().unwrap();
+    assert!(l.main.join("idea.txt").exists());
+}

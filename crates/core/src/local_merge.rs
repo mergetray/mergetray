@@ -220,32 +220,34 @@ impl Core {
             ));
         }
         let into = repository.default_branch.as_str();
-        let _preparing = self.begin_preparing(stream_id)?;
-        let environment = self
-            .code_checkout(stream_id)?
-            .ok_or_else(|| CoreError::invalid("This stream has no worktree to merge."))?;
-        if environment.kind != EnvironmentKind::Worktree {
-            return Err(CoreError::invalid(
-                "This stream works in the main checkout, so there's no separate branch to merge.",
-            ));
-        }
-        let _claim = self.claim_environment(&environment, None)?;
+        let checkout = self.claim_branch_checkout(
+            stream_id,
+            "This stream has no worktree to merge.",
+            |environment| {
+                if environment.kind != EnvironmentKind::Worktree {
+                    return Err(CoreError::invalid(
+                        "This stream works in the main checkout, so there's no separate branch to merge.",
+                    ));
+                }
+                Ok(())
+            },
+        )?;
         // Streams working in the main checkout: no agent may change it while
         // the merge moves its branch.
         let _main_claims = self.claim_main_checkout(&repository)?;
-        let git = self.git()?;
-        let worktree = Path::new(&environment.path);
+        let git = &checkout.git;
+        let worktree = checkout.path();
         let main = Path::new(&repository.clone_path);
-        let branch = environment.branch.as_str();
+        let branch = checkout.environment.branch.as_str();
 
         let committed = match commit {
             Some(commit) => {
-                Some(self.commit_before_merging(&git, (worktree, main), into, commit)?)
+                Some(self.commit_before_merging(git, (worktree, main), into, commit)?)
             }
             None => None,
         };
         let title = commit.map_or("", |commit| commit.title.trim());
-        let merged = merge_committed(&git, (worktree, main), (into, branch)).and_then(|()| {
+        let merged = merge_committed(git, (worktree, main), (into, branch)).and_then(|()| {
             let fast_forward = git.is_ancestor(main, into, branch)?;
             git.merge_branch(main, branch)?;
             let sha = git.resolve_commit(main, "HEAD")?.ok_or_else(|| {
