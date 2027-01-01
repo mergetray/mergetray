@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, useState } from "react";
+import { act, Profiler, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -759,5 +759,423 @@ it("reads Today from the current day, not the day Overview opened", async () => 
     }
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("links hovered rows and Happening now items without re-rendering Home or forcing layout reflows", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const streams: StreamSummary[] = [];
+  for (let i = 0; i < 30; i++) {
+    const category = i < 10 ? "needs_you" : i < 20 ? "working" : "waiting";
+    const summary = makePullSummary(`open-${String(i)}`, repoId, {
+      title: `Open stream ${String(i)}`,
+      nextAction: category === "needs_you" ? "Review agent output" : "Checks running",
+      author: "you",
+      unread: i % 2 === 0,
+    });
+    summary.status.group = category;
+    summary.readiness.category = category;
+    streams.push(summary);
+  }
+  for (let i = 0; i < 60; i++) {
+    const done = archivedStream(`done-${String(i)}`, `Done ${String(i)}`, Date.now() - i * 60_000);
+    done.stream.attention = "done";
+    done.status.group = null;
+    streams.push(done);
+  }
+
+  let overviewResizeObservers = 0;
+  class CountingResizeObserver {
+    observe(target: Element) {
+      if (target.classList.contains("overview")) overviewResizeObservers += 1;
+    }
+    unobserve() {
+      return undefined;
+    }
+    disconnect() {
+      return undefined;
+    }
+  }
+  vi.stubGlobal("ResizeObserver", CountingResizeObserver);
+
+  let scrollWidthReads = 0;
+  const origScrollWidth = Object.getOwnPropertyDescriptor(Element.prototype, "scrollWidth");
+  Object.defineProperty(Element.prototype, "scrollWidth", {
+    configurable: true,
+    get() {
+      scrollWidthReads += 1;
+      return 120;
+    },
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const attentionGroups = buildAttentionGroups(streams);
+
+  let commits = 0;
+  function Harness() {
+    const [mode, setMode] = useState<Mode>("inbox");
+    const [state, setState] = useState<OverviewState>(DEFAULT_OVERVIEW);
+    return (
+      <QueryClientProvider client={client}>
+        <Profiler
+          id="Home"
+          onRender={() => {
+            commits += 1;
+          }}
+        >
+          <Home
+            attentionGroups={attentionGroups}
+            mode={mode}
+            onModeChange={setMode}
+            state={state}
+            onStateChange={setState}
+            repositories={repositories}
+            streams={streams}
+            onSelectStream={() => undefined}
+            onOpenSource={() => undefined}
+            onNewStream={() => undefined}
+            sidebarOpen
+            onRegisterRepository={() => undefined}
+          />
+        </Profiler>
+      </QueryClientProvider>
+    );
+  }
+
+  try {
+    act(() => {
+      root.render(<Harness />);
+    });
+    await settle(0);
+
+    const rows = [
+      ...host.querySelectorAll<HTMLTableRowElement>("tbody tr:not(.overview-subsection)"),
+    ];
+    expect(rows.length).toBe(30);
+
+    commits = 0;
+    scrollWidthReads = 0;
+    overviewResizeObservers = 0;
+
+    const firstRow = rows[0];
+    const secondRow = rows[1];
+    if (!firstRow || !secondRow) throw new Error("Expected at least two rows");
+
+    act(() => {
+      firstRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(firstRow.classList.contains("overview-linked")).toBe(true);
+    expect(secondRow.classList.contains("overview-linked")).toBe(false);
+
+    act(() => {
+      firstRow.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+      secondRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(firstRow.classList.contains("overview-linked")).toBe(false);
+    expect(secondRow.classList.contains("overview-linked")).toBe(true);
+
+    act(() => {
+      secondRow.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    });
+    expect(secondRow.classList.contains("overview-linked")).toBe(false);
+
+    // Focusing an item in Happening now highlights its matching row in the table.
+    const graphButtons = [
+      ...host.querySelectorAll<HTMLButtonElement>('ul[aria-label="Streams on the graph"] button'),
+    ];
+    const firstGraphButton = graphButtons.find((button) =>
+      button.textContent.includes("Open stream 0"),
+    );
+    if (!firstGraphButton) throw new Error("Expected Open stream 0 button on graph");
+    act(() => {
+      firstGraphButton.focus();
+    });
+    expect(firstRow.classList.contains("overview-linked")).toBe(true);
+    act(() => {
+      firstGraphButton.blur();
+    });
+    expect(firstRow.classList.contains("overview-linked")).toBe(false);
+
+    // Sweep across 20 rows: zero Home renders, zero layout reads, zero ResizeObserver churn.
+    for (let i = 0; i < 20; i++) {
+      const row = rows[i];
+      if (!row) continue;
+      act(() => {
+        row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      act(() => {
+        row.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+      });
+    }
+
+    expect(commits).toBe(0);
+    expect(scrollWidthReads).toBe(0);
+    expect(overviewResizeObservers).toBe(0);
+  } finally {
+    if (origScrollWidth) Object.defineProperty(Element.prototype, "scrollWidth", origScrollWidth);
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
+});
+
+it("preserves the linked row highlight across a stream update while hovered", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  const initial = makePullSummary("linked-1", repoId, {
+    title: "Linked stream",
+    nextAction: "Review agent output",
+    author: "you",
+    unread: true,
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+
+  let setStreamsExternal: ((next: StreamSummary[]) => void) | null = null;
+  function Harness() {
+    const [mode, setMode] = useState<Mode>("inbox");
+    const [state, setState] = useState<OverviewState>(DEFAULT_OVERVIEW);
+    const [items, setItems] = useState<StreamSummary[]>([initial]);
+    setStreamsExternal = setItems;
+    return (
+      <QueryClientProvider client={client}>
+        <Home
+          attentionGroups={buildAttentionGroups(items)}
+          mode={mode}
+          onModeChange={setMode}
+          state={state}
+          onStateChange={setState}
+          repositories={repositories}
+          streams={items}
+          onSelectStream={() => undefined}
+          onOpenSource={() => undefined}
+          onNewStream={() => undefined}
+          sidebarOpen
+          onRegisterRepository={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+  }
+
+  try {
+    act(() => {
+      root.render(<Harness />);
+    });
+    await settle(0);
+
+    const row = host.querySelector<HTMLTableRowElement>("tbody tr:not(.overview-subsection)");
+    if (!row) throw new Error("Expected a stream row");
+    expect(row.classList.contains("overview-unread")).toBe(true);
+
+    act(() => {
+      row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(row.classList.contains("overview-linked")).toBe(true);
+
+    // Stream becomes read (React updates the row's className from overview-unread to overview-read).
+    const readUpdate = makePullSummary("linked-1", repoId, {
+      title: "Linked stream",
+      nextAction: "Review agent output",
+      author: "you",
+      unread: false,
+    });
+    act(() => {
+      setStreamsExternal?.([readUpdate]);
+    });
+    await settle(0);
+
+    const updatedRow = host.querySelector<HTMLTableRowElement>(
+      "tbody tr:not(.overview-subsection)",
+    );
+    expect(updatedRow?.classList.contains("overview-read")).toBe(true);
+    expect(updatedRow?.classList.contains("overview-linked")).toBe(true);
+
+    // Switching away from Inbox clears the linked state.
+    const prTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) =>
+      tab.textContent.includes("Has PR"),
+    );
+    if (!prTab) throw new Error("Expected Has PR tab");
+    act(() => {
+      prTab.click();
+    });
+    await settle(0);
+    const prRow = host.querySelector<HTMLTableRowElement>("tbody tr:not(.overview-subsection)");
+    expect(prRow?.classList.contains("overview-linked")).toBe(false);
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
+  }
+});
+
+it("remeasures the shared Next move width only when visible entries, folds, or width change", async () => {
+  const repositories = await mockBackend.listRepositories();
+  const repoId = repositories[0]?.repository.id;
+  if (!repoId) throw new Error("Expected a preview repository");
+
+  let tableClientWidth = 1000;
+  let observerCount = 0;
+  let triggerResize: ((width: number) => void) | null = null;
+  class TrackingResizeObserver {
+    private readonly cb: ResizeObserverCallback;
+    constructor(cb: ResizeObserverCallback) {
+      this.cb = cb;
+    }
+    observe(target: Element) {
+      if (target.classList.contains("overview")) {
+        observerCount += 1;
+        triggerResize = (width: number) => {
+          const rect = new DOMRect(0, 0, width, 600);
+          const entry: ResizeObserverEntry = {
+            target,
+            contentRect: rect,
+            borderBoxSize: [{ blockSize: 600, inlineSize: width }],
+            contentBoxSize: [{ blockSize: 600, inlineSize: width }],
+            devicePixelContentBoxSize: [{ blockSize: 600, inlineSize: width }],
+          };
+          this.cb([entry], this);
+        };
+      }
+    }
+    unobserve() {
+      return undefined;
+    }
+    disconnect() {
+      return undefined;
+    }
+  }
+  vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+
+  let scrollWidthReads = 0;
+  const origScrollWidth = Object.getOwnPropertyDescriptor(Element.prototype, "scrollWidth");
+  const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(Element.prototype, "scrollWidth", {
+    configurable: true,
+    get(this: Element) {
+      scrollWidthReads += 1;
+      return this.textContent.length * 10;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.classList.contains("overview-table") || this.classList.contains("overview")
+        ? tableClientWidth
+        : 0;
+    },
+  });
+
+  const needsYou = makePullSummary("ny-1", repoId, {
+    title: "Needs you",
+    nextAction: "Short move",
+    author: "you",
+  });
+  const waitingItem = stream("wait-1", { repository: repoId, category: "waiting" });
+  waitingItem.stream.title = "Waiting stream";
+  waitingItem.status.group = "waiting";
+  waitingItem.status.waitingOn = "checks";
+  waitingItem.readiness.nextAction = "A very long next move label for checks";
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+
+  let setStreamsExternal: ((next: StreamSummary[]) => void) | null = null;
+  function Harness() {
+    const [mode, setMode] = useState<Mode>("inbox");
+    const [state, setState] = useState<OverviewState>(DEFAULT_OVERVIEW);
+    const [items, setItems] = useState<StreamSummary[]>([needsYou, waitingItem]);
+    setStreamsExternal = setItems;
+    return (
+      <QueryClientProvider client={client}>
+        <Home
+          attentionGroups={buildAttentionGroups(items)}
+          mode={mode}
+          onModeChange={setMode}
+          state={state}
+          onStateChange={setState}
+          repositories={repositories}
+          streams={items}
+          onSelectStream={() => undefined}
+          onOpenSource={() => undefined}
+          onNewStream={() => undefined}
+          sidebarOpen
+          onRegisterRepository={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+  }
+
+  try {
+    act(() => {
+      root.render(<Harness />);
+    });
+    await settle(0);
+
+    const overview = host.querySelector<HTMLElement>(".main-content.overview");
+    if (!overview) throw new Error("Expected overview root");
+    expect(observerCount).toBe(1);
+    // "A very long next move label for checks" = 38 chars * 10 = 380 + 28 = 408, capped at 40% of 1000 = 400px.
+    expect(overview.style.getPropertyValue("--overview-next-width")).toBe("400px");
+
+    // Background refresh with identical Next move labels: zero reflow reads, zero new observers.
+    scrollWidthReads = 0;
+    const touchedNeedsYou = { ...needsYou, lastActivityAt: needsYou.lastActivityAt + 5000 };
+    act(() => {
+      setStreamsExternal?.([touchedNeedsYou, waitingItem]);
+    });
+    await settle(0);
+    expect(scrollWidthReads).toBe(0);
+    expect(observerCount).toBe(1);
+
+    // Folding the Waiting subsection hides the wide entry and shrinks the shared width.
+    const ciHeading = [
+      ...host.querySelectorAll<HTMLButtonElement>(".overview-subsection button"),
+    ].find((button) => button.textContent.includes("CI running"));
+    if (!ciHeading) throw new Error("Expected CI running subsection heading");
+    act(() => {
+      ciHeading.click();
+    });
+    await settle(0);
+    // "Short move" = 10 chars * 10 = 100 + 28 = 128px.
+    expect(overview.style.getPropertyValue("--overview-next-width")).toBe("128px");
+    expect(observerCount).toBe(1);
+
+    // Unfolding brings back the wider entry.
+    act(() => {
+      ciHeading.click();
+    });
+    await settle(0);
+    expect(overview.style.getPropertyValue("--overview-next-width")).toBe("400px");
+
+    // Resizing the container narrower updates the 40% cap via the persistent ResizeObserver.
+    tableClientWidth = 600;
+    act(() => {
+      triggerResize?.(600);
+    });
+    expect(overview.style.getPropertyValue("--overview-next-width")).toBe("240px");
+    expect(observerCount).toBe(1);
+  } finally {
+    if (origScrollWidth) Object.defineProperty(Element.prototype, "scrollWidth", origScrollWidth);
+    if (origClientWidth)
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth);
+    act(() => {
+      root.unmount();
+    });
+    host.remove();
   }
 });

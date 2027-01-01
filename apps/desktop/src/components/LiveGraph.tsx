@@ -76,16 +76,45 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
+/** Shared hover/focus highlight channel between Overview rows and Happening now. */
+export interface LinkedStream {
+  get: () => string | null;
+  set: (id: string | null) => void;
+  clear: (id: string) => void;
+  subscribe: (listener: (id: string | null) => void) => () => void;
+}
+
+export function createLinkedStream(): LinkedStream {
+  let current: string | null = null;
+  const listeners = new Set<(id: string | null) => void>();
+  const set = (id: string | null) => {
+    if (current === id) return;
+    current = id;
+    for (const listener of listeners) listener(id);
+  };
+  return {
+    get: () => current,
+    set,
+    clear: (id: string) => {
+      if (current === id) set(null);
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 interface LiveGraphProps {
   streams: readonly StreamSummary[];
   onSelectStream: (id: StreamId) => void;
-  /** A stream to mark, such as the Overview row under the pointer. */
-  highlightId: string | null;
-  /** The stream under the pointer here, or null. */
-  onHoverStream: (id: string | null) => void;
+  /** Shared hover link between the Overview list and Happening now. */
+  linked: LinkedStream;
 }
 
-export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream }: LiveGraphProps) {
+export function LiveGraph({ streams, onSelectStream, linked }: LiveGraphProps) {
   const [mode, setMode] = useState<LiveGraphMode>(storedMode);
   const graph = useMemo(() => layoutLiveGraph(streams), [streams]);
   const counts = useMemo(() => {
@@ -195,8 +224,7 @@ export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream 
           graph={graph}
           size={stageSize(counts)}
           detailed={mode === "full"}
-          highlightId={highlightId}
-          onHoverStream={onHoverStream}
+          linked={linked}
           onSelectStream={(id) => {
             if (mode === "full") setMode(storedMode());
             onSelectStream(id);
@@ -220,10 +248,10 @@ export function LiveGraph({ streams, onSelectStream, highlightId, onHoverStream 
               <button
                 type="button"
                 onFocus={() => {
-                  onHoverStream(node.id);
+                  linked.set(node.id);
                 }}
                 onBlur={() => {
-                  onHoverStream(null);
+                  linked.clear(node.id);
                 }}
                 onClick={() => {
                   onSelectStream(node.id);
@@ -242,8 +270,7 @@ function LiveCanvas({
   graph,
   size,
   detailed,
-  highlightId,
-  onHoverStream,
+  linked,
   onSelectStream,
   onExpand,
 }: {
@@ -251,8 +278,7 @@ function LiveCanvas({
   /** The band's height, by what it shows; the full view fills the window. */
   size: ReturnType<typeof stageSize>;
   detailed: boolean;
-  highlightId: string | null;
-  onHoverStream: (id: string | null) => void;
+  linked: LinkedStream;
   onSelectStream: (id: StreamId) => void;
   onExpand: () => void;
 }) {
@@ -320,8 +346,11 @@ function LiveCanvas({
     sceneRef.current?.setGraph(graph);
   }, [graph]);
   useEffect(() => {
-    sceneRef.current?.setHighlight(highlightId);
-  }, [highlightId]);
+    sceneRef.current?.setHighlight(linked.get());
+    return linked.subscribe((id) => {
+      sceneRef.current?.setHighlight(id);
+    });
+  }, [linked]);
   // The tip rides on the hovered stream each frame it's drawn, as it glides
   // between rings or the band resizes, without a React render per frame.
   useLayoutEffect(() => {
@@ -345,9 +374,21 @@ function LiveCanvas({
   useLayoutEffect(() => {
     sceneRef.current?.setHover(activeId);
   }, [activeId]);
+  const lastHoveredRef = useRef<string | null>(null);
   useEffect(() => {
-    onHoverStream(activeId);
-  }, [activeId, onHoverStream]);
+    const previous = lastHoveredRef.current;
+    lastHoveredRef.current = activeId;
+    if (activeId !== null) linked.set(activeId);
+    else if (previous !== null) linked.clear(previous);
+  }, [activeId, linked]);
+  useEffect(
+    () => () => {
+      const previous = lastHoveredRef.current;
+      lastHoveredRef.current = null;
+      if (previous !== null) linked.clear(previous);
+    },
+    [linked],
+  );
 
   const hover = (id: string | null) => {
     if (id !== hoveredId) setHoveredId(id);
