@@ -991,6 +991,37 @@ impl Core {
         }
     }
 
+    /// Claims a stream's healthy checkout and verifies that Git currently has
+    /// the stream's own branch checked out. `check` validates any
+    /// action-specific environment precondition before claiming and checking Git.
+    pub(crate) fn claim_branch_checkout(
+        &self,
+        stream_id: StreamId,
+        missing_message: &str,
+        check: impl FnOnce(&Environment) -> Result<(), CoreError>,
+    ) -> Result<ClaimedBranchCheckout<'_>, CoreError> {
+        let preparing = self.begin_preparing(stream_id)?;
+        let environment = self
+            .code_checkout(stream_id)?
+            .ok_or_else(|| CoreError::invalid(missing_message))?;
+        check(&environment)?;
+        let claim = self.claim_environment(&environment, None)?;
+        let git = self.git()?;
+        if git.current_branch(Path::new(&environment.path))?.as_deref()
+            != Some(environment.branch.as_str())
+        {
+            return Err(CoreError::invalid(
+                "The worktree is on a different branch. Restore the stream's branch first.",
+            ));
+        }
+        Ok(ClaimedBranchCheckout {
+            _preparing: preparing,
+            _claim: claim,
+            environment,
+            git,
+        })
+    }
+
     pub(crate) fn local_commit_exists(&self, environment: &Environment) -> Result<bool, CoreError> {
         let base = environment
             .base_ref
@@ -1950,6 +1981,20 @@ impl Core {
     }
 }
 
+/// A claimed, healthy stream checkout verified to be on its own branch.
+pub(crate) struct ClaimedBranchCheckout<'a> {
+    _preparing: crate::workspace::PreparingGuard<'a>,
+    _claim: crate::sessions::EnvironmentClaim<'a>,
+    pub(crate) environment: Environment,
+    pub(crate) git: crate::tools::git::Git,
+}
+
+impl ClaimedBranchCheckout<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        Path::new(&self.environment.path)
+    }
+}
+
 /// A local Git commit produced by `commit_remaining`, waiting to be recorded
 /// inside the parent action's `Core::commit` transaction.
 pub(crate) struct CommittedChanges {
@@ -1969,7 +2014,7 @@ impl Core {
         let mut changed =
             reader.paths(&["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])?;
         changed.extend(reader.paths(&["ls-files", "--others", "--exclude-standard", "-z"])?);
-        Ok(changed.into_iter().collect())
+        Ok(changed)
     }
 
     /// Commits every uncommitted file, untracked ones included, for an action
@@ -1982,22 +2027,20 @@ impl Core {
         title: &str,
         body: &str,
     ) -> Result<Option<CommittedChanges>, CoreError> {
-        let reader = Reader {
-            git: self.git()?,
-            worktree: Path::new(&environment.path),
-        };
-        let mut changed =
-            reader.paths(&["diff", "--no-renames", "--name-only", "-z", "HEAD", "--"])?;
-        changed.extend(reader.paths(&["ls-files", "--others", "--exclude-standard", "-z"])?);
+        let path = Path::new(&environment.path);
+        let changed = self.uncommitted_paths(path)?;
         if changed.is_empty() {
             return Ok(None);
         }
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(CoreError::invalid("Give the commit a message."));
+        }
         let paths: Vec<String> = changed.into_iter().collect();
-        let (sha, files) =
-            self.commit_paths_in(Path::new(&environment.path), &paths, title, body)?;
+        let (sha, files) = self.commit_paths_in(path, &paths, title, body)?;
         Ok(Some(CommittedChanges {
             sha,
-            title: title.trim().to_owned(),
+            title: title.to_owned(),
             files,
         }))
     }

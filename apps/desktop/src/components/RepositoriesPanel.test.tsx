@@ -20,6 +20,7 @@ const REPO: Repository = {
   mergeMethod: null,
   previewUnavailable: "",
   agentConfigTrusted: null,
+  postAgentReviewsToGithub: false,
 };
 
 beforeEach(() => {
@@ -57,9 +58,9 @@ function press(element: Element) {
   });
 }
 
-async function mountPanel() {
+async function mountPanel(repository: Repository = REPO) {
   vi.spyOn(backend, "listRepositories").mockResolvedValue([
-    { repository: REPO, health: "ok", codexConfigTrusted: false, servers: [] },
+    { repository, health: "ok", codexConfigTrusted: false, servers: [] },
   ]);
   vi.spyOn(backend, "listStreams").mockResolvedValue([]);
   vi.spyOn(backend, "listWorkflows").mockResolvedValue([]);
@@ -129,5 +130,58 @@ it("opens the detail view when the rest of the row is clicked", async () => {
   await flush();
 
   expect(inDetailView()).toBe(true);
+  cleanup();
+});
+
+it("toggles posting local agent reviews to GitHub from repository settings", async () => {
+  const dispatch = vi.spyOn(backend, "dispatch").mockResolvedValue({
+    type: "repository_post_agent_reviews_to_github_saved",
+    repository: { ...REPO, postAgentReviewsToGithub: true },
+  });
+  const { host, cleanup } = await mountPanel();
+
+  const cell = host.querySelector(".repository-table tbody tr td:nth-child(5)");
+  if (!(cell instanceof HTMLElement)) throw new Error("Expected the default branch cell");
+  act(() => {
+    cell.click();
+  });
+  await flush();
+
+  const findSwitch = () =>
+    [...host.querySelectorAll<HTMLButtonElement>('button[role="switch"]')].find((button) => {
+      const labelledBy = button.getAttribute("aria-labelledby");
+      const label = labelledBy ? document.getElementById(labelledBy) : null;
+      return label?.textContent.trim() === "Post local agent reviews to GitHub";
+    });
+
+  const toggle = findSwitch();
+  if (!toggle) throw new Error("Expected the GitHub review posting switch");
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+  act(() => {
+    toggle.click();
+  });
+  await flush();
+
+  expect(dispatch).toHaveBeenCalledWith({
+    type: "set_repository_post_agent_reviews_to_github",
+    repositoryId: "repo-1",
+    enabled: true,
+  });
+  cleanup();
+});
+
+it("hides GitHub review posting for local-only repositories", async () => {
+  const { host, cleanup } = await mountPanel({ ...REPO, repo: null });
+
+  const cell = host.querySelector(".repository-table tbody tr td:nth-child(5)");
+  if (!(cell instanceof HTMLElement)) throw new Error("Expected the default branch cell");
+  act(() => {
+    cell.click();
+  });
+  await flush();
+
+  expect(inDetailView()).toBe(true);
+  expect(host.textContent).not.toContain("Post local agent reviews to GitHub");
   cleanup();
 });

@@ -430,7 +430,6 @@ impl Core {
             "This stream has no repository to open a pull request in.",
         )?;
         let repo = repository.github_repo()?;
-        let _preparing = self.begin_preparing(stream_id)?;
         let existing = {
             let conn = self.lock()?;
             store::for_stream(&conn, stream_id)?
@@ -443,18 +442,15 @@ impl Core {
                 existing.snapshot.number
             )));
         }
-        let environment = self.code_checkout(stream_id)?.ok_or_else(|| {
-            CoreError::invalid("This stream has no worktree branch to open a pull request from.")
-        })?;
-        let _claim = self.claim_environment(&environment, None)?;
-        let path = std::path::Path::new(&environment.path);
-        let git = self.git()?;
-        if git.current_branch(path)?.as_deref() != Some(environment.branch.as_str()) {
-            return Err(CoreError::invalid(
-                "The worktree is on a different branch. Restore the stream's branch first.",
-            ));
-        }
-        let has_commits = self.local_commit_exists(&environment)?;
+        let checkout = self.claim_branch_checkout(
+            stream_id,
+            "This stream has no worktree branch to open a pull request from.",
+            |_environment| Ok(()),
+        )?;
+        let environment = &checkout.environment;
+        let path = checkout.path();
+        let git = &checkout.git;
+        let has_commits = self.local_commit_exists(environment)?;
         for found in self
             .deps
             .github
@@ -468,11 +464,11 @@ impl Core {
             }
         }
         let committed = if commit_remaining {
-            self.commit_remaining(&environment, title, "")?
+            self.commit_remaining(environment, title, "")?
         } else {
             None
         };
-        if !has_commits && !self.local_commit_exists(&environment)? {
+        if !has_commits && !self.local_commit_exists(environment)? {
             return Err(CoreError::invalid(
                 "Commit something first: a pull request needs a commit.",
             ));
@@ -923,41 +919,52 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
     ) -> Result<ActionOutcome, CoreError> {
-        self.push_pull_request_then(id, stream_id, |_tx| Ok(()))
+        let pull = self.open_pull_request(stream_id)?;
+        let checkout = self.claim_pull_request_checkout(stream_id, &pull)?;
+        self.push_claimed_pull_request(id, stream_id, pull, &checkout, |_tx| Ok(()))
     }
 
-    fn push_pull_request_then(
+    fn claim_pull_request_checkout(
+        &self,
+        stream_id: StreamId,
+        pull: &PullRequest,
+    ) -> Result<crate::stream_code::ClaimedBranchCheckout<'_>, CoreError> {
+        let number = pull.snapshot.number;
+        let head_branch = pull.snapshot.head_branch.as_str();
+        self.claim_branch_checkout(
+            stream_id,
+            "This stream has no worktree to push from.",
+            |environment| {
+                if environment.branch != head_branch {
+                    return Err(CoreError::invalid(format!(
+                        "The worktree is on {}, but #{number} is from {head_branch}.",
+                        environment.branch
+                    )));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn push_claimed_pull_request(
         &self,
         id: ActionId,
         stream_id: StreamId,
+        pull: PullRequest,
+        checkout: &crate::stream_code::ClaimedBranchCheckout<'_>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), CoreError>,
     ) -> Result<ActionOutcome, CoreError> {
-        let pull = self.open_pull_request(stream_id)?;
         let number = pull.snapshot.number;
-        let environment = self
-            .code_checkout(stream_id)?
-            .ok_or_else(|| CoreError::invalid("This stream has no worktree to push from."))?;
-        if environment.branch != pull.snapshot.head_branch {
-            return Err(CoreError::invalid(format!(
-                "The worktree is on {}, but #{number} is from {}.",
-                environment.branch, pull.snapshot.head_branch
-            )));
-        }
-        let _claim = self.claim_environment(&environment, None)?;
-        let path = std::path::Path::new(&environment.path);
-        let git = self.git()?;
-        if git.current_branch(path)?.as_deref() != Some(environment.branch.as_str()) {
-            return Err(CoreError::invalid(
-                "The worktree is on a different branch. Restore the stream's branch first.",
-            ));
-        }
-        let head = git.resolve_commit(path, "HEAD")?;
+        let path = checkout.path();
+        let head = checkout.git.resolve_commit(path, "HEAD")?;
         if head.as_deref() == Some(pull.snapshot.head_sha.as_str()) {
             return Err(CoreError::invalid(format!(
                 "Nothing to push: #{number} already has your latest commit."
             )));
         }
-        git.push(path, &environment.branch, false)?;
+        checkout
+            .git
+            .push(path, &checkout.environment.branch, false)?;
         if let Some(pushed) = head {
             self.remember_push(
                 stream_id,
@@ -1080,29 +1087,9 @@ impl Core {
         reply_comment_ids: &[ReviewCommentId],
     ) -> Result<ActionOutcome, CoreError> {
         let pull = self.open_pull_request(stream_id)?;
-        let dirty = self
-            .local_change_facts(stream_id)?
-            .is_some_and(|code| code.dirty);
-        let committed = if dirty {
-            if title.trim().is_empty() {
-                return Err(CoreError::invalid("Give the commit a message."));
-            }
-            let _preparing = self.begin_preparing(stream_id)?;
-            let environment = self
-                .code_checkout(stream_id)?
-                .ok_or_else(|| CoreError::invalid("This stream has no worktree to push from."))?;
-            if environment.branch != pull.snapshot.head_branch {
-                return Err(CoreError::invalid(format!(
-                    "The worktree is on {}, but #{} is from {}.",
-                    environment.branch, pull.snapshot.number, pull.snapshot.head_branch
-                )));
-            }
-            let _claim = self.claim_environment(&environment, None)?;
-            self.commit_remaining(&environment, title, body)?
-        } else {
-            None
-        };
-        let pushed = self.push_pull_request_then(id, stream_id, |tx| {
+        let checkout = self.claim_pull_request_checkout(stream_id, &pull)?;
+        let committed = self.commit_remaining(&checkout.environment, title, body)?;
+        let pushed = self.push_claimed_pull_request(id, stream_id, pull, &checkout, |tx| {
             if let Some(committed) = &committed {
                 let _stream = self.record_commit(
                     tx,
@@ -1117,6 +1104,7 @@ impl Core {
             self.review_stream_answers(tx, id, stream_id)?;
             crate::workflows::attached::leave_update_step(tx, id, stream_id, self.now())
         })?;
+        drop(checkout);
         let (posted, replies_error) =
             match self.post_confirmed_replies(stream_id, reply_comment_ids) {
                 Ok(posted) => (posted, None),
@@ -3530,13 +3518,25 @@ mod tests {
         let stream_retry = StreamId::parse("00000000-0000-7000-8000-000000000002").unwrap();
         let stream_still_open = StreamId::parse("00000000-0000-7000-8000-000000000003").unwrap();
         let stream_cleared = StreamId::parse("00000000-0000-7000-8000-000000000004").unwrap();
+        let stream_repo_disabled = StreamId::parse("00000000-0000-7000-8000-000000000005").unwrap();
+        let repo_enabled = "00000000-0000-7000-9000-000000000001";
+        let repo_disabled = "00000000-0000-7000-9000-000000000002";
         {
             let conn = core.lock().unwrap();
-            for (i, (sid, marker)) in [
-                (stream_unposted, None),
-                (stream_retry, Some(closed_comment_id)),
-                (stream_still_open, Some(open_comment_id)),
-                (stream_cleared, None),
+            let _r = conn
+                .execute(
+                    "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at, post_agent_reviews_to_github)
+                     VALUES (?1, 'acme', 'widgets', '/tmp/widgets', 'main', 1, 1),
+                            (?2, 'acme', 'private', '/tmp/private', 'main', 2, 0)",
+                    params![repo_enabled, repo_disabled],
+                )
+                .unwrap();
+            for (i, (sid, marker, repo_id)) in [
+                (stream_unposted, None, repo_enabled),
+                (stream_retry, Some(closed_comment_id), repo_enabled),
+                (stream_still_open, Some(open_comment_id), repo_enabled),
+                (stream_cleared, None, repo_enabled),
+                (stream_repo_disabled, None, repo_disabled),
             ]
             .into_iter()
             .enumerate()
@@ -3549,9 +3549,9 @@ mod tests {
                     heavy_open_pr_snapshot_json(idx, "head-2", "passing", "mergeable", marker);
                 let _r = conn
                     .execute(
-                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
-                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
-                        params![sid, format!("S{idx}"), i64::from(idx)],
+                        "INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, '', 'user', 'active', ?4, ?4)",
+                        params![sid, repo_id, format!("S{idx}"), i64::from(idx)],
                     )
                     .unwrap();
                 let _r = conn
@@ -3597,6 +3597,14 @@ mod tests {
                     [stream_cleared],
                 )
                 .unwrap();
+            // Stream 5: unposted completed review, but repository has posting turned off -> skip!
+            let _r = conn
+                .execute(
+                    "INSERT INTO code_reviews (id, stream_id, session_id, head, snapshot, status, created_at, finished_at, completion_reported, kind)
+                     VALUES ('00000000-0000-7000-a005-000000000001', ?1, '00000000-0000-7000-b000-000000000005', 'head-2', 'tree-2', 'completed', 10, 20, 1, 'review')",
+                    [stream_repo_disabled],
+                )
+                .unwrap();
         }
 
         let conn = core.lock().unwrap();
@@ -3616,8 +3624,16 @@ mod tests {
         let (_dir, core) = open_memory_core();
         let legacy_stream = StreamId::parse("00000000-0000-7000-8000-000000000011").unwrap();
         let normal_stream = StreamId::parse("00000000-0000-7000-8000-000000000012").unwrap();
+        let repo_id = "00000000-0000-7000-9000-000000000010";
         {
             let conn = core.lock().unwrap();
+            let _r = conn
+                .execute(
+                    "INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch, created_at, post_agent_reviews_to_github)
+                     VALUES (?1, 'acme', 'widgets', '/tmp/widgets', 'main', 1, 1)",
+                    [repo_id],
+                )
+                .unwrap();
             for (idx, (sid, snap)) in [
                 (
                     legacy_stream,
@@ -3638,9 +3654,9 @@ mod tests {
                 let rev_id = format!("00000000-0000-7000-a000-{n:012}");
                 let _r = conn
                     .execute(
-                        "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)
-                         VALUES (?1, ?2, '', 'user', 'active', ?3, ?3)",
-                        params![sid, format!("S{n}"), i64::from(n)],
+                        "INSERT INTO streams (id, repository_id, title, intent, origin, attention, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, '', 'user', 'active', ?4, ?4)",
+                        params![sid, repo_id, format!("S{n}"), i64::from(n)],
                     )
                     .unwrap();
                 let _r = conn

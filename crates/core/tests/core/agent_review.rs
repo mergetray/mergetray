@@ -12,6 +12,7 @@ struct Fixture {
     h: Harness,
     _clone: CloneFixture,
     database: PathBuf,
+    repository: RepositoryId,
     stream: StreamId,
     number: u32,
     session: SessionId,
@@ -22,7 +23,8 @@ fn fixture(name: &str) -> Fixture {
     let database = h.worktrees.path().join("agent-review.sqlite");
     tasks::reopen(&mut h, &database);
     let fixture = h.register_clone(name);
-    let stream = h.create("Gift cards", Some(fixture.repository), None);
+    let repository = fixture.repository;
+    let stream = h.create("Gift cards", Some(repository), None);
     let number = h.open_pr(stream, "Gift cards").unwrap().snapshot.number;
     let path = PathBuf::from(h.environment(stream).path);
     let head = git_output(&path, &["rev-parse", "HEAD"]);
@@ -36,6 +38,7 @@ fn fixture(name: &str) -> Fixture {
         h,
         _clone: fixture,
         database,
+        repository,
         stream,
         number,
         session: SessionId::generate(),
@@ -43,6 +46,28 @@ fn fixture(name: &str) -> Fixture {
 }
 
 impl Fixture {
+    fn repository(&self) -> mergetray_core::domain::Repository {
+        self.h
+            .core
+            .list_repositories()
+            .unwrap()
+            .into_iter()
+            .find(|view| view.repository.id == self.repository)
+            .unwrap()
+            .repository
+    }
+
+    fn set_github_review_posting(&self, enabled: bool) -> Result<ActionOutcome, CoreError> {
+        self.h
+            .dispatch(Action::SetRepositoryPostAgentReviewsToGithub {
+                repository_id: self.repository,
+                enabled,
+            })
+    }
+
+    fn enable_github_review_posting(&self) {
+        let _saved = self.set_github_review_posting(true).unwrap();
+    }
     /// Records a completed review of `head` by the agent, as its session would
     /// have, with `findings` as (path, line, severity, body, status).
     fn review(&self, head: &str, findings: &[(&str, u32, &str, &str, &str)]) -> CodeReviewId {
@@ -118,6 +143,7 @@ impl Fixture {
 #[test]
 fn a_review_with_blocking_comments_requests_changes_inline() {
     let f = fixture("agent-review-changes");
+    f.enable_github_review_posting();
     f.h.github
         .update_pull_request(f.number, |pr| pr.viewer_is_author = false);
     let head = f.head();
@@ -198,6 +224,7 @@ fn a_review_with_blocking_comments_requests_changes_inline() {
 #[test]
 fn a_re_review_after_a_push_resolves_fixed_threads_and_approves() {
     let f = fixture("agent-review-again");
+    f.enable_github_review_posting();
     f.h.github
         .update_pull_request(f.number, |pr| pr.viewer_is_author = false);
     let first = f.head();
@@ -251,6 +278,7 @@ fn a_re_review_after_a_push_resolves_fixed_threads_and_approves() {
 fn your_own_pull_request_gets_a_comment_review_and_sync_posts_it() {
     use mergetray_core::readiness::RuleId;
     let f = fixture("agent-review-sync");
+    f.enable_github_review_posting();
     let rule = |f: &Fixture| f.h.detail(f.stream).summary.readiness;
     assert_eq!(rule(&f).rule, RuleId::PrAgentReviewNeeded);
     let head = f.head();
@@ -298,6 +326,7 @@ fn your_own_pull_request_gets_a_comment_review_and_sync_posts_it() {
 #[test]
 fn resolving_one_finding_keeps_same_text_at_another_line_open() {
     let f = fixture("audit-thread-identity");
+    f.enable_github_review_posting();
     let head = f.head();
     let _first = f.review(
         &head,
@@ -413,6 +442,7 @@ fn git_invocation_count(log: &Path) -> usize {
 #[test]
 fn unpushed_local_review_does_not_recheck_git_tree_every_sync_tick() {
     let mut f = fixture("agent-review-unpushed");
+    f.enable_github_review_posting();
     let log = reopen_with_git_counter(&mut f);
     let path = PathBuf::from(f.h.environment(f.stream).path);
 
@@ -463,6 +493,7 @@ fn unpushed_local_review_does_not_recheck_git_tree_every_sync_tick() {
 #[test]
 fn new_local_review_on_same_head_is_checked_after_earlier_mismatch() {
     let f = fixture("agent-review-new-review-same-head");
+    f.enable_github_review_posting();
     let head1 = f.head();
     let path = PathBuf::from(f.h.environment(f.stream).path);
 
@@ -528,7 +559,14 @@ fn shipped_workflows_lead_with_re_review_only_once_the_head_moves() {
 
         let _review = f.review(&f.head(), &[]);
         let _report = f.h.core.sync_pull_requests();
-        assert_eq!(f.posted().len(), 1, "{name}");
+        assert!(
+            f.posted().is_empty(),
+            "{name}: default must not post to GitHub"
+        );
+        assert!(
+            f.h.github.reviews.lock().unwrap().is_empty(),
+            "{name}: default must not submit a GitHub review"
+        );
         assert!(re_review().is_none(), "{name}: the review covers the head");
 
         // Resolving conflicts pushes a merge commit the review hasn't seen.
@@ -610,7 +648,386 @@ fn an_automatic_re_review_waits_until_the_head_moves() {
     f.h.github
         .update_pull_request(f.number, |pr| pr.head_sha = "pushed".to_owned());
     let _report = f.h.core.sync_pull_requests();
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
     wait_until("the automatic re-review starts", || {
+        let _pass = f.h.core.run_workflows();
+        steps() == 1
+    });
+}
+
+#[test]
+fn local_agent_reviews_do_not_post_to_github_by_default_and_satisfy_pr_readiness() {
+    use mergetray_core::readiness::RuleId;
+
+    let f = fixture("agent-review-default-off");
+    let repo = f.repository();
+    assert!(
+        !repo.post_agent_reviews_to_github,
+        "repositories must default to not posting local agent reviews to GitHub"
+    );
+
+    let rule = |f: &Fixture| f.h.detail(f.stream).summary.readiness;
+    assert_eq!(rule(&f).rule, RuleId::PrAgentReviewNeeded);
+
+    let head = f.head();
+    let _review = f.review(&head, &[]);
+
+    let report = f.h.core.sync_pull_requests();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let due_report = f.h.core.sync_due();
+    assert!(due_report.errors.is_empty(), "{due_report:?}");
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+    assert!(f.posted().is_empty());
+
+    // Direct posting is also refused while disabled for the repository.
+    let err = f.post().unwrap_err();
+    assert!(
+        err.to_string().contains("turned off"),
+        "expected disabled message, got {err}"
+    );
+    let entry = f.h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(
+        (entry.kind.as_str(), entry.status),
+        ("post_agent_review", ActionStatus::Failed)
+    );
+
+    // Local review still satisfies PR readiness without posting to GitHub.
+    let readiness = rule(&f);
+    assert_eq!(
+        (readiness.rule, readiness.next_action.as_str()),
+        (RuleId::PrReviewNotRequested, "Request review on #1")
+    );
+
+    // When checks pass and the PR is mergeable, local approval counts.
+    f.h.github.update_pull_request(f.number, |pr| {
+        pr.checks.state = ChecksState::Passing;
+        pr.merge_state = "clean".to_owned();
+        pr.review_decision = None;
+    });
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    let readiness = rule(&f);
+    assert_eq!(
+        (readiness.rule, readiness.next_action.as_str()),
+        (
+            RuleId::PrReadyToMerge,
+            "#1 · agent approved, checks passing"
+        )
+    );
+
+    // A push past the locally-reviewed head asks for a re-review, still without posting.
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha = "pushed".to_owned());
+    let _report = f.h.core.sync_pull_requests();
+    let readiness = rule(&f);
+    assert_eq!(
+        (readiness.rule, readiness.next_action.as_str()),
+        (RuleId::PrAgentReReviewNeeded, "Re-review #1 with the agent")
+    );
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dirty_local_review_committed_and_pushed_satisfies_pr_readiness_without_posting() {
+    use mergetray_core::readiness::RuleId;
+
+    let f = fixture("agent-review-dirty-pushed");
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+    let head1 = f.head();
+
+    // Review uncommitted work (review.head = head1, review.snapshot = dirty tree).
+    std::fs::write(path.join("notes.txt"), "ready to ship\n").unwrap();
+    git(&path, &["add", "notes.txt"]);
+    let _review = f.review(&head1, &[]);
+
+    // Commit and push those exact reviewed changes as head2.
+    git(&path, &["commit", "-m", "Add notes"]);
+    let head2 = git_output(&path, &["rev-parse", "HEAD"]);
+    assert_ne!(head1, head2);
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head2));
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+
+    let readiness = f.h.detail(f.stream).summary.readiness;
+    assert_eq!(
+        readiness.rule,
+        RuleId::PrReviewNotRequested,
+        "committed & pushed reviewed tree should satisfy agent review without asking for re-review"
+    );
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+
+    // Reverting to head1 (whose tree differs from the reviewed snapshot) does not count as reviewed.
+    git(&path, &["reset", "--hard", &head1]);
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head1));
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    let readiness = f.h.detail(f.stream).summary.readiness;
+    assert_eq!(
+        readiness.rule,
+        RuleId::PrAgentReReviewNeeded,
+        "dirty review whose snapshot differs from head1 must not count as covering head1"
+    );
+}
+
+#[test]
+fn enabling_and_disabling_repository_github_review_posting_controls_sync_and_logs_actions() {
+    let f = fixture("agent-review-toggle");
+
+    // Non-human actor cannot change the repository setting.
+    let refused = f.h.core.dispatch(
+        Actor::Sync,
+        Action::SetRepositoryPostAgentReviewsToGithub {
+            repository_id: f.repository,
+            enabled: true,
+        },
+    );
+    assert!(refused.is_err());
+
+    // Unknown repository fails and logs a failed action.
+    let missing = f.h.dispatch(Action::SetRepositoryPostAgentReviewsToGithub {
+        repository_id: RepositoryId::generate(),
+        enabled: true,
+    });
+    assert!(missing.is_err());
+    let failed_entry = f.h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(
+        (failed_entry.kind.as_str(), failed_entry.status),
+        (
+            "set_repository_post_agent_reviews_to_github",
+            ActionStatus::Failed
+        )
+    );
+
+    let head = f.head();
+    let _first = f.review(
+        &head,
+        &[(
+            "src/cards.ts",
+            4,
+            "blocking",
+            "Check the balance first.",
+            "open",
+        )],
+    );
+    let _report = f.h.core.sync_pull_requests();
+    assert!(f.h.github.reviews.lock().unwrap().is_empty());
+
+    // Turning it on persists the flag, logs the action, and lets sync post the review.
+    let outcome = f.set_github_review_posting(true).unwrap();
+    match outcome {
+        ActionOutcome::RepositoryPostAgentReviewsToGithubSaved { repository } => {
+            assert!(repository.post_agent_reviews_to_github);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let entry = f.h.core.action_log(1).unwrap().remove(0);
+    assert_eq!(
+        (entry.kind.as_str(), entry.status),
+        (
+            "set_repository_post_agent_reviews_to_github",
+            ActionStatus::Succeeded
+        )
+    );
+
+    let report = f.h.core.sync_pull_requests();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(f.h.github.reviews.lock().unwrap().len(), 1);
+
+    // Turning it back off prevents subsequent re-reviews from posting or auto-resolving threads.
+    let _disabled = f.set_github_review_posting(false).unwrap();
+    assert!(!f.repository().post_agent_reviews_to_github);
+
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+    git(&path, &["commit", "--allow-empty", "-m", "Fix finding"]);
+    let head2 = git_output(&path, &["rev-parse", "HEAD"]);
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head2));
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    f.resolve_locally("Check the balance first.");
+    f.h.clock.advance_millis(1_000);
+    let _second = f.review(&head2, &[]);
+
+    let report = f.h.core.sync_pull_requests();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        f.h.github.reviews.lock().unwrap().len(),
+        1,
+        "disabling the repo setting must stop posting later re-reviews"
+    );
+    let snapshot = f.h.detail(f.stream).pull_request.unwrap().snapshot;
+    assert_eq!(
+        snapshot.unresolved_threads, 1,
+        "disabling the repo setting must stop background sync from resolving threads"
+    );
+}
+
+#[test]
+fn disabling_github_review_posting_does_not_trap_closed_agent_threads_in_rereview_needed() {
+    use mergetray_core::readiness::RuleId;
+
+    let f = fixture("agent-review-disabled-closed-thread");
+    let _enabled = f.set_github_review_posting(true).unwrap();
+    let head = f.head();
+    let _first = f.review(
+        &head,
+        &[(
+            "src/cards.ts",
+            4,
+            "blocking",
+            "Check the balance first.",
+            "open",
+        )],
+    );
+    let report = f.h.core.sync_pull_requests();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        f.h.detail(f.stream)
+            .pull_request
+            .unwrap()
+            .snapshot
+            .unresolved_threads,
+        1
+    );
+
+    let _disabled = f.set_github_review_posting(false).unwrap();
+    f.resolve_locally("Check the balance first.");
+
+    let readiness = f.h.detail(f.stream).summary.readiness;
+    assert!(
+        !readiness
+            .explanation
+            .candidates
+            .iter()
+            .any(|candidate| candidate.rule == RuleId::PrAgentReReviewNeeded),
+        "closed agent thread must not ask to re-review for GitHub resolution while posting is off: {readiness:?}"
+    );
+
+    // For a pure marker-matched thread (without a linked github_thread_id), disabling
+    // posting must also keep the unresolved GitHub thread visible instead of hiding it.
+    let conn = rusqlite::Connection::open(&f.database).unwrap();
+    let _cleared = conn
+        .execute(
+            "UPDATE review_comments SET github_thread_id = NULL, github_resolved = NULL WHERE stream_id = ?1",
+            rusqlite::params![f.stream],
+        )
+        .unwrap();
+    let readiness = f.h.detail(f.stream).summary.readiness;
+    assert_eq!(
+        readiness.rule,
+        RuleId::PrReviewCommentsOpen,
+        "unresolved GitHub thread should stay visible as PrReviewCommentsOpen when posting is off: {readiness:?}"
+    );
+
+    let _reenabled = f.set_github_review_posting(true).unwrap();
+    let readiness = f.h.detail(f.stream).summary.readiness;
+    assert_eq!(
+        (readiness.rule, readiness.next_action.as_str()),
+        (
+            RuleId::PrAgentReReviewNeeded,
+            "Re-review #1 to resolve 1 fixed comment on GitHub"
+        )
+    );
+}
+
+#[test]
+fn automatic_re_review_respects_probed_head_trees_for_dirty_local_review() {
+    use mergetray_core::readiness::RuleId;
+    use mergetray_core::workflows::NodeBody;
+
+    let f = fixture("re-review-automatic-dirty-probed");
+    let mut definition =
+        f.h.core
+            .attached_workflows()
+            .unwrap()
+            .into_iter()
+            .find(|workflow| workflow.definition.name == "Manual")
+            .unwrap()
+            .definition;
+    for rule in &mut definition.attached.as_mut().unwrap().state_actions {
+        if rule.state == RuleId::PrAgentReReviewNeeded {
+            rule.automatic = true;
+            if let NodeBody::AgentTask { instructions, .. } = &mut rule.node.body {
+                "reply reviewed".clone_into(instructions);
+            }
+        }
+    }
+    let workflow_id = definition.id;
+    f.h.edit_current(definition);
+    let revision = f.h.core.workflow(workflow_id).unwrap().workflow.revision;
+    let _approved =
+        f.h.dispatch(Action::ApproveWorkflow {
+            workflow_id,
+            revision,
+        })
+        .unwrap();
+
+    let path = PathBuf::from(f.h.environment(f.stream).path);
+    let head1 = f.head();
+
+    // Dirty local review at head1, then commit those exact changes as head2 and push.
+    std::fs::write(path.join("notes.txt"), "ready to ship\n").unwrap();
+    git(&path, &["add", "notes.txt"]);
+    let _review = f.review(&head1, &[]);
+    git(&path, &["commit", "-m", "Add notes"]);
+    let head2 = git_output(&path, &["rev-parse", "HEAD"]);
+    assert_ne!(head1, head2);
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head2));
+    let pull_request_id = f.h.detail(f.stream).pull_request.unwrap().id;
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    // Populate cached git observation for head2.
+    assert_eq!(
+        f.h.detail(f.stream).summary.readiness.rule,
+        RuleId::PrReviewNotRequested
+    );
+
+    let _attached =
+        f.h.dispatch(Action::AttachWorkflow {
+            stream_id: f.stream,
+            workflow_id,
+        })
+        .unwrap();
+    let steps = || {
+        let run = f.h.detail(f.stream).attached_workflow.run.unwrap();
+        run.steps
+            .iter()
+            .filter(|step| step.node_id == "pr-agent-re-review")
+            .count()
+    };
+    for _ in 0..3 {
+        let _pass = f.h.core.run_workflows();
+    }
+    assert_eq!(
+        steps(),
+        0,
+        "committed & pushed reviewed tree should not start a redundant automatic re-review"
+    );
+
+    // Reverting to head1 (whose tree differs from the reviewed dirty snapshot) should trigger re-review.
+    git(&path, &["reset", "--hard", &head1]);
+    f.h.github
+        .update_pull_request(f.number, |pr| pr.head_sha.clone_from(&head1));
+    let _refreshed =
+        f.h.dispatch(Action::RefreshPullRequest { pull_request_id })
+            .unwrap();
+    // Refresh cached git observation for head1.
+    assert_eq!(
+        f.h.detail(f.stream).summary.readiness.rule,
+        RuleId::PrAgentReReviewNeeded
+    );
+    wait_until("automatic re-review starts for mismatched head1", || {
         let _pass = f.h.core.run_workflows();
         steps() == 1
     });

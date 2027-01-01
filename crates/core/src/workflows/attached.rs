@@ -1993,6 +1993,7 @@ struct AdvanceObserved<'a> {
     check_wait: Option<&'a str>,
     /// The last push to the stream's pull request, while it's remembered.
     push: Option<&'a crate::pulls::PushedHead>,
+    observation: Option<&'a crate::stream_code::CachedGitObservation>,
 }
 
 fn apply_advance_destination(
@@ -2007,6 +2008,7 @@ fn apply_advance_destination(
         tracking,
         check_wait,
         push,
+        observation,
     } = observed;
     let session = run.running_step().and_then(|step| step.session_id);
     let mut stopped = None;
@@ -2048,7 +2050,7 @@ fn apply_advance_destination(
         Destination::Stay => {
             if run.state() == StreamRunState::NeedsYou && run.visit == observed_visit {
                 if let Some((rule_id, fingerprint)) =
-                    next_automatic_state_action(tx, run, now, push)?
+                    next_automatic_state_action(tx, run, now, push, observation)?
                 {
                     run.claim_state_action(rule_id, fingerprint, now);
                     let _rows = tx.execute(
@@ -2733,6 +2735,7 @@ impl Core {
         pushes: &std::collections::HashMap<StreamId, crate::pulls::PushedHead>,
         errors: &mut Vec<String>,
     ) -> Result<Vec<(StreamRunId, RunAction)>, CoreError> {
+        let observations = self.cached_git_observations();
         let conn = self.lock()?;
         let mut probes = all_active_probes(&conn)?;
         if probes.is_empty() {
@@ -2802,7 +2805,13 @@ impl Core {
         let contexts = if context_streams.is_empty() {
             std::collections::HashMap::new()
         } else {
-            crate::queries::StreamRuleContext::load_batch(&conn, &context_streams, now, pushes)?
+            crate::queries::StreamRuleContext::load_batch(
+                &conn,
+                &context_streams,
+                now,
+                pushes,
+                &observations,
+            )?
         };
         let mut pending = Vec::new();
         for (probe, pull_state) in &mut probes {
@@ -2843,8 +2852,16 @@ impl Core {
                 return Ok(false);
             }
             let push = self.recorded_push(run.stream_id)?;
+            let observation = self.cached_git_observation(run.stream_id);
             let conn = self.lock()?;
-            return Ok(next_automatic_state_action(&conn, &run, now, push.as_ref())?.is_some());
+            return Ok(next_automatic_state_action(
+                &conn,
+                &run,
+                now,
+                push.as_ref(),
+                observation.as_ref(),
+            )?
+            .is_some());
         }
         if run.state() != StreamRunState::Ready {
             return Ok(false);
@@ -2892,6 +2909,7 @@ impl Core {
         let tracking = self.run_tracking(&observed)?;
         let now = self.now();
         let push = self.recorded_push(observed.stream_id)?;
+        let observation = self.cached_git_observation(observed.stream_id);
         let (pull, check_wait) = if observed.state() == StreamRunState::Ready
             && observed.destination(tracking, now)? == Destination::Stay
             && let Some(node) = observed.active_node()?
@@ -2913,6 +2931,7 @@ impl Core {
                     tracking,
                     check_wait,
                     push: push.as_ref(),
+                    observation: observation.as_ref(),
                 },
                 now,
             )?;
@@ -3744,6 +3763,7 @@ fn next_automatic_state_action(
     run: &StreamRun,
     now: Timestamp,
     push: Option<&crate::pulls::PushedHead>,
+    observation: Option<&crate::stream_code::CachedGitObservation>,
 ) -> Result<Option<(String, String)>, CoreError> {
     if !run.is_active() || run.state() != StreamRunState::NeedsYou || run.held() {
         return Ok(None);
@@ -3772,7 +3792,8 @@ fn next_automatic_state_action(
     if waiting_reason_busy_or_limited(conn, run.stream_id)? {
         return Ok(None);
     }
-    let context = crate::queries::StreamRuleContext::load(conn, run.stream_id, now, push)?;
+    let context =
+        crate::queries::StreamRuleContext::load(conn, run.stream_id, now, push, observation)?;
     for rule in &attached.state_actions {
         if !rule.automatic {
             continue;

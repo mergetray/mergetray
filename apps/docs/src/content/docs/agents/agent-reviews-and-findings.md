@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-A local agent review records findings on the stream, and inline review threads from the stream’s GitHub pull request appear alongside them in **Code**. Open a finding or pull request thread to jump straight to its line in the diff, read the surrounding code, and decide whether it needs a fix. Local review comments stay in MergeTray; changes you or an agent make on GitHub pull request threads stay in MergeTray until **Update PR** posts them to GitHub. Requesting a reviewer on GitHub is a separate action.
+A local agent review records findings on the stream, and inline review threads from the stream’s GitHub pull request appear alongside them in **Code**. Open a finding or pull request thread to jump straight to its line in the diff, read the surrounding code, and decide whether it needs a fix. Local review comments stay in MergeTray by default; if you want completed local agent reviews and their open findings posted to GitHub pull requests, turn on **Post local agent reviews to GitHub** for that repository under **Settings → Repositories**. Changes you or an agent make on GitHub pull request threads stay in MergeTray until **Update PR** posts them to GitHub. Requesting a reviewer on GitHub is a separate action.
 
 ## Run a review and read the result
 

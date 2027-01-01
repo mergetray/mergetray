@@ -26,6 +26,7 @@ import { RepositoryAgentConfigDialog } from "./RepositoryAgentConfigDialog";
 import { RepositoryServers } from "./RepositoryServers";
 import { Select } from "./Select";
 import { Spinner } from "./Spinner";
+import { Switch } from "./Switch";
 import { TextArea } from "./TextArea";
 import { TextInput } from "./TextInput";
 
@@ -206,6 +207,7 @@ function RepositoryDetail({
 }) {
   const saveCommands = useDispatch();
   const saveFilters = useDispatch();
+  const savePostAgentReviews = useDispatch();
   const [editTrust, setEditTrust] = useState(false);
   const [launch, setLaunch] = useState(view.repository.launchCommand);
   const [checks, setChecks] = useState(view.repository.checksCommand);
@@ -317,6 +319,29 @@ function RepositoryDetail({
               setEditTrust(false);
             }}
           />
+        )}
+        {view.repository.repo !== null && (
+          <div className="flex flex-col gap-1">
+            <Switch
+              checked={view.repository.postAgentReviewsToGithub}
+              disabled={savePostAgentReviews.isPending}
+              label="Post local agent reviews to GitHub"
+              onChange={(enabled) => {
+                savePostAgentReviews.mutate({
+                  type: "set_repository_post_agent_reviews_to_github",
+                  repositoryId: view.repository.id,
+                  enabled,
+                });
+              }}
+            />
+            <p className="text-[var(--text-muted)]">
+              Posts completed local agent reviews and their open findings to pull requests from your
+              GitHub account.
+            </p>
+            {savePostAgentReviews.isError && (
+              <ErrorNotice error={apiErrorOf(savePostAgentReviews.error)} />
+            )}
+          </div>
         )}
       </SettingsGroup>
 

@@ -165,15 +165,22 @@ pub(crate) struct FixedHere {
 
 /// Counts each stream's open pull request threads for comments already closed
 /// here in batched queries instead of per-thread lookups.
+///
+/// When `posting_enabled` is `Some`, only streams in that set count agent
+/// review markers as resolvable by re-review (avoiding an extra SQL join when
+/// the caller already loaded streams and repositories). When `None`, the SQL
+/// query filters by `repositories.post_agent_reviews_to_github = 1`.
 pub(crate) fn fixed_here_by_stream(
     conn: &Connection,
     pull_requests: &std::collections::HashMap<StreamId, Vec<super::PullRequest>>,
     scope: Option<&[StreamId]>,
+    posting_enabled: Option<&std::collections::HashSet<StreamId>>,
 ) -> Result<std::collections::HashMap<StreamId, FixedHere>, CoreError> {
     let mut candidates = Vec::new();
     let mut marker_streams = std::collections::HashSet::new();
     let mut thread_streams = std::collections::HashSet::new();
     for (&stream_id, pulls) in pull_requests {
+        let can_rereview = posting_enabled.is_none_or(|enabled| enabled.contains(&stream_id));
         for pull in pulls
             .iter()
             .filter(|pull| pull.snapshot.state == PullRequestState::Open)
@@ -184,7 +191,7 @@ pub(crate) fn fixed_here_by_stream(
                 .iter()
                 .filter(|thread| !thread.resolved)
             {
-                let marker_id = marked_comment(&thread.body);
+                let marker_id = can_rereview.then(|| marked_comment(&thread.body)).flatten();
                 let thread_id = thread.id.as_deref();
                 if marker_id.is_none() && thread_id.is_none() {
                     continue;
@@ -202,7 +209,8 @@ pub(crate) fn fixed_here_by_stream(
     if candidates.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let closed_by_marker = load_closed_agent_markers(conn, &marker_streams, scope)?;
+    let closed_by_marker =
+        load_closed_agent_markers(conn, &marker_streams, scope, posting_enabled.is_none())?;
     let closed_by_thread = load_closed_github_threads(conn, &thread_streams, scope)?;
     let mut counts: std::collections::HashMap<StreamId, FixedHere> =
         std::collections::HashMap::new();
@@ -240,21 +248,39 @@ fn load_closed_agent_markers(
     conn: &Connection,
     streams: &std::collections::HashSet<StreamId>,
     scope: Option<&[StreamId]>,
+    filter_repo_setting: bool,
 ) -> Result<std::collections::HashSet<(StreamId, String)>, CoreError> {
     if streams.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
     let streams_json = stream_filter_json(streams, scope)?;
     let filter = if streams_json.is_some() {
-        "AND stream_id IN (SELECT value FROM json_each(?1))"
+        "AND c.stream_id IN (SELECT value FROM json_each(?1))"
     } else {
         ""
     };
-    // Covering scan over the `review_comments_closed_agent` partial index.
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT id, stream_id FROM review_comments
-         WHERE status != 'open' AND author_session_id IS NOT NULL {filter}"
-    ))?;
+    let sql = if filter_repo_setting {
+        format!(
+            "SELECT c.id, c.stream_id
+             FROM review_comments c
+             JOIN streams s ON s.id = c.stream_id
+             JOIN repositories repo ON repo.id = s.repository_id
+             WHERE c.status != 'open'
+               AND c.author_session_id IS NOT NULL
+               AND repo.post_agent_reviews_to_github = 1
+               {filter}"
+        )
+    } else {
+        // Covering scan over the `review_comments_closed_agent` partial index.
+        format!(
+            "SELECT c.id, c.stream_id
+             FROM review_comments c
+             WHERE c.status != 'open'
+               AND c.author_session_id IS NOT NULL
+               {filter}"
+        )
+    };
+    let mut statement = conn.prepare_cached(&sql)?;
     let mut closed = std::collections::HashSet::new();
     for row in statement.query_map(rusqlite::params_from_iter(&streams_json), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, StreamId>(1)?))
@@ -302,6 +328,15 @@ impl Core {
         id: ActionId,
         stream_id: StreamId,
     ) -> Result<ActionOutcome, CoreError> {
+        let (_stream, repository) = self.stream_and_repository(
+            stream_id,
+            "This stream has no repository, so it has no pull requests.",
+        )?;
+        if !repository.post_agent_reviews_to_github {
+            return Err(CoreError::invalid(
+                "Posting local agent reviews to GitHub is turned off for this repository.",
+            ));
+        }
         let mut pull = self.open_pull_request(stream_id)?;
         // Review what GitHub has now: its head, author and threads.
         pull.snapshot = self.fetch_snapshot(&pull.repo, pull.snapshot.number)?;
@@ -573,6 +608,8 @@ pub(super) fn due_agent_reviews(conn: &Connection) -> Result<Vec<DueAgentReview>
                 r.id,
                 r.snapshot
          FROM pull_requests pr
+         JOIN streams s ON s.id = pr.stream_id
+         JOIN repositories repo ON repo.id = s.repository_id
          JOIN code_reviews r ON r.id = (
              SELECT r2.id
              FROM code_reviews r2
@@ -584,6 +621,7 @@ pub(super) fn due_agent_reviews(conn: &Connection) -> Result<Vec<DueAgentReview>
              LIMIT 1
          )
          WHERE pr.state = 'open'
+           AND repo.post_agent_reviews_to_github = 1
          ORDER BY pr.created_at, pr.id",
     )?;
     let candidates: Vec<(

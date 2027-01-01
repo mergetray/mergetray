@@ -53,7 +53,7 @@ export type ActionOutcome = { "type": "review_history_changed", stream: Stream, 
 /**
  * Worktree folders deleted from MergeTray's folder.
  */
-worktreesRemoved: number, } | { "type": "repository_commands_saved", repository: Repository, } | { "type": "repository_agent_config_trust_saved", repository: Repository, } | { "type": "repository_excluded_files_saved", repository: Repository, } | { "type": "stream_created", stream: Stream, } | { "type": "oracle_stream_ready", stream: Stream, 
+worktreesRemoved: number, } | { "type": "repository_commands_saved", repository: Repository, } | { "type": "repository_agent_config_trust_saved", repository: Repository, } | { "type": "repository_post_agent_reviews_to_github_saved", repository: Repository, } | { "type": "repository_excluded_files_saved", repository: Repository, } | { "type": "stream_created", stream: Stream, } | { "type": "oracle_stream_ready", stream: Stream, 
 /**
  * False when the singleton Oracle stream already existed.
  */
