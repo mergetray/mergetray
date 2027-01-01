@@ -852,6 +852,7 @@ fn oracle_brief_allows_direct_gh_admin_and_delegates_repo_edits() {
         "start_stream_workflow",
         "Use start_session only for questions, investigations, or streams with no workflow.",
         "When a send_follow_up that edits files has finished, start the agent review (start_local_review).",
+        "call watch_events on its stream and end your turn",
     ] {
         assert!(
             oracle.brief.contains(expected),

@@ -64,9 +64,17 @@ Click the mic in his chat to start a hands-free conversation; a chime plays as t
 
 > Start our enabled “Release check” routine, wait for it to finish or reach a review gate, and summarize its findings here.
 
-Coordinating agents can launch approved routines and stream workflows, check run status and pending human review gates, retry failed or stopped steps, and cancel runs without bypassing human review decisions or **Full access** restrictions. They can also follow MergeTray's event feed (`list_events`) and wait for completed turns, failures, approval requests, workflow transitions, and PR changes (`wait_for_events`) without polling loops.
+Coordinating agents can launch approved routines and stream workflows, check run status and pending human review gates, retry failed or stopped steps, and cancel runs without bypassing human review decisions or **Full access** restrictions. They can also follow MergeTray's event feed (`list_events`).
 
-An agent can also end its turn and have MergeTray wake it once, with one message, when something happens in the sessions, streams, or workflow runs it names (`watch_events`). Until then its session says what it's waiting for, with **Cancel**, and its stream shows **Waiting**. Stopping or ending the session, or closing its stream, cancels the wait; a snooze holds the wakeup until it ends. After 10 wakeups in a row without a message from you, MergeTray stops and says so in the session. Waking an agent never answers an approval or question for you.
+An agent that hands out work doesn't sit and wait for it. It names the sessions, streams, or workflow runs it cares about (`watch_events`) and ends its turn, and MergeTray wakes it when something happens there, such as a finished turn, a failure, an approval request, a workflow that stops, or a merged pull request. Dingus works this way too.
+
+- **While it waits**, the session says what it's waiting for, such as “Waiting for 2 streams”, and the stream shows **Waiting for other work** under **Waiting**, unless something there needs you.
+- **When there's news**, the session shows **MergeTray woke this session** and the agent carries on. **Show details** lists what happened. Each wait wakes the agent once, so it waits again if work is left.
+- **To stop it waiting**, choose **Cancel** in the session. The work it was waiting for keeps going. Stopping or ending the session, or closing its stream, also cancels the wait.
+- **While the stream is snoozed**, the agent isn't woken until the snooze ends.
+- **After 10 wakeups in a row** without a message from you, MergeTray stops waking the agent and says so in the session. Send it a message to continue.
+
+Waking an agent never answers an approval or question for you. An agent running a workflow step can't wait this way, because the step finishes when its turn ends. It can wait up to 30 seconds at a time instead (`wait_for_events`).
 
 ## Keep the brief current
 

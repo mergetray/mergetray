@@ -929,6 +929,8 @@ struct ActiveRunProbe {
     #[serde(default)]
     state_action_fingerprints: BTreeMap<String, String>,
     state: StreamRunState,
+    #[serde(default)]
+    detail: Option<String>,
     held: bool,
     asked_about_close: bool,
     #[serde(default)]
@@ -955,6 +957,8 @@ struct ProbeAttached {
 #[serde(rename_all = "camelCase")]
 struct ProbeAttachedNode {
     stage: WorkflowStage,
+    #[serde(default)]
+    starts_stage: bool,
     #[serde(default)]
     while_changed: bool,
     #[serde(default)]
@@ -1010,15 +1014,19 @@ impl ActiveRunProbe {
             && self.steps.last().is_some_and(|step| step.automatic)
     }
 
-    /// Without a pull request, whether work since the last review could send
-    /// this run back to Build. A cheap stand-in for
-    /// [`StreamRun::may_need_rework`]; the full check runs outside the lock.
+    /// Whether code changes after a clean review could return this run to its
+    /// review check. A cheap stand-in for [`StreamRun::review_check_for_rework`];
+    /// the full graph and git checks run outside the lock.
     fn may_need_rework(&self) -> bool {
         self.state == StreamRunState::NeedsYou
+            && !self.held
+            && !self.asked_about_close
+            && self.detail.is_none()
             && self.active_state_action.is_none()
-            && self
-                .place()
-                .is_some_and(|place| place.stage == WorkflowStage::LocalReview)
+            && self.place().is_some_and(|place| {
+                (place.stage == WorkflowStage::LocalReview && !place.starts_stage)
+                    || (place.stage == WorkflowStage::PullRequest && place.while_changed)
+            })
     }
 
     fn needs_workflow_tracking(&self) -> bool {
@@ -1205,12 +1213,58 @@ fn probe_has_matching_state_action(
     Ok(false)
 }
 
+/// Streams calmly parked after a completed review, with no active session or
+/// workflow run, so the runner only probes git where rework can actually move
+/// the run.
+fn rework_eligible_streams(
+    conn: &Connection,
+    stream_ids: &[StreamId],
+) -> Result<HashSet<StreamId>, CoreError> {
+    if stream_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids_json = serde_json::to_string(stream_ids)?;
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT s.id
+         FROM streams s
+         WHERE s.id IN (SELECT value FROM json_each(?1))
+           AND s.kind != 'issue'
+           AND s.attention != 'done'
+           AND EXISTS (
+               SELECT 1 FROM environments e WHERE e.stream_id = s.id AND e.state != 'retired'
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions sess
+               WHERE sess.stream_id = s.id AND sess.ended_at IS NULL
+                 AND sess.state IN {SESSION_WORKING_STATES}
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM workflow_runs wr
+               WHERE wr.stream_id = s.id
+                 AND wr.status IN {WORKFLOW_EXECUTING_STATUSES}
+           )
+           AND (
+               SELECT cr.status FROM code_reviews cr
+               WHERE cr.stream_id = s.id
+                 AND cr.kind = 'review'
+                 AND cr.comments_cleared_at IS NULL
+               ORDER BY cr.created_at DESC, cr.rowid DESC
+               LIMIT 1
+           ) = 'completed'"
+    ))?;
+    Ok(statement
+        .query_map([ids_json], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
 /// Streams the runner pass found eligible for a closer look.
 struct ProbeStreams {
     /// Waiting runs whose automatic state actions may start.
     auto_eligible: HashSet<StreamId>,
     /// Waiting runs, with no pull request, whose stream was merged locally.
     merged_locally: HashSet<StreamId>,
+    /// Waiting runs, with no pull request, parked after a completed review.
+    rework_eligible: HashSet<StreamId>,
 }
 
 fn classify_probe_action(
@@ -1225,12 +1279,13 @@ fn classify_probe_action(
     if let Some(transition) = probe.pr_transition_action(pull_state) {
         return Some(transition);
     }
-    // Without a pull request, a local merge finishes the run and new work
-    // after a review sends it back to Build. Both need git, so they're
-    // checked outside the lock.
+    // Without a pull request, a local merge finishes the run and code changes
+    // after a clean review return it to its review check. Both need git, so
+    // they're checked outside the lock.
     if pull_state.is_none()
         && probe.state == StreamRunState::NeedsYou
-        && (streams.merged_locally.contains(&probe.stream_id) || probe.may_need_rework())
+        && (streams.merged_locally.contains(&probe.stream_id)
+            || streams.rework_eligible.contains(&probe.stream_id))
     {
         return Some(RunAction::CheckOutsideLock);
     }
@@ -1985,7 +2040,7 @@ fn apply_advance_destination(
             stopped = session;
         }
         Destination::Reopened => run.reopened()?,
-        Destination::ReturnToBuild => run.return_to_build(now),
+        Destination::ReturnToReview(node) => run.enter(&node),
         Destination::TimedOut(minutes) => {
             run.time_out(minutes, now);
             stopped = session;
@@ -2094,7 +2149,11 @@ impl Core {
                 !matches!(stage, WorkflowStage::PullRequest | WorkflowStage::Done)
             }) || waits_for_update)
         {
-            return self.workflow_tracking(run.stream_id);
+            let mut tracking = self.workflow_tracking(run.stream_id)?;
+            if tracking.detailed == Some(StreamWorkflowStage::Revise) {
+                tracking.reworked = self.reworked_since_review(run)?;
+            }
+            return Ok(tracking);
         }
         Ok(Tracking {
             stage: None,
@@ -2106,29 +2165,101 @@ impl Core {
         })
     }
 
-    /// Without a GitHub remote, whether the code changed after the run's last
-    /// agent review: new commits or edits, from any session or by hand. Only
-    /// looked at where it would move the run.
+    /// Whether code files changed after the run's last clean review: new
+    /// commits, merges, or edits from another session or by hand. Non-code and
+    /// repository-excluded files alone do not re-trigger the loop.
     fn reworked_since_review(&self, run: &StreamRun) -> Result<bool, CoreError> {
-        if !run.may_need_rework() {
+        if run.review_check_for_rework().is_none() {
             return Ok(false);
         }
-        let local = {
+        let now = self.now();
+        let (snapshot, excluded_files) = {
             let conn = self.lock()?;
             let stream = db::require_stream(&conn, run.stream_id)?;
-            match stream.repository_id {
-                Some(id) => db::load_repository(&conn, id)?.is_some_and(|repo| repo.repo.is_none()),
-                None => false,
+            if stream.kind == crate::domain::StreamKind::Issue {
+                return Ok(false);
             }
+            let snoozes = crate::snooze::load_tree(&conn, now, run.stream_id)?;
+            if crate::snooze::effective_attention(&stream, snoozes.get(&run.stream_id))
+                != Attention::Active
+            {
+                return Ok(false);
+            }
+            let busy: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE stream_id = ?1 AND ended_at IS NULL
+                        AND state IN {SESSION_WORKING_STATES})
+                     OR EXISTS(SELECT 1 FROM workflow_runs WHERE stream_id = ?1
+                        AND status IN {WORKFLOW_EXECUTING_STATUSES})"
+                ),
+                [run.stream_id],
+                |row| row.get(0),
+            )?;
+            if busy {
+                return Ok(false);
+            }
+            // Don't start an automatic review over work an interrupted or
+            // failed session left half-finished.
+            let latest_session_state: Option<SessionState> = conn
+                .query_row(
+                    "SELECT state FROM sessions WHERE stream_id = ?1 AND ended_at IS NULL
+                     ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    [run.stream_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if matches!(
+                latest_session_state,
+                Some(SessionState::Interrupted | SessionState::Failed)
+            ) {
+                return Ok(false);
+            }
+            let Some(review) = crate::stream_code::latest_review(&conn, run.stream_id)?
+                .filter(|review| review.status == ReviewStatus::Completed)
+            else {
+                return Ok(false);
+            };
+            let Some(snapshot) = review.snapshot else {
+                return Ok(false);
+            };
+            let excluded = match stream.repository_id {
+                Some(id) => {
+                    db::load_repository(&conn, id)?.map_or_default(|repo| repo.excluded_files)
+                }
+                None => Vec::new(),
+            };
+            (snapshot, excluded)
         };
-        if !local {
+        let Ok(probe) = self.local_change_probe(run.stream_id, false) else {
+            return Ok(false);
+        };
+        if probe.active_session {
             return Ok(false);
         }
-        Ok(self
-            .local_change_probe(run.stream_id, false)
-            .ok()
-            .and_then(|probe| probe.facts)
-            .is_some_and(|code| code.review == crate::readiness::LocalReviewState::Outdated))
+        let Some(code) = probe.facts else {
+            return Ok(false);
+        };
+        if code.review != crate::readiness::LocalReviewState::Outdated
+            || (!code.has_commits && !code.dirty)
+        {
+            return Ok(false);
+        }
+        let after_tree = if code.dirty {
+            probe.dirty_tree.as_deref()
+        } else {
+            probe.head_tree.as_deref()
+        };
+        if let (Some(environment), Some(after)) = (probe.environment.as_ref(), after_tree)
+            && let Ok(has_code) = self.has_code_changes_since_tree(
+                std::path::Path::new(&environment.path),
+                &snapshot,
+                after,
+                &excluded_files,
+            )
+        {
+            return Ok(has_code);
+        }
+        Ok(true)
     }
 
     pub(crate) fn approve_workflow(
@@ -2403,6 +2534,9 @@ impl Core {
         {
             tracking = self.workflow_tracking(observed.stream_id)?;
         }
+        // A person's explicit click shouldn't be refused because local edits
+        // haven't been returned to review by the runner yet.
+        tracking.reworked = false;
         let now = self.now();
         self.commit(id, |tx| {
             let mut run = load(tx, run_id)?;
@@ -2649,11 +2783,20 @@ impl Core {
                 .into_keys()
                 .collect()
         };
+        let rework_candidates: Vec<StreamId> = probes
+            .iter()
+            .filter(|(probe, pull_state)| {
+                probe.is_active() && pull_state.is_none() && probe.may_need_rework()
+            })
+            .map(|(probe, _)| probe.stream_id)
+            .collect();
+        let rework_eligible = rework_eligible_streams(&conn, &rework_candidates)?;
         let mut context_set: HashSet<StreamId> = rearm_streams.into_iter().collect();
         context_set.extend(auto_eligible.iter().copied());
         let streams = ProbeStreams {
             auto_eligible,
             merged_locally,
+            rework_eligible,
         };
         let context_streams: Vec<StreamId> = context_set.into_iter().collect();
         let contexts = if context_streams.is_empty() {

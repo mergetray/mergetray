@@ -11,6 +11,7 @@ use super::*;
 
 const PLAN_OR_BUILD: &str = "call start_building before your first edit";
 const KEEP_CONTEXT: &str = "Keep the context doc current with edit_context";
+const WATCH: &str = "call watch_events on it and end your turn";
 
 fn stage(h: &Harness, stream: StreamId) -> Option<StreamWorkflowStage> {
     h.detail(stream).stream_workflow.current
@@ -428,6 +429,7 @@ fn ordinary_sessions_decide_and_keep_the_context_current() {
     let (chat, _) = h.start_session(stream, "reply Hello").unwrap();
     assert!(chat.brief.contains(PLAN_OR_BUILD), "{}", chat.brief);
     assert!(chat.brief.contains(KEEP_CONTEXT), "{}", chat.brief);
+    assert!(chat.brief.contains(WATCH), "{}", chat.brief);
     let _idle = h.wait_for_state(chat.id, SessionState::Idle);
 
     let ActionOutcome::SessionStarted {
@@ -447,6 +449,7 @@ fn ordinary_sessions_decide_and_keep_the_context_current() {
         panic!("Plan starts a session");
     };
     assert!(!planner.brief.contains(PLAN_OR_BUILD), "{}", planner.brief);
+    assert!(planner.brief.contains(WATCH), "{}", planner.brief);
     let _idle = h.wait_for_state(planner.id, SessionState::Idle);
 
     let ActionOutcome::SessionStarted {
@@ -479,6 +482,8 @@ fn ordinary_sessions_decide_and_keep_the_context_current() {
     );
     assert!(!builder.brief.contains(PLAN_OR_BUILD), "{}", builder.brief);
     assert!(builder.brief.contains(KEEP_CONTEXT), "{}", builder.brief);
+    // A workflow step can't watch: ending its turn finishes the step.
+    assert!(!builder.brief.contains(WATCH), "{}", builder.brief);
     let _idle = h.wait_for_state(builder.id, SessionState::Idle);
 
     let _edited = h.follow_up(chat.id, "edit feature.txt").unwrap();
