@@ -1781,3 +1781,67 @@ fn terminals_taken_from_a_connection_free_their_channels() {
     }
     host.shutdown();
 }
+
+#[test]
+fn remote_host_queues_request_bursts_above_in_flight_limit() {
+    let h = harness();
+    let _stream = h.create("Burst target", None, None);
+    let mut host = start_host(&h.core);
+    let (mut ws, _, _) = pair_over_ws(
+        host.address(),
+        h.core.app_version(),
+        DeviceId::generate(),
+        "Laptop",
+        create_pairing_code(&h.core),
+    );
+
+    // Send a burst well above MAX_IN_FLIGHT_REQUESTS (8) without waiting between frames,
+    // mirroring a view transition + action refresh from the desktop interface.
+    let burst_count: u64 = 24;
+    for id in 1..=burst_count {
+        let request = if id % 2 == 0 {
+            Request::ListStreams
+        } else {
+            Request::DeviceIdentity
+        };
+        send_client(
+            &mut ws,
+            &ClientMessage::Request {
+                id,
+                request: Box::new(request),
+            },
+        );
+    }
+
+    let mut received = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while received.len() < usize::try_from(burst_count).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for burst replies"
+        );
+        match recv_server(&mut ws) {
+            ServerMessage::Response { id, response } => {
+                if id % 2 == 0 {
+                    assert!(
+                        matches!(*response, Response::Streams(ref streams) if streams.len() == 1),
+                        "expected 1 stream for request {id}, got {response:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(*response, Response::DeviceIdentity(_)),
+                        "expected DeviceIdentity for request {id}, got {response:?}"
+                    );
+                }
+                assert!(received.insert(id), "duplicate reply for request {id}");
+            }
+            ServerMessage::Error { id, error } => {
+                panic!("request {id} unexpectedly failed during burst: {error:?}");
+            }
+            ServerMessage::StateChanged | ServerMessage::StreamGitChanged { .. } => {}
+            other => panic!("unexpected frame during burst: {other:?}"),
+        }
+    }
+
+    host.shutdown();
+}

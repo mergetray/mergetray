@@ -1585,3 +1585,228 @@ it("counts a stream recorded with this Mac's own device as local, even before it
   expect(resolveStreamDevice(client, "fresh")).toBeUndefined();
   client.clear();
 });
+
+it("preserves last-known remote streams when a readable host fails transiently and clears them on disconnect", async () => {
+  const { mockBackend } = await import("./mock");
+  const template = (await mockBackend.listStreams())[0];
+  if (!template) throw new Error("expected mock stream");
+  const localSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-local",
+    deviceName: "MacBook",
+    stream: { ...template.stream, id: "s-local", title: "Local", deviceId: "dev-local" },
+  };
+  const studioSummary: StreamSummary = {
+    ...template,
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+    stream: { ...template.stream, id: "s-studio", title: "Studio", deviceId: "dev-studio" },
+  };
+  const studioUpdated: StreamSummary = {
+    ...studioSummary,
+    stream: { ...studioSummary.stream, id: "s-studio-2", title: "Studio 2" },
+  };
+
+  let studioState: RemoteHostConnectionStatus["state"] = {
+    state: "connected",
+    address: "100.64.0.2:47323",
+  };
+  let studioOutcome: "ok" | "fail" | "updated" = "ok";
+  remoteConnections.mockImplementation(() =>
+    Promise.resolve([makeRemoteConnection("dev-studio", "Studio", studioState, false)]),
+  );
+  listStreams.mockImplementation((deviceId) => {
+    if (deviceId === undefined) return Promise.resolve([localSummary]);
+    if (deviceId === "dev-studio") {
+      if (studioOutcome === "fail") {
+        return Promise.reject(new Error("Too many concurrent requests on this connection."));
+      }
+      return Promise.resolve([studioOutcome === "updated" ? studioUpdated : studioSummary]);
+    }
+    return Promise.resolve([]);
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let wovenIds: string[] = [];
+  mount(client, () => {
+    wovenIds = (useStreams().data ?? []).map((s) => s.stream.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(wovenIds).toEqual(["s-local", "s-studio"]);
+
+  // A transient fetch failure for a still-readable host must not clear its streams.
+  studioOutcome = "fail";
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.streams });
+    await delay(20);
+  });
+  expect(wovenIds).toEqual(["s-local", "s-studio"]);
+
+  // A subsequent successful fetch replaces the cached remote batch.
+  studioOutcome = "updated";
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.streams });
+    await delay(20);
+  });
+  expect(wovenIds).toEqual(["s-local", "s-studio-2"]);
+
+  // Disconnecting the host clears its cached remote streams.
+  studioState = { state: "disconnected" };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.streams });
+    await delay(20);
+  });
+  expect(wovenIds).toEqual(["s-local"]);
+  client.clear();
+});
+
+it("preserves last-known remote pull requests on transient failure and clears them on disconnect", async () => {
+  const { mockBackend } = await import("./mock");
+  const samplePr = (await mockBackend.listPullRequests())[0];
+  if (!samplePr) throw new Error("expected mock pull request");
+  const localPr: PullRequest = { ...samplePr, id: "pr-local", streamId: "s-local" };
+  const studioPr: PullRequest = { ...samplePr, id: "pr-studio", streamId: "s-studio" };
+
+  let studioState: RemoteHostConnectionStatus["state"] = {
+    state: "connected",
+    address: "100.64.0.2:47323",
+  };
+  let failStudio = false;
+  remoteConnections.mockImplementation(() =>
+    Promise.resolve([makeRemoteConnection("dev-studio", "Studio", studioState, false)]),
+  );
+  listPullRequests.mockImplementation((deviceId) => {
+    if (deviceId === undefined) return Promise.resolve([localPr]);
+    if (deviceId === "dev-studio") {
+      if (failStudio) {
+        return Promise.reject(new Error("Too many concurrent requests on this connection."));
+      }
+      return Promise.resolve([studioPr]);
+    }
+    return Promise.resolve([]);
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let prIds: string[] = [];
+  mount(client, () => {
+    prIds = (usePullRequests().data ?? []).map((pr) => pr.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(prIds).toEqual(["pr-local", "pr-studio"]);
+
+  failStudio = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.pullRequests });
+    await delay(20);
+  });
+  expect(prIds).toEqual(["pr-local", "pr-studio"]);
+
+  studioState = { state: "disconnected" };
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.pullRequests });
+    await delay(20);
+  });
+  expect(prIds).toEqual(["pr-local"]);
+  client.clear();
+});
+
+it("preserves cached remote streams and repositories when remoteConnections fails transiently", async () => {
+  const { mockBackend } = await import("./mock");
+  const template = (await mockBackend.listStreams())[0];
+  if (!template) throw new Error("expected mock stream");
+  const studioRepo = makeRepoView("repo-widgets", { owner: "acme", name: "widgets" });
+  const studioStream: StreamSummary = {
+    ...template,
+    deviceId: "dev-studio",
+    deviceName: "Studio",
+    stream: {
+      ...template.stream,
+      id: "s-studio",
+      repositoryId: "repo-widgets",
+      deviceId: "dev-studio",
+    },
+  };
+
+  let connectionsFail = false;
+  remoteConnections.mockImplementation(() =>
+    connectionsFail
+      ? Promise.reject(new Error("Temporary IPC error"))
+      : Promise.resolve([
+          makeRemoteConnection("dev-studio", "Studio", {
+            state: "connected",
+            address: "100.64.0.2:47323",
+          }),
+        ]),
+  );
+  listStreams.mockImplementation((deviceId) =>
+    Promise.resolve(deviceId === "dev-studio" ? [studioStream] : []),
+  );
+  listRepositories.mockImplementation((deviceId) =>
+    Promise.resolve(deviceId === "dev-studio" ? [studioRepo] : []),
+  );
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let wovenIds: string[] = [];
+  let repoIds: string[] = [];
+  mount(client, () => {
+    wovenIds = (useStreams().data ?? []).map((s) => s.stream.id);
+    repoIds = (useWovenRepositories().data ?? []).map((view) => view.repository.id);
+    return null;
+  });
+
+  await act(() => delay(20));
+  expect(wovenIds).toEqual(["s-studio"]);
+  expect(repoIds).toEqual(["repo-widgets"]);
+
+  connectionsFail = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: queryKeys.streams });
+    await client.invalidateQueries({ queryKey: queryKeys.wovenRepositories });
+    await delay(20);
+  });
+  expect(wovenIds).toEqual(["s-studio"]);
+  expect(repoIds).toEqual(["repo-widgets"]);
+  client.clear();
+});
+
+it("invalidates overlaid stream views ahead of secondary queries after an action", async () => {
+  dispatch.mockResolvedValueOnce({
+    type: "attention_set",
+    stream: { ...stream, attention: "done" },
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const order: string[] = [];
+  const watch = (label: string, queryKey: readonly unknown[]) => {
+    client.setQueryData(queryKey, "before");
+    return new QueryObserver(client, {
+      queryKey,
+      queryFn: () => {
+        order.push(label);
+        return Promise.resolve("after");
+      },
+      staleTime: Infinity,
+    }).subscribe(() => undefined);
+  };
+  const stops = [
+    watch("pullRequests", queryKeys.pullRequests),
+    watch("streams", queryKeys.streams),
+    watch("stream", queryKeys.stream("a")),
+  ];
+  try {
+    const mutation = new MutationObserver(client, dispatchOptions(client));
+    await mutation.mutate({
+      type: "set_attention",
+      streamId: "a",
+      change: { state: "done" },
+    });
+    expect(order.indexOf("streams")).toBeLessThan(order.indexOf("pullRequests"));
+    expect(order.indexOf("stream")).toBeLessThan(order.indexOf("pullRequests"));
+  } finally {
+    for (const stop of stops) stop();
+    client.clear();
+  }
+});

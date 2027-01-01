@@ -35,8 +35,10 @@ import type { DeviceId } from "../bindings/DeviceId";
 import type { DingusSkinId } from "../bindings/DingusSkinId";
 import { assistantNameOf } from "../lib/dingus/assistantName";
 import type { MetricsGrain } from "../bindings/MetricsGrain";
+import type { PullRequest } from "../bindings/PullRequest";
 import type { PullRequestId } from "../bindings/PullRequestId";
 import type { RemoteAccessState } from "../bindings/RemoteAccessState";
+import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
 import type { RemotePairTarget } from "../bindings/RemotePairTarget";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
@@ -106,6 +108,8 @@ interface DeviceRegistry {
   workflowRuns: Map<WorkflowRunId, DeviceId | undefined>;
   repositories: Map<RepositoryId, DeviceId | undefined>;
   remoteRepositoriesCache: Map<DeviceId, RepositoryView[]>;
+  remoteStreamsCache: Map<DeviceId, StreamSummary[]>;
+  remotePullRequestsCache: Map<DeviceId, PullRequest[]>;
   listeners: Set<() => void>;
   version: number;
 }
@@ -127,12 +131,28 @@ function registryOf(client: QueryClient): DeviceRegistry {
       workflowRuns: new Map(),
       repositories: new Map(),
       remoteRepositoriesCache: new Map(),
+      remoteStreamsCache: new Map(),
+      remotePullRequestsCache: new Map(),
       listeners: new Set(),
       version: 0,
     };
     deviceRegistries.set(client, registry);
   }
   return registry;
+}
+
+async function loadRemoteConnections(
+  client: QueryClient,
+): Promise<{ connections: RemoteHostConnectionStatus[]; failed: boolean }> {
+  try {
+    return { connections: await backend.remoteConnections(), failed: false };
+  } catch {
+    return {
+      connections:
+        client.getQueryData<RemoteHostConnectionStatus[]>(queryKeys.remoteConnections) ?? [],
+      failed: true,
+    };
+  }
 }
 
 function setMapEntry<K>(map: Map<K, DeviceId | undefined>, key: K, value: DeviceId | undefined) {
@@ -641,20 +661,21 @@ export function useWovenRepositories() {
   return useQuery({
     queryKey: queryKeys.wovenRepositories,
     queryFn: async () => {
-      const [local, connections] = await Promise.all([
+      const [local, { connections, failed: connectionsFailed }] = await Promise.all([
         backend.listRepositories(),
-        backend.remoteConnections().catch(() => []),
+        loadRemoteConnections(client),
       ]);
       const registry = registryOf(client);
       let changed = false;
       for (const view of local) {
         if (setMapEntry(registry.repositories, view.repository.id, undefined)) changed = true;
       }
-      const readableIds = new Set(
-        connections.filter(hasReadableStreams).map((conn) => conn.deviceId),
-      );
-      for (const cachedId of [...registry.remoteRepositoriesCache.keys()]) {
-        if (!readableIds.has(cachedId)) registry.remoteRepositoriesCache.delete(cachedId);
+      const readable = connections.filter(hasReadableStreams);
+      if (!connectionsFailed) {
+        const readableIds = new Set(readable.map((conn) => conn.deviceId));
+        for (const cachedId of [...registry.remoteRepositoriesCache.keys()]) {
+          if (!readableIds.has(cachedId)) registry.remoteRepositoriesCache.delete(cachedId);
+        }
       }
       const connected = connections.filter((conn) => conn.state.state === "connected");
       const fetched = await Promise.allSettled(
@@ -672,9 +693,10 @@ export function useWovenRepositories() {
         }
       }
       if (changed) notifyRegistry(registry);
-      const remoteBatches = connections
-        .filter(hasReadableStreams)
-        .map((conn) => registry.remoteRepositoriesCache.get(conn.deviceId) ?? []);
+      const remoteBatches =
+        connectionsFailed && readable.length === 0 && registry.remoteRepositoriesCache.size > 0
+          ? [...registry.remoteRepositoriesCache.values()]
+          : readable.map((conn) => registry.remoteRepositoriesCache.get(conn.deviceId) ?? []);
       return { local, remoteBatches };
     },
     select: ({ local, remoteBatches }) =>
@@ -855,13 +877,24 @@ export function useStreams() {
   return useQuery({
     queryKey: queryKeys.streams,
     queryFn: async () => {
-      const [local, connections] = await Promise.all([
+      const [local, { connections, failed: connectionsFailed }] = await Promise.all([
         backend.listStreams(),
-        backend.remoteConnections().catch(() => []),
+        loadRemoteConnections(client),
       ]);
       recordStreamSummaries(client, local, undefined);
+      const registry = registryOf(client);
       const readable = connections.filter(hasReadableStreams);
-      if (readable.length === 0) return local;
+      if (!connectionsFailed) {
+        const readableIds = new Set(readable.map((conn) => conn.deviceId));
+        for (const cachedId of [...registry.remoteStreamsCache.keys()]) {
+          if (!readableIds.has(cachedId)) registry.remoteStreamsCache.delete(cachedId);
+        }
+      }
+      if (readable.length === 0) {
+        return connectionsFailed && registry.remoteStreamsCache.size > 0
+          ? mergeStreams(local, [...registry.remoteStreamsCache.values()])
+          : local;
+      }
       const remoteResults = await Promise.allSettled(
         readable.map(async (conn) => ({
           deviceId: conn.deviceId,
@@ -869,10 +902,16 @@ export function useStreams() {
         })),
       );
       const remoteBatches: StreamSummary[][] = [];
-      for (const result of remoteResults) {
-        if (result.status !== "fulfilled") continue;
-        recordStreamSummaries(client, result.value.streams, result.value.deviceId);
-        remoteBatches.push(result.value.streams);
+      for (const [index, conn] of readable.entries()) {
+        const result = remoteResults[index];
+        if (result?.status === "fulfilled") {
+          registry.remoteStreamsCache.set(conn.deviceId, result.value.streams);
+          recordStreamSummaries(client, result.value.streams, conn.deviceId);
+          remoteBatches.push(result.value.streams);
+        } else {
+          const cached = registry.remoteStreamsCache.get(conn.deviceId);
+          if (cached !== undefined) remoteBatches.push(cached);
+        }
       }
       return mergeStreams(local, remoteBatches);
     },
@@ -886,9 +925,9 @@ export function usePullRequests() {
   return useQuery({
     queryKey: queryKeys.pullRequests,
     queryFn: async () => {
-      const [local, connections] = await Promise.all([
+      const [local, { connections, failed: connectionsFailed }] = await Promise.all([
         backend.listPullRequests(),
-        backend.remoteConnections().catch(() => []),
+        loadRemoteConnections(client),
       ]);
       const registry = registryOf(client);
       let changed = false;
@@ -896,9 +935,17 @@ export function usePullRequests() {
         if (setMapEntry(registry.pullRequests, pr.id, undefined)) changed = true;
       }
       const readable = connections.filter(hasReadableStreams);
+      if (!connectionsFailed) {
+        const readableIds = new Set(readable.map((conn) => conn.deviceId));
+        for (const cachedId of [...registry.remotePullRequestsCache.keys()]) {
+          if (!readableIds.has(cachedId)) registry.remotePullRequestsCache.delete(cachedId);
+        }
+      }
       if (readable.length === 0) {
         if (changed) notifyRegistry(registry);
-        return local;
+        return connectionsFailed && registry.remotePullRequestsCache.size > 0
+          ? mergePullRequests(local, [...registry.remotePullRequestsCache.values()])
+          : local;
       }
       const remoteResults = await Promise.allSettled(
         readable.map(async (conn) => ({
@@ -906,13 +953,19 @@ export function usePullRequests() {
           pulls: await backend.listPullRequests(conn.deviceId),
         })),
       );
-      const remoteBatches = [];
-      for (const result of remoteResults) {
-        if (result.status !== "fulfilled") continue;
-        for (const pr of result.value.pulls) {
-          if (setMapEntry(registry.pullRequests, pr.id, result.value.deviceId)) changed = true;
+      const remoteBatches: PullRequest[][] = [];
+      for (const [index, conn] of readable.entries()) {
+        const result = remoteResults[index];
+        if (result?.status === "fulfilled") {
+          registry.remotePullRequestsCache.set(conn.deviceId, result.value.pulls);
+          for (const pr of result.value.pulls) {
+            if (setMapEntry(registry.pullRequests, pr.id, conn.deviceId)) changed = true;
+          }
+          remoteBatches.push(result.value.pulls);
+        } else {
+          const cached = registry.remotePullRequestsCache.get(conn.deviceId);
+          if (cached !== undefined) remoteBatches.push(cached);
         }
-        remoteBatches.push(result.value.pulls);
       }
       if (changed) notifyRegistry(registry);
       return mergePullRequests(local, remoteBatches);
@@ -1820,10 +1873,13 @@ function shouldInvalidateAfterAction(queryKey: readonly unknown[], action: Actio
  * views refresh without holding the action.
  */
 function refreshAfterAction(client: QueryClient, action: Action) {
+  const overlaid = Promise.all(
+    overlaidViews.map((queryKey) => client.invalidateQueries({ queryKey })),
+  );
   void client.invalidateQueries({
     predicate: (query) => shouldInvalidateAfterAction(query.queryKey, action),
   });
-  return Promise.all(overlaidViews.map((queryKey) => client.invalidateQueries({ queryKey })));
+  return overlaid;
 }
 
 /**
