@@ -7,7 +7,7 @@
 //! pushing `StateChanged`, `StreamGitChanged`, and `Disconnected` frames with
 //! bounded backpressure and zero idle polling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -42,6 +42,11 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// Maximum concurrent in-flight `Core::handle_with_context` requests per connection.
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
+
+/// Maximum additional requests queued behind in-flight workers on one connection.
+/// Lets normal UI view transitions and action refreshes burst past
+/// [`MAX_IN_FLIGHT_REQUESTS`] without failing while still bounding memory.
+const MAX_QUEUED_REQUESTS: usize = 128;
 
 /// Maximum inbound frames drained before yielding back to outbound/disconnect handling.
 const MAX_INBOUND_FRAMES_PER_TURN: usize = 32;
@@ -1022,11 +1027,13 @@ fn try_perform_handshake(
 
 struct InFlightGuard {
     counter: Arc<AtomicUsize>,
+    control: Arc<ConnectionControl>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let _previous = self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.control.wake();
     }
 }
 
@@ -1333,6 +1340,7 @@ struct ConnectionContext<'a> {
     conn_id: u64,
     authed: &'a AuthenticatedPeer,
     in_flight: &'a Arc<AtomicUsize>,
+    pending_requests: &'a mut VecDeque<(u64, Request)>,
     channels: &'a Arc<Mutex<ConnectionChannels>>,
     terminal_inputs: &'a mut HashMap<TerminalId, TerminalInputWorker>,
     workers: &'a mut Vec<JoinHandle<()>>,
@@ -1582,25 +1590,15 @@ fn forget_idle_inputs(
     });
 }
 
-fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
-    if ctx.authed.control.is_disconnected() {
-        return;
-    }
-    let acquired = ctx
-        .in_flight
+fn try_acquire_in_flight(in_flight: &AtomicUsize) -> bool {
+    in_flight
         .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             (current < MAX_IN_FLIGHT_REQUESTS).then_some(current + 1)
         })
-        .is_ok();
-    if !acquired {
-        ctx.authed.control.push_message(ServerMessage::Error {
-            id,
-            error: ApiError::from(CoreError::Invalid(
-                "Too many concurrent requests on this connection.".to_owned(),
-            )),
-        });
-        return;
-    }
+        .is_ok()
+}
+
+fn spawn_request_worker(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
     let worker_core = Arc::clone(ctx.core);
     let worker_control = Arc::clone(&ctx.authed.control);
     let worker_counter = Arc::clone(ctx.in_flight);
@@ -1611,6 +1609,7 @@ fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
         .spawn(move || {
             let _guard = InFlightGuard {
                 counter: worker_counter,
+                control: Arc::clone(&worker_control),
             };
             if worker_control.is_disconnected() {
                 return;
@@ -1636,12 +1635,46 @@ fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
         Ok(handle) => ctx.workers.push(handle),
         Err(error) => {
             let _previous = ctx.in_flight.fetch_sub(1, Ordering::AcqRel);
+            ctx.authed.control.wake();
             ctx.authed.control.push_message(ServerMessage::Error {
                 id,
                 error: ApiError::internal(format!("Could not schedule remote request: {error}")),
             });
         }
     }
+}
+
+fn drain_pending_requests(ctx: &mut ConnectionContext<'_>) {
+    while !ctx.authed.control.is_disconnected() && !ctx.pending_requests.is_empty() {
+        if !try_acquire_in_flight(ctx.in_flight) {
+            break;
+        }
+        let Some((id, request)) = ctx.pending_requests.pop_front() else {
+            let _previous = ctx.in_flight.fetch_sub(1, Ordering::AcqRel);
+            break;
+        };
+        spawn_request_worker(ctx, id, request);
+    }
+}
+
+fn handle_request(ctx: &mut ConnectionContext<'_>, id: u64, request: Request) {
+    if ctx.authed.control.is_disconnected() {
+        return;
+    }
+    if ctx.pending_requests.is_empty() && try_acquire_in_flight(ctx.in_flight) {
+        spawn_request_worker(ctx, id, request);
+        return;
+    }
+    if ctx.pending_requests.len() >= MAX_QUEUED_REQUESTS {
+        ctx.authed.control.push_message(ServerMessage::Error {
+            id,
+            error: ApiError::from(CoreError::Invalid(
+                "Too many concurrent requests on this connection.".to_owned(),
+            )),
+        });
+        return;
+    }
+    ctx.pending_requests.push_back((id, request));
 }
 
 fn handle_client_text(ctx: &mut ConnectionContext<'_>, text: &str) {
@@ -1770,6 +1803,7 @@ fn run_authenticated_connection(
     }
 
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let mut pending_requests: VecDeque<(u64, Request)> = VecDeque::new();
     let mut terminal_inputs = HashMap::new();
     let mut need_write_flush = false;
     let keepalive_timeout = Timespec {
@@ -1793,11 +1827,15 @@ fn run_authenticated_connection(
                 conn_id,
                 authed: &authed,
                 in_flight: &in_flight,
+                pending_requests: &mut pending_requests,
                 channels: &channels,
                 terminal_inputs: &mut terminal_inputs,
                 workers: &mut cleanup.workers,
             };
-            drain_inbound(&mut ws, &mut ctx, &mut need_write_flush)
+            drain_pending_requests(&mut ctx);
+            let step = drain_inbound(&mut ws, &mut ctx, &mut need_write_flush);
+            drain_pending_requests(&mut ctx);
+            step
         };
         match inbound_step {
             InboundStep::CloseConnection => break,
