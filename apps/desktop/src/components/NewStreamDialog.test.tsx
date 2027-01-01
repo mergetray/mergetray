@@ -28,6 +28,7 @@ function repoView(id: string, owner: string, name: string, clonePath: string): R
       mergeMethod: null,
       previewUnavailable: "",
       agentConfigTrusted: true,
+      postAgentReviewsToGithub: false,
     },
     health: "ok",
     codexConfigTrusted: true,

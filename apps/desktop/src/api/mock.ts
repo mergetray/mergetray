@@ -4425,6 +4425,7 @@ function execute(action: Action, notify = true): ActionOutcome {
           mergeMethod: null,
           previewUnavailable: "",
           agentConfigTrusted: null,
+          postAgentReviewsToGithub: false,
         };
         repositories.push({ repository, health: "ok", codexConfigTrusted: false, servers: [] });
         return { type: "repository_registered", repository };
@@ -4536,6 +4537,17 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (!repository) fail({ kind: "not_found", message: "Repository not found." });
         repository.agentConfigTrusted = action.trusted;
         return { type: "repository_agent_config_trust_saved", repository: { ...repository } };
+      }
+      case "set_repository_post_agent_reviews_to_github": {
+        const repository = repositories.find(
+          (view) => view.repository.id === action.repositoryId,
+        )?.repository;
+        if (!repository) fail({ kind: "not_found", message: "Repository not found." });
+        repository.postAgentReviewsToGithub = action.enabled;
+        return {
+          type: "repository_post_agent_reviews_to_github_saved",
+          repository: { ...repository },
+        };
       }
       case "set_repository_commands": {
         const repository = repositories.find(

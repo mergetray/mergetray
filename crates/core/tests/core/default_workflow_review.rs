@@ -878,7 +878,13 @@ fn rereview_compares_pinned_snapshots_verifies_threads_and_retains_history() {
         })
         .unwrap();
     let index = git_output(&path, &["diff", "--cached"]);
-    let second = start(&h, workflow, stream, SessionProvider::Codex);
+    task(
+        &h,
+        RuleId::PrAgentReReviewNeeded,
+        "ask Saved review instructions",
+    );
+    let rereview_workflow = default(&h, RuleId::PrAgentReReviewNeeded).definition.id;
+    let second = start(&h, rereview_workflow, stream, SessionProvider::Codex);
     let _pass = h.core.run_workflows();
     assert_eq!(session(&current(&h, &second)), reviewer);
     let waiting = h.wait_for_state(reviewer, SessionState::WaitingForInput);

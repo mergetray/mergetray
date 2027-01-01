@@ -537,7 +537,8 @@ fn fixed_threads_count(
 ) -> Result<u32, CoreError> {
     let mut map = HashMap::new();
     let _previous = map.insert(stream_id, vec![pull.clone()]);
-    let counts = crate::pulls::agent_review::fixed_here_by_stream(conn, &map, Some(&[stream_id]))?;
+    let counts =
+        crate::pulls::agent_review::fixed_here_by_stream(conn, &map, Some(&[stream_id]), None)?;
     Ok(counts.get(&stream_id).map_or(0, |fixed| fixed.closed))
 }
 

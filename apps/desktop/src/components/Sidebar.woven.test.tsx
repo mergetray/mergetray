@@ -41,6 +41,7 @@ function repoView(id: string, owner: string, name: string): RepositoryView {
       previewUnavailable: "",
       mergeMethod: null,
       agentConfigTrusted: null,
+      postAgentReviewsToGithub: false,
       excludedFiles: [],
       createdAt: 0,
     },

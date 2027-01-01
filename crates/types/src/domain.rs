@@ -291,6 +291,9 @@ pub struct Repository {
     pub preview_unavailable: String,
     #[serde(default)]
     pub agent_config_trusted: Option<bool>,
+    /// Whether completed local agent reviews are posted to GitHub pull requests.
+    #[serde(default)]
+    pub post_agent_reviews_to_github: bool,
 }
 
 impl Repository {

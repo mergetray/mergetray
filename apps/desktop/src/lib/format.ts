@@ -108,6 +108,7 @@ const ACTION_LABELS: Record<string, string> = {
   set_repository_servers: "Updated servers",
   rediscover_preview_servers: "Started discovering servers",
   set_repository_agent_config_trust: "Updated repository agent config trust",
+  set_repository_post_agent_reviews_to_github: "Updated repository GitHub review posting",
   set_repository_excluded_files: "Updated repository file filters",
   set_repository_workflow: "Updated repository default workflow",
   remove_worktree: "Removed worktree",

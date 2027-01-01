@@ -174,6 +174,8 @@ export function eventLabel(payload: EventPayload): string {
       return payload.matched ? "Trigger delivery received" : "Trigger delivery didn't match";
     case "repository_agent_config_trust_updated":
       return "Repository agent config choice updated";
+    case "repository_post_agent_reviews_to_github_updated":
+      return "Repository GitHub review posting updated";
     case "repository_commands_updated":
       return "Repository commands updated";
     case "repository_excluded_files_updated":

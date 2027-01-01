@@ -189,6 +189,7 @@ function makeDetail(
         mergeMethod: "squash",
         previewUnavailable: "",
         agentConfigTrusted: null,
+        postAgentReviewsToGithub: false,
       },
       health: "ok",
       codexConfigTrusted: false,

@@ -113,6 +113,7 @@ pub enum EventPayload {
     },
     RepositoryCommandsUpdated,
     RepositoryAgentConfigTrustUpdated,
+    RepositoryPostAgentReviewsToGithubUpdated,
     RepositoryExcludedFilesUpdated,
     StreamCreated {
         origin: StreamOrigin,
@@ -537,6 +538,9 @@ impl EventPayload {
             Self::RepositoryRemoved { .. } => "repository_removed",
             Self::RepositoryCommandsUpdated => "repository_commands_updated",
             Self::RepositoryAgentConfigTrustUpdated => "repository_agent_config_trust_updated",
+            Self::RepositoryPostAgentReviewsToGithubUpdated => {
+                "repository_post_agent_reviews_to_github_updated"
+            }
             Self::RepositoryExcludedFilesUpdated => "repository_excluded_files_updated",
             Self::StreamCreated { .. } => "stream_created",
             Self::StreamEdited { .. } => "stream_edited",

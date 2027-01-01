@@ -920,6 +920,10 @@ impl Core {
                 repository_id,
                 trusted,
             } => self.set_repository_agent_config_trust(id, repository_id, trusted),
+            Action::SetRepositoryPostAgentReviewsToGithub {
+                repository_id,
+                enabled,
+            } => self.set_repository_post_agent_reviews_to_github(id, repository_id, enabled),
             Action::SetRepositoryExcludedFiles {
                 repository_id,
                 patterns,
@@ -2032,6 +2036,7 @@ impl Core {
             merge_method: None,
             preview_unavailable: String::new(),
             agent_config_trusted: None,
+            post_agent_reviews_to_github: false,
         };
         self.commit(id, |tx| {
             // Re-check inside the transaction in case another registration raced us.
@@ -2245,6 +2250,31 @@ impl Core {
                 ),
             )?;
             Ok(ActionOutcome::RepositoryAgentConfigTrustSaved { repository })
+        })
+    }
+
+    fn set_repository_post_agent_reviews_to_github(
+        &self,
+        id: ActionId,
+        repository_id: RepositoryId,
+        enabled: bool,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.commit(id, |tx| {
+            let _rows = tx.execute(
+                "UPDATE repositories SET post_agent_reviews_to_github = ?1 WHERE id = ?2",
+                rusqlite::params![enabled, repository_id],
+            )?;
+            let repository = db::require_repository(tx, repository_id)?;
+            db::insert_event(
+                tx,
+                &self.event(
+                    id,
+                    None,
+                    Some(repository_id),
+                    EventPayload::RepositoryPostAgentReviewsToGithubUpdated,
+                ),
+            )?;
+            Ok(ActionOutcome::RepositoryPostAgentReviewsToGithubSaved { repository })
         })
     }
 

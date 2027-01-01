@@ -70,6 +70,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0039_stream_merges.sql"),
     include_str!("migrations/0040_pull_request_metric_changes.sql"),
     include_str!("migrations/0041_session_event_watches.sql"),
+    include_str!("migrations/0042_repository_post_agent_reviews_to_github.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a
@@ -263,7 +264,7 @@ pub(crate) fn parse_json<T: DeserializeOwned>(index: usize, text: &str) -> rusql
 
 // ---- repositories ----------------------------------------------------------------
 
-pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_unavailable, agent_config_trusted";
+pub(crate) const REPOSITORY_COLUMNS: &str = "id, github_owner, github_name, clone_path, default_branch, created_at, launch_command, checks_command, excluded_files, merge_method, preview_unavailable, agent_config_trusted, post_agent_reviews_to_github";
 
 pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
     Ok(Repository {
@@ -287,6 +288,7 @@ pub(crate) fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository>
             .and_then(crate::pulls::MergeMethod::from_name),
         preview_unavailable: row.get(10)?,
         agent_config_trusted: row.get(11)?,
+        post_agent_reviews_to_github: row.get(12)?,
     })
 }
 
@@ -3524,7 +3526,15 @@ mod tests {
 
     #[test]
     fn migration_0040_is_idempotent_on_version_rewind() {
-        let mut conn = open(None).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for (number, sql) in (1_i64..=40).zip(MIGRATIONS.iter()) {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", number).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
         let _rows = conn
             .execute(
                 "INSERT INTO streams (id, title, intent, origin, attention, created_at, updated_at)

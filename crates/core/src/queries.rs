@@ -374,13 +374,15 @@ impl Core {
         let pushes = self.recorded_pushes()?;
         let conn = self.lock()?;
         let now = self.now();
-        let local_changes = cached_local_changes(&conn, observations, &pushes, now)?;
+        let (local_changes, probed_heads) =
+            cached_local_changes(&conn, observations, &pushes, now)?;
         Ok(summaries_with_pulls(
             &conn,
             now,
             None,
             &crate::snooze::load(&conn, now)?,
             local_changes,
+            &probed_heads,
         )?
         .0)
     }
@@ -445,7 +447,7 @@ impl Core {
     /// stream's local changes (raw for the Workflow, withheld from readiness
     /// while a session works) and its latest session activity.
     fn detail_observations(&self, id: StreamId) -> Result<DetailObservations, CoreError> {
-        let (workflow, readiness, environment, head, dirty_tree) =
+        let (workflow, readiness, environment, head, head_tree, dirty_tree) =
             match self.local_change_probe(id, false) {
                 Ok(probe) => {
                     let readiness = (!probe.active_session)
@@ -457,10 +459,11 @@ impl Core {
                         readiness,
                         probe.environment,
                         probe.head,
+                        probe.head_tree,
                         probe.dirty_tree,
                     )
                 }
-                Err(error) => (None, Some(Err(error.to_string())), None, None, None),
+                Err(error) => (None, Some(Err(error.to_string())), None, None, None, None),
             };
         let (session_activity, session_activity_error) = self.workflow_session_activity(
             id,
@@ -479,6 +482,7 @@ impl Core {
             session_activity_error,
             environment,
             head,
+            head_tree,
         })
     }
 
@@ -488,8 +492,8 @@ impl Core {
         use crate::stream_code::ProbedOutcome;
         let inputs = self.probe_inputs(id)?;
         let current_env = db::environment_for_stream(&*self.lock()?, id)?;
-        let (workflow, readiness, environment, head, dirty_tree) = if inputs.merged {
-            (None, None, None, None, None)
+        let (workflow, readiness, environment, head, head_tree, dirty_tree) = if inputs.merged {
+            (None, None, None, None, None, None)
         } else if let Some(cached) = self
             .cached_git_observation(id)
             .filter(|cached| cached.environment == current_env)
@@ -499,13 +503,13 @@ impl Core {
                 None => false,
             };
             match cached.outcome {
-                ProbedOutcome::Empty => (None, None, None, None, None),
-                ProbedOutcome::Error(error) => (None, Some(Err(error)), None, None, None),
+                ProbedOutcome::Empty => (None, None, None, None, None, None),
+                ProbedOutcome::Error(error) => (None, Some(Err(error)), None, None, None, None),
                 ProbedOutcome::BrokenBranch(error) => {
                     if active_session {
-                        (None, None, current_env, None, None)
+                        (None, None, current_env, None, None, None)
                     } else {
-                        (None, Some(Err(error)), None, None, None)
+                        (None, Some(Err(error)), None, None, None, None)
                     }
                 }
                 ProbedOutcome::Facts(probed) => {
@@ -524,12 +528,13 @@ impl Core {
                         readiness,
                         current_env,
                         probed.head,
+                        probed.head_tree,
                         probed.dirty_tree,
                     )
                 }
             }
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         };
         let (session_activity, session_activity_error) = self.workflow_session_activity_cached(
             id,
@@ -547,6 +552,7 @@ impl Core {
             session_activity_error,
             environment,
             head,
+            head_tree,
         })
     }
 
@@ -555,7 +561,7 @@ impl Core {
         // remain subprocess-free and never infer a current review from old output.
         let mut observed = self.detail_observations(id)?;
         let checkout = observed.environment.take();
-        let head = observed.head.take();
+        let head = observed.head.clone();
         let mut detail = self.load_stream_detail(id, observed)?;
         if let Some(run) = &mut detail.attached_workflow.run {
             self.describe_check_wait_with_head(run, checkout.as_ref(), head.as_deref(), true);
@@ -569,7 +575,7 @@ impl Core {
     pub fn stream_detail_cached(&self, id: StreamId) -> Result<StreamDetail, CoreError> {
         let mut observed = self.cached_detail_observations(id)?;
         let checkout = observed.environment.take();
-        let head = observed.head.take();
+        let head = observed.head.clone();
         let mut detail = self.load_stream_detail(id, observed)?;
         if let Some(run) = &mut detail.attached_workflow.run {
             self.describe_check_wait_with_head(run, checkout.as_ref(), head.as_deref(), false);
@@ -583,8 +589,15 @@ impl Core {
         observed: DetailObservations,
     ) -> Result<StreamDetail, CoreError> {
         let conn = self.lock()?;
+        let probed_head = observed.head.zip(observed.head_tree);
         let (summaries, mut pull_requests, fixed_review_threads_by_stream) =
-            tree_summaries_with_code_and_pulls(&conn, self.now(), id, observed.readiness)?;
+            tree_summaries_with_code_and_pulls(
+                &conn,
+                self.now(),
+                id,
+                observed.readiness,
+                probed_head,
+            )?;
         let by_id: HashMap<StreamId, &StreamSummary> = summaries
             .iter()
             .map(|summary| (summary.stream.id, summary))
@@ -601,16 +614,11 @@ impl Core {
         let repository = summary
             .stream
             .repository_id
-            .map(|repository_id| db::load_repository(&conn, repository_id))
-            .transpose()?
-            .flatten()
-            .map(|repository| -> Result<_, CoreError> {
-                Ok(RepositoryView {
-                    servers: crate::previews::repository_servers(&conn, repository.id)?,
-                    ..repository_view(repository, self.deps.codex_home.as_deref())
-                })
+            .map(|repository_id| {
+                load_repository_view(&conn, repository_id, self.deps.codex_home.as_deref())
             })
-            .transpose()?;
+            .transpose()?
+            .flatten();
 
         let links = db::links_for_stream(&conn, id)?;
         let actions = stream_actions(&conn, id)?;
@@ -1249,6 +1257,22 @@ struct DetailObservations {
     session_activity_error: Option<String>,
     environment: Option<Environment>,
     head: Option<String>,
+    head_tree: Option<String>,
+}
+
+fn load_repository_view(
+    conn: &Connection,
+    repository_id: RepositoryId,
+    codex_home: Option<&Path>,
+) -> Result<Option<RepositoryView>, CoreError> {
+    db::load_repository(conn, repository_id)?
+        .map(|repository| -> Result<_, CoreError> {
+            Ok(RepositoryView {
+                servers: crate::previews::repository_servers(conn, repository.id)?,
+                ..repository_view(repository, codex_home)
+            })
+        })
+        .transpose()
 }
 
 type StreamRuleActions = (
@@ -1425,10 +1449,19 @@ pub(crate) fn readiness_holds(summary: &StreamSummary, rule: readiness::RuleId) 
         || (summary.readiness.rule == rule && summary.readiness.from_stream.is_none())
 }
 
-/// An agent has posted a review of the stream's pull request.
+/// An agent has reviewed the stream's pull request (locally or posted to GitHub).
 fn agent_reviewed(conn: &Connection, stream_id: StreamId) -> Result<bool, CoreError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE stream_id = ?1 AND kind = 'agent_review_posted')",
+        "SELECT EXISTS(
+             SELECT 1 FROM events
+             WHERE stream_id = ?1 AND kind = 'agent_review_posted'
+         ) OR EXISTS(
+             SELECT 1 FROM code_reviews
+             WHERE stream_id = ?1
+               AND kind = 'review'
+               AND status = 'completed'
+               AND comments_cleared_at IS NULL
+         )",
         params![stream_id],
         |row| row.get::<_, bool>(0),
     )?)
@@ -1470,9 +1503,11 @@ impl StreamRuleContext {
         stream_id: StreamId,
         now: Timestamp,
         push: Option<&crate::pulls::PushedHead>,
+        observation: Option<&crate::stream_code::CachedGitObservation>,
     ) -> Result<Self, CoreError> {
+        let probed_head = probed_head_from_cached(conn, stream_id, observation)?;
         let (summaries, mut pulls, _) =
-            tree_summaries_with_code_and_pulls(conn, now, stream_id, None)?;
+            tree_summaries_with_code_and_pulls(conn, now, stream_id, None, probed_head)?;
         let summary = summaries
             .into_iter()
             .find(|summary| summary.stream.id == stream_id)
@@ -1497,6 +1532,7 @@ impl StreamRuleContext {
         stream_ids: &[StreamId],
         now: Timestamp,
         pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
+        observations: &HashMap<StreamId, crate::stream_code::CachedGitObservation>,
     ) -> Result<HashMap<StreamId, Self>, CoreError> {
         if stream_ids.is_empty() {
             return Ok(HashMap::new());
@@ -1505,8 +1541,15 @@ impl StreamRuleContext {
         if scope.is_empty() {
             return Ok(HashMap::new());
         }
-        let (summaries, mut pulls, _) =
-            summaries_with_pulls(conn, now, Some(&scope), &snoozes, HashMap::new())?;
+        let probed_heads = probed_heads_from_cached(conn, observations, &scope)?;
+        let (summaries, mut pulls, _) = summaries_with_pulls(
+            conn,
+            now,
+            Some(&scope),
+            &snoozes,
+            HashMap::new(),
+            &probed_heads,
+        )?;
         let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
         let mut contexts = HashMap::with_capacity(wanted.len());
         for summary in summaries {
@@ -1685,11 +1728,50 @@ fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>
         None,
         &crate::snooze::load(conn, now)?,
         HashMap::new(),
+        &HashMap::new(),
     )?
     .0)
 }
 
 type LocalChanges = HashMap<StreamId, Result<readiness::LocalChangesFact, String>>;
+type ProbedHeadTrees = HashMap<StreamId, (String, String)>;
+
+fn probed_head_from_cached(
+    conn: &Connection,
+    stream_id: StreamId,
+    cached: Option<&crate::stream_code::CachedGitObservation>,
+) -> Result<Option<(String, String)>, CoreError> {
+    let Some(cached) = cached else {
+        return Ok(None);
+    };
+    if cached.environment != db::environment_for_stream(conn, stream_id)? {
+        return Ok(None);
+    }
+    match &cached.outcome {
+        crate::stream_code::ProbedOutcome::Facts(probed) => {
+            Ok(probed.head.clone().zip(probed.head_tree.clone()))
+        }
+        crate::stream_code::ProbedOutcome::Empty
+        | crate::stream_code::ProbedOutcome::BrokenBranch(_)
+        | crate::stream_code::ProbedOutcome::Error(_) => Ok(None),
+    }
+}
+
+fn probed_heads_from_cached(
+    conn: &Connection,
+    observations: &HashMap<StreamId, crate::stream_code::CachedGitObservation>,
+    scope: &[StreamId],
+) -> Result<ProbedHeadTrees, CoreError> {
+    let mut probed_heads = HashMap::new();
+    for &stream_id in scope {
+        if let Some(head_tree) =
+            probed_head_from_cached(conn, stream_id, observations.get(&stream_id))?
+        {
+            let _previous = probed_heads.insert(stream_id, head_tree);
+        }
+    }
+    Ok(probed_heads)
+}
 
 /// The local facts a cached git observation gives, as the stream page
 /// projects them against the pull request and review recorded now.
@@ -1730,9 +1812,10 @@ fn cached_local_changes(
     observations: HashMap<StreamId, crate::stream_code::CachedGitObservation>,
     pushes: &HashMap<StreamId, crate::pulls::PushedHead>,
     now: Timestamp,
-) -> Result<LocalChanges, CoreError> {
+) -> Result<(LocalChanges, ProbedHeadTrees), CoreError> {
     use crate::stream_code::ProbedOutcome;
     let mut local = HashMap::new();
+    let mut probed_heads = HashMap::new();
     for (id, cached) in observations {
         let environment = db::environment_for_stream(conn, id)?;
         if cached.environment != environment {
@@ -1771,20 +1854,27 @@ fn cached_local_changes(
             ProbedOutcome::Empty => None,
             ProbedOutcome::Error(error) => Some(Err(error)),
             ProbedOutcome::BrokenBranch(error) => (!active_session).then_some(Err(error)),
-            ProbedOutcome::Facts(probed) => (!active_session).then(|| {
-                Ok(cached_local_fact(
-                    &probed,
-                    &inputs,
-                    environment.as_ref(),
-                    waiting,
-                ))
-            }),
+            ProbedOutcome::Facts(probed) => {
+                if let (Some(head), Some(head_tree)) =
+                    (probed.head.clone(), probed.head_tree.clone())
+                {
+                    let _previous = probed_heads.insert(id, (head, head_tree));
+                }
+                (!active_session).then(|| {
+                    Ok(cached_local_fact(
+                        &probed,
+                        &inputs,
+                        environment.as_ref(),
+                        waiting,
+                    ))
+                })
+            }
         };
         if let Some(code) = code {
             let _previous = local.insert(id, code);
         }
     }
-    Ok(local)
+    Ok((local, probed_heads))
 }
 
 /// Summaries for the whole tree that contains `id`, the same as `all_summaries`
@@ -1794,7 +1884,7 @@ fn tree_summaries(
     now: Timestamp,
     id: StreamId,
 ) -> Result<Vec<StreamSummary>, CoreError> {
-    Ok(tree_summaries_with_code_and_pulls(conn, now, id, None)?.0)
+    Ok(tree_summaries_with_code_and_pulls(conn, now, id, None, None)?.0)
 }
 
 type TreeSummariesWithPulls = (
@@ -1808,17 +1898,20 @@ fn tree_summaries_with_code_and_pulls(
     now: Timestamp,
     id: StreamId,
     local_changes: Option<Result<readiness::LocalChangesFact, String>>,
+    probed_head: Option<(String, String)>,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let tree = crate::snooze::tree(conn, id)?;
     if tree.is_empty() {
         return Ok((Vec::new(), HashMap::new(), HashMap::new()));
     }
+    let probed_heads: ProbedHeadTrees = probed_head.map(|head| (id, head)).into_iter().collect();
     summaries_with_pulls(
         conn,
         now,
         Some(&tree),
         &crate::snooze::load_tree(conn, now, id)?,
         local_changes.map(|code| (id, code)).into_iter().collect(),
+        &probed_heads,
     )
 }
 
@@ -1847,9 +1940,10 @@ fn summaries_with_pulls(
     scope: Option<&[StreamId]>,
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
     local_changes: LocalChanges,
+    probed_heads: &ProbedHeadTrees,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let mut summaries = base_summaries(conn, now, scope, snoozes)?;
-    let mut inputs = ReadinessInputs::load(conn, now, scope)?;
+    let mut inputs = ReadinessInputs::load(conn, now, scope, &summaries, probed_heads)?;
     inputs.local_changes.extend(local_changes);
     inputs.track_progress(&summaries);
     let catalog = crate::tasks::load(conn)?;
@@ -2394,26 +2488,47 @@ fn ancestors_of(
     ancestors
 }
 
-/// The agent's latest review posted to each stream's pull request.
+/// The agent's latest review for each stream's pull request, from completed local
+/// reviews as well as reviews posted to GitHub.
 fn agent_reviews_by_stream(
     conn: &Connection,
     scope: Option<&[StreamId]>,
+    probed_heads: &ProbedHeadTrees,
 ) -> Result<HashMap<StreamId, readiness::AgentReviewFact>, CoreError> {
-    let has_any: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'agent_review_posted')")?
-        .query_row([], |row| row.get(0))?;
-    if !has_any {
-        return Ok(HashMap::new());
-    }
     let scope = scope.map(serde_json::to_string).transpose()?;
     let filter = if scope.is_some() {
         "WHERE id IN (SELECT value FROM json_each(?1))"
     } else {
         ""
     };
-    let mut agent_reviews = HashMap::new();
+    let posted = posted_agent_reviews_by_stream(conn, scope.as_deref(), filter)?;
+    let mut agent_reviews =
+        local_agent_reviews_by_stream(conn, scope.as_deref(), filter, &posted, probed_heads)?;
+    for (stream, (_, fact)) in posted {
+        let _entry = agent_reviews.entry(stream).or_insert(fact);
+    }
+    Ok(agent_reviews)
+}
+
+type PostedAgentReviews = HashMap<StreamId, (Option<String>, readiness::AgentReviewFact)>;
+
+fn posted_agent_reviews_by_stream(
+    conn: &Connection,
+    scope: Option<&str>,
+    filter: &str,
+) -> Result<PostedAgentReviews, CoreError> {
+    let has_posted: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'agent_review_posted')")?
+        .query_row([], |row| row.get(0))?;
+    if !has_posted {
+        return Ok(HashMap::new());
+    }
+    let mut posted = HashMap::new();
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT stream_id, json_extract(payload_json, '$.headSha'), json_extract(payload_json, '$.approved')
+        "SELECT stream_id,
+                json_extract(payload_json, '$.reviewId'),
+                json_extract(payload_json, '$.headSha'),
+                json_extract(payload_json, '$.approved')
          FROM events WHERE id IN (
              SELECT (SELECT id FROM events
                      WHERE stream_id = streams.id AND kind = 'agent_review_posted'
@@ -2424,14 +2539,92 @@ fn agent_reviews_by_stream(
     for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
         Ok((
             row.get::<_, StreamId>(0)?,
+            row.get::<_, Option<String>>(1)?,
             readiness::AgentReviewFact {
-                head_sha: row.get(1)?,
-                approved: row.get(2)?,
+                head_sha: row.get(2)?,
+                approved: row.get(3)?,
             },
         ))
     })? {
-        let (stream, review) = row?;
-        let _previous = agent_reviews.insert(stream, review);
+        let (stream, review_id, review) = row?;
+        let _previous = posted.insert(stream, (review_id, review));
+    }
+    Ok(posted)
+}
+
+fn local_agent_reviews_by_stream(
+    conn: &Connection,
+    scope: Option<&str>,
+    filter: &str,
+    posted: &PostedAgentReviews,
+    probed_heads: &ProbedHeadTrees,
+) -> Result<HashMap<StreamId, readiness::AgentReviewFact>, CoreError> {
+    let has_local: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM code_reviews
+                 WHERE kind = 'review'
+                   AND status = 'completed'
+                   AND comments_cleared_at IS NULL
+             )",
+        )?
+        .query_row([], |row| row.get(0))?;
+    if !has_local {
+        return Ok(HashMap::new());
+    }
+    let mut agent_reviews = HashMap::new();
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT r.stream_id,
+                r.id,
+                r.head,
+                r.snapshot,
+                NOT EXISTS(
+                    SELECT 1 FROM review_comments c
+                    WHERE c.stream_id = r.stream_id
+                      AND c.status = 'open'
+                      AND c.author_session_id IS NOT NULL
+                      AND c.severity = 'blocking'
+                )
+         FROM code_reviews r WHERE r.id IN (
+             SELECT (SELECT r2.id FROM code_reviews r2
+                     WHERE r2.stream_id = streams.id
+                       AND r2.kind = 'review'
+                       AND r2.status = 'completed'
+                       AND r2.comments_cleared_at IS NULL
+                     ORDER BY r2.created_at DESC, r2.rowid DESC LIMIT 1)
+             FROM streams {filter}
+         )",
+    ))?;
+    for row in statement.query_map(rusqlite::params_from_iter(&scope), |row| {
+        Ok((
+            row.get::<_, StreamId>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, bool>(4)?,
+        ))
+    })? {
+        let (stream, review_id, head, snapshot, approved) = row?;
+        if let Some((posted_review_id, posted_fact)) = posted.get(&stream)
+            && posted_review_id.as_deref() == Some(review_id.as_str())
+        {
+            let _previous = agent_reviews.insert(stream, posted_fact.clone());
+            continue;
+        }
+        let head_sha = match probed_heads.get(&stream) {
+            Some((probed_head, probed_tree))
+                if snapshot.as_deref() == Some(probed_tree.as_str()) =>
+            {
+                probed_head.clone()
+            }
+            Some((probed_head, _)) if head.as_deref() == Some(probed_head.as_str()) => {
+                // Reviewed dirty changes at this commit whose tree does not match the commit.
+                String::new()
+            }
+            _ => head.unwrap_or_default(),
+        };
+        let _previous =
+            agent_reviews.insert(stream, readiness::AgentReviewFact { head_sha, approved });
     }
     Ok(agent_reviews)
 }
@@ -2709,6 +2902,8 @@ impl ReadinessInputs {
         conn: &Connection,
         now: Timestamp,
         scope: Option<&[StreamId]>,
+        summaries: &[StreamSummary],
+        probed_heads: &ProbedHeadTrees,
     ) -> Result<Self, CoreError> {
         let scope_json = scope.map(serde_json::to_string).transpose()?;
         let mut repositories = HashMap::new();
@@ -2770,17 +2965,30 @@ impl ReadinessInputs {
             let (stream, count) = row?;
             let _previous = open_local_comments.insert(stream, count);
         }
+        let posting_enabled: HashSet<StreamId> = summaries
+            .iter()
+            .filter(|summary| {
+                summary
+                    .stream
+                    .repository_id
+                    .and_then(|id| repositories.get(&id))
+                    .is_some_and(|repo| repo.post_agent_reviews_to_github)
+            })
+            .map(|summary| summary.stream.id)
+            .collect();
+        let fixed_review_threads = crate::pulls::agent_review::fixed_here_by_stream(
+            conn,
+            &pull_requests,
+            scope,
+            Some(&posting_enabled),
+        )?;
         let waiting_to_post = waiting_to_post_by_stream(conn, scope_json.as_deref())?;
         Ok(Self {
             default_agent: crate::settings::default_agent(conn)?,
             local_changes: HashMap::new(),
-            agent_reviews: agent_reviews_by_stream(conn, scope)?,
+            agent_reviews: agent_reviews_by_stream(conn, scope, probed_heads)?,
             open_local_comments,
-            fixed_review_threads: crate::pulls::agent_review::fixed_here_by_stream(
-                conn,
-                &pull_requests,
-                scope,
-            )?,
+            fixed_review_threads,
             waiting_to_post,
             involvement_facts: crate::status::involvement_facts_by_stream(conn, scope)?,
             progress: HashMap::new(),
@@ -3921,10 +4129,15 @@ mod tests {
 
     fn seed_involvement_and_threads(conn: &Connection) {
         conn.execute_batch(
-            r#"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
-             INSERT INTO streams (id, title, intent, origin, attention, involvement_override,
-                                  involvement_engaged, created_at, updated_at)
+            r#"INSERT INTO repositories (id, github_owner, github_name, clone_path, default_branch,
+                                         created_at, post_agent_reviews_to_github)
+             VALUES ('00000000-0000-7000-a000-000000000001', 'acme', 'widgets', '/tmp/widgets',
+                     'main', 1, 1);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO streams (id, repository_id, title, intent, origin, attention,
+                                  involvement_override, involvement_engaged, created_at, updated_at)
              SELECT printf('00000000-0000-7000-8000-%012d', i),
+                    '00000000-0000-7000-a000-000000000001',
                     'Stream ' || i,
                     CASE WHEN i = 2 THEN 'has intent' ELSE '' END,
                     CASE WHEN i <= 200 THEN 'pull_request_sync' ELSE 'user' END,
