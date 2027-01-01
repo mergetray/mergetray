@@ -32,6 +32,9 @@ summarize named arguments. Clients send a JSON object.
    `watch_events` holds nothing open: it saves a watch and the runner later
    queues one message that wakes the idle session (see
    [event watches](STATE-AND-EVENTS.md#event-watches-wake-idle-sessions)).
+   It's the normal way to coordinate: chat and planning briefs and Dingus's
+   operating rules say to use it instead of chaining waits. Build steps, reviews
+   and other tasks aren't told to, since a workflow step can't watch.
 5. Listing uses live scope when a session row exists. Codex can list during
    startup before that row exists, so listing falls back to launch scope.
    Calls always require a recorded, unended session. `control_call` derives the

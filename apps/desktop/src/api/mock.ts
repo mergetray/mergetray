@@ -8691,12 +8691,29 @@ function seedActivity(
       turn.status = "completed";
       turn.completedAt = Date.now();
     }
+    const woken = crypto.randomUUID();
+    coordinator.turns.push({
+      turnId: woken,
+      status: "completed",
+      error: null,
+      startedAt: Date.now(),
+      completedAt: Date.now(),
+    });
+    addItem(coordinator, woken, {
+      type: "user_message",
+      text: `MergeTray: something you were watching happened.\n\nEvents:\n- session_failed, stream ${refill}\n\nNow:\n- stream ${refill}: failed, waiting on a person\n\nThis watch is used up. To wait for more, call watch_events with after: 1 and end your turn.`,
+    });
+    addItem(coordinator, woken, {
+      type: "agent_message",
+      text: "One session hit its usage limit and will resume by itself. I'm still waiting for both streams.",
+      finalAnswer: true,
+    });
     eventWatches.set(coordinator.session.id, {
       filter: { sessionIds: [], streamIds: [refill, failedReview], runIds: [], kinds: null },
-      cursor: 0,
+      cursor: 1,
       status: "armed",
       reason: null,
-      wakeups: 0,
+      wakeups: 1,
     });
   }
   const review = create("Polish checkout wording", "Clarify the booking confirmation.", null);

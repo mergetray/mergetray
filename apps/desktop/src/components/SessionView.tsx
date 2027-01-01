@@ -1080,22 +1080,24 @@ function SessionContent({
             </div>
           )}
           {session.state === "idle" && eventWatch?.status === "armed" && (
-            <div role="status">
-              <p>Waiting for {watchedTargets(eventWatch.filter)}.</p>
-              <Button
-                variant="outline"
-                size="compact"
-                disabled={dispatch.isPending}
-                onClick={() => {
+            <Notice
+              tone="neutral"
+              action={{
+                label: "Cancel",
+                variant: "outline",
+                size: "compact",
+                disabled: dispatch.isPending,
+                onClick: () => {
                   dispatch.mutate({ type: "cancel_event_watch", sessionId });
-                }}
-              >
-                Cancel
-              </Button>
-            </div>
+                },
+              }}
+            >
+              Waiting for {watchedTargets(eventWatch.filter)}. MergeTray will wake this session when
+              there's news.
+            </Notice>
           )}
           {session.state === "idle" && eventWatch?.status === "stopped" && (
-            <p role="status">{eventWatch.reason}</p>
+            <Notice>{eventWatch.reason}</Notice>
           )}
           {starting === null &&
             session.stateDetail !== null &&
@@ -2557,9 +2559,15 @@ const TranscriptItem = memo(function TranscriptItem({
     case "warning":
       return <Notice tone="warning">{item.text}</Notice>;
     case "user_message":
+      if (isWakeMessage(item.text))
+        return (
+          <Notice tone="neutral" detail={item.text}>
+            MergeTray woke this session.
+          </Notice>
+        );
       return (
         <div className="message message-user">
-          <span className="message-author">{isWakeMessage(item.text) ? "MergeTray" : "You"}</span>
+          <span className="message-author">You</span>
           <div className="prompt-content">
             <Prose text={item.text} />
             <CopyMessage text={item.text} prompt />

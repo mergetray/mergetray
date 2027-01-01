@@ -432,7 +432,7 @@ Read MergeTray's recorded event feed in strictly increasing sequence order (comp
 
 **Ordinary** · read-only · `(after?, kinds?, limit?, runIds?, scope?, sessionIds?, streamIds?, timeoutSeconds?, workflowIds?)`
 
-Wait for matching MergeTray events after a sequence cursor using bounded event-driven long polling (no busy-polling). Returns immediately if matching events already exist after cursor, wakes as soon as a matching event commits (completed turns, failures, approval requests, workflow transitions, PR changes), or returns timedOut: true with the advanced cursor after timeoutSeconds (max 30s).
+Wait for matching MergeTray events after a sequence cursor using bounded event-driven long polling (no busy-polling). Returns immediately if matching events already exist after cursor, wakes as soon as a matching event commits (completed turns, failures, approval requests, workflow transitions, PR changes), or returns timedOut: true with the advanced cursor after timeoutSeconds (max 30s). For anything longer than one call, use watch_events and end your turn instead of calling this repeatedly, unless this session is running a workflow step.
 
 ### `watch_events`
 

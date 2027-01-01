@@ -270,7 +270,9 @@ it("says what an idle session waits for, and cancels it", async () => {
 
   detail.summary.session.state = "idle";
   await remount();
-  expect(host.textContent).toContain("Waiting for 2 sessions and 1 stream");
+  expect(host.textContent).toContain(
+    "Waiting for 2 sessions and 1 stream. MergeTray will wake this session when there's news.",
+  );
   const cancel = [...host.querySelectorAll("button")].find((b) => b.textContent === "Cancel");
   await update(() => cancel?.click());
   expect(mutate).toHaveBeenCalledWith({ type: "cancel_event_watch", sessionId: "session" });
@@ -310,9 +312,16 @@ it("shows a wakeup as from MergeTray, not the person", async () => {
     },
   ];
   await mountSession();
-  expect(
-    [...host.querySelectorAll(".message-user .message-author")].map((el) => el.textContent),
-  ).toEqual(["You", "MergeTray"]);
+  expect([...host.querySelectorAll(".message-user .prose")].map((el) => el.textContent)).toEqual([
+    "MergeTray: fix the sidebar",
+  ]);
+  expect(host.textContent).toContain("MergeTray woke this session.");
+  expect(host.textContent).not.toContain("session_failed");
+  const details = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent === "Show details",
+  );
+  await update(() => details?.click());
+  expect(host.textContent).toContain("session_failed");
 });
 
 it("follows content growth until the reader scrolls up and resumes at the bottom", async () => {
