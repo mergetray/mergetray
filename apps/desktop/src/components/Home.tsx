@@ -10,6 +10,7 @@ import {
 } from "../lib/tree";
 import { useMutation } from "@tanstack/react-query";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -67,7 +68,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { StatusDot } from "./StatusDot";
 import { Menu } from "./Menu";
 import { OverviewPulls } from "./OverviewPulls";
-import { LiveGraph } from "./LiveGraph";
+import { createLinkedStream, LiveGraph, type LinkedStream } from "./LiveGraph";
 import { snoozeItems } from "./AttentionMenu";
 import { useTopLayerPopover } from "./useTopLayerPopover";
 
@@ -185,15 +186,21 @@ export function Home({
     };
   }, [now]);
   const [retained, setRetained] = useState<AttentionPlacement[]>([]);
-  /** The stream under the pointer, in the graph or the list, marked in both. */
-  const [linked, setLinked] = useState<string | null>(null);
+  /** The stream under the pointer, in the graph or the list, synced without re-rendering Home. */
+  const [linked] = useState(createLinkedStream);
+  useEffect(() => {
+    if (mode !== "inbox") linked.set(null);
+  }, [mode, linked]);
   const overviewRef = useRef<HTMLDivElement>(null);
-  useSharedNextMoveWidth(overviewRef);
-  const liveRetained = retained.filter((placement) =>
-    streams.some(
-      (summary) =>
-        summary.stream.id === placement.id && attentionActivity(summary) === placement.activity,
-    ),
+  const liveRetained = useMemo(
+    () =>
+      retained.filter((placement) =>
+        streams.some(
+          (summary) =>
+            summary.stream.id === placement.id && attentionActivity(summary) === placement.activity,
+        ),
+      ),
+    [retained, streams],
   );
   if (liveRetained.length !== retained.length) setRetained(liveRetained);
   const repoKeyById = useMemo(
@@ -201,6 +208,11 @@ export function Home({
       new Map(
         repositories.map((view) => [view.repository.id, repositoryWeaveKey(view.repository)]),
       ),
+    [repositories],
+  );
+  const repoNameById = useMemo(
+    () =>
+      new Map(repositories.map((view) => [view.repository.id, repositoryName(view.repository)])),
     [repositories],
   );
   const repositoryOptions = useMemo(() => {
@@ -213,8 +225,6 @@ export function Home({
       .sort((a, b) => a[1].localeCompare(b[1]))
       .map(([value, label]) => ({ value, label }));
   }, [repositories]);
-  // Memoized so Happening now relayouts only when the data or scope changes,
-  // not on every hover that re-renders Home.
   const scoped = useMemo(
     () =>
       streams.filter((s) => {
@@ -225,112 +235,242 @@ export function Home({
       }),
     [streams, repository, repoKeyById],
   );
-  const query = search.trim().toLowerCase();
-  const commonMatching = scoped.filter((s) => {
-    const pr = s.status.pullRequest;
-    return (
-      `${s.stream.title} ${s.stream.intent} ${pr?.number ?? ""}`.toLowerCase().includes(query) &&
-      (signal === "all" ||
-        (signal === "unread" ? s.status.unreadSources.length > 0 : s.status.group === signal)) &&
-      (checks === "all" || pr?.checks.state === checks) &&
-      (author === "all" ||
-        (author === "you" ? pr?.viewerIsAuthor === true : pr?.author === author)) &&
-      (prFact === "all" ||
-        (prFact === "conflicts"
-          ? pr?.mergeable === "conflicting"
-          : pr !== null && pr.basePullRequest !== null)) &&
-      (review === "all" ||
-        (review === "you"
-          ? s.status.pendingActions.some((a) => a.rule === "pr_review_requested_from_you")
-          : review.startsWith("reviewer:")
-            ? pr?.reviewRequestedFrom.includes(review.slice(9))
-            : review === "requested"
-              ? (pr?.reviewRequestedFrom.length ?? 0) > 0
-              : pr?.reviewDecision === review)) &&
-      (responsible === "all" ||
-        s.status.pendingActions.some((a) => a.responsible.kind === responsible))
+  const { inbox, snoozed, done, prs, team, groups } = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const commonMatching = scoped.filter((s) => {
+      const pr = s.status.pullRequest;
+      return (
+        `${s.stream.title} ${s.stream.intent} ${pr?.number ?? ""}`.toLowerCase().includes(query) &&
+        (signal === "all" ||
+          (signal === "unread" ? s.status.unreadSources.length > 0 : s.status.group === signal)) &&
+        (checks === "all" || pr?.checks.state === checks) &&
+        (author === "all" ||
+          (author === "you" ? pr?.viewerIsAuthor === true : pr?.author === author)) &&
+        (prFact === "all" ||
+          (prFact === "conflicts"
+            ? pr?.mergeable === "conflicting"
+            : pr !== null && pr.basePullRequest !== null)) &&
+        (review === "all" ||
+          (review === "you"
+            ? s.status.pendingActions.some((a) => a.rule === "pr_review_requested_from_you")
+            : review.startsWith("reviewer:")
+              ? pr?.reviewRequestedFrom.includes(review.slice(9))
+              : review === "requested"
+                ? (pr?.reviewRequestedFrom.length ?? 0) > 0
+                : pr?.reviewDecision === review)) &&
+        (responsible === "all" ||
+          s.status.pendingActions.some((a) => a.responsible.kind === responsible))
+      );
+    });
+    const matching = commonMatching.filter((s) =>
+      delivery === "all"
+        ? true
+        : delivery === "no_pr"
+          ? s.status.pullRequest === null
+          : delivery === "has_pr"
+            ? s.status.pullRequest !== null
+            : s.status.delivery === delivery,
     );
-  });
-  const matching = commonMatching.filter((s) =>
-    delivery === "all"
-      ? true
-      : delivery === "no_pr"
-        ? s.status.pullRequest === null
-        : delivery === "has_pr"
-          ? s.status.pullRequest !== null
-          : s.status.delivery === delivery,
+    const compare = (a: StreamSummary, b: StreamSummary) =>
+      (sort === "title"
+        ? a.stream.title.localeCompare(b.stream.title)
+        : sort === "updated"
+          ? b.lastActivityAt - a.lastActivityAt
+          : mode === "snoozed"
+            ? timedWake(a.status.snooze) - timedWake(b.status.snooze)
+            : mode === "done"
+              ? (b.status.lifecycle.changedAt ?? 0) - (a.status.lifecycle.changedAt ?? 0)
+              : overviewOrder(a, b)) || a.stream.id.localeCompare(b.stream.id);
+    const matchingIds = new Set(matching.map((s) => s.stream.id));
+    const classified = attentionGroups.map((group) => ({
+      ...group,
+      roots: group.roots
+        .filter((node) => matchingIds.has(node.summary.stream.id))
+        .sort((a, b) => compare(a.summary, b.summary)),
+    }));
+    const placed = liveRetained.reduce(
+      (currentGroups, placement) => placeAttentionGroups(matching, currentGroups, placement),
+      classified,
+    );
+    const inboxList = placed.flatMap((group) => group.roots.map((node) => node.summary));
+    const snoozedList = matching
+      .filter(
+        (s) =>
+          s.status.involvement === "yours" &&
+          s.status.snooze.effective !== null &&
+          s.status.lifecycle.state === "open",
+      )
+      .sort(compare);
+    const archived = { history, from: historyFrom, to: historyTo };
+    const doneList = doneStreams(matching, archivedWindow(archived, now)).sort(compare);
+    const prsList = hasPrStreams(commonMatching, prState, lifecycle).sort(compare);
+    const teamList = matching
+      .filter(
+        (s) =>
+          s.status.involvement === "team" &&
+          (s.status.lifecycle.state === "open" ||
+            (s.status.recentlyFinished &&
+              s.status.pullRequest !== null &&
+              s.status.pullRequest.state !== "open")),
+      )
+      .sort(compare);
+    const groupList =
+      mode === "inbox"
+        ? placed.map((group) => ({
+            value: group.key,
+            label: group.label,
+            rows: group.roots.map((node) => node.summary),
+          }))
+        : mode === "pr"
+          ? (["ready_to_merge", "in_review", "draft", "merged", "closed_without_merge"] as const)
+              .map((phase) => ({
+                value: phase,
+                label: DELIVERY_LABEL[phase],
+                rows: prsList.filter((s) => s.status.delivery === phase),
+              }))
+              .filter((group) => group.rows.length > 0)
+          : [
+              {
+                value: mode,
+                label:
+                  mode === "team"
+                    ? "Team"
+                    : mode === "snoozed"
+                      ? "Snoozed"
+                      : `Archived · ${archivedWindowLabel(archived)}`,
+                rows: mode === "team" ? teamList : mode === "snoozed" ? snoozedList : doneList,
+              },
+            ];
+    return {
+      inbox: inboxList,
+      snoozed: snoozedList,
+      done: doneList,
+      prs: prsList,
+      team: teamList,
+      groups: groupList,
+    };
+  }, [
+    scoped,
+    search,
+    signal,
+    checks,
+    author,
+    prFact,
+    review,
+    responsible,
+    delivery,
+    sort,
+    mode,
+    attentionGroups,
+    liveRetained,
+    history,
+    historyFrom,
+    historyTo,
+    now,
+    prState,
+    lifecycle,
+  ]);
+  const hasOverview = streams.length > 0 || streamsLoading;
+  const nextMoveKey = useMemo(() => {
+    if (!hasOverview || mode === "team") return mode;
+    const labels = new Set<string>();
+    for (const group of groups) {
+      for (const summary of group.rows) {
+        const label = nextMoveLabel(summary, mode, localDeviceId, remoteConnections);
+        if (label !== "") labels.add(label);
+      }
+    }
+    return `${mode}\0${[...labels].sort().join("\0")}`;
+  }, [hasOverview, mode, groups, localDeviceId, remoteConnections]);
+  const remeasureNextMoveWidth = useSharedNextMoveWidth(overviewRef, hasOverview, nextMoveKey);
+  const filterMeta = useMemo<
+    Record<
+      OverviewFilterKey,
+      { label: string; ariaLabel: string; anyLabel: string; options: readonly SelectOption[] }
+    >
+  >(
+    () => ({
+      signal: {
+        label: "Attention",
+        ariaLabel: "Attention filter",
+        anyLabel: "Attention: Any",
+        options: [{ value: "unread", label: "Unread" }, ...INBOX_GROUPS],
+      },
+      delivery: {
+        label: "Delivery",
+        ariaLabel: "Delivery filter",
+        anyLabel: "Delivery: Any",
+        options: [
+          { value: "has_pr", label: "Has PR" },
+          { value: "no_pr", label: "No PR" },
+          ...Object.entries(DELIVERY_LABEL).map(([value, label]) => ({ value, label })),
+        ],
+      },
+      review: {
+        label: "Review",
+        ariaLabel: "Review filter",
+        anyLabel: "Review: Any",
+        options: [
+          { value: "requested", label: "Requested" },
+          { value: "you", label: "Requested from you" },
+          ...[...new Set(scoped.flatMap((s) => s.status.pullRequest?.reviewRequestedFrom ?? []))]
+            .sort()
+            .map((login) => ({ value: `reviewer:${login}`, label: login })),
+          { value: "approved", label: "Approved" },
+          { value: "changes_requested", label: "Changes requested" },
+        ],
+      },
+      checks: {
+        label: "Checks",
+        ariaLabel: "Checks filter",
+        anyLabel: "Checks: Any",
+        options: [
+          { value: "failing", label: "Failing" },
+          { value: "pending", label: "Running" },
+          { value: "passing", label: "Passing" },
+          { value: "none", label: "None" },
+        ],
+      },
+      prFact: {
+        label: "PR facts",
+        ariaLabel: "PR facts filter",
+        anyLabel: "PR facts: Any",
+        options: [
+          { value: "conflicts", label: "Conflicts" },
+          { value: "stack", label: "Stack dependency" },
+        ],
+      },
+      author: {
+        label: "Author",
+        ariaLabel: "Author filter",
+        anyLabel: "Author: Any",
+        options: [
+          { value: "you", label: "You" },
+          ...[
+            ...new Set(
+              scoped.flatMap((s) =>
+                s.status.pullRequest?.author ? [s.status.pullRequest.author] : [],
+              ),
+            ),
+          ]
+            .sort()
+            .map((login) => ({ value: login, label: login })),
+        ],
+      },
+      responsible: {
+        label: "Responsible",
+        ariaLabel: "Responsibility filter",
+        anyLabel: "Responsible: Any",
+        options: [
+          { value: "you", label: "You" },
+          { value: "reviewers", label: "Reviewers" },
+          { value: "external", label: "External process" },
+        ],
+      },
+    }),
+    [scoped],
   );
-  const compare = (a: StreamSummary, b: StreamSummary) =>
-    (sort === "title"
-      ? a.stream.title.localeCompare(b.stream.title)
-      : sort === "updated"
-        ? b.lastActivityAt - a.lastActivityAt
-        : mode === "snoozed"
-          ? timedWake(a.status.snooze) - timedWake(b.status.snooze)
-          : mode === "done"
-            ? (b.status.lifecycle.changedAt ?? 0) - (a.status.lifecycle.changedAt ?? 0)
-            : overviewOrder(a, b)) || a.stream.id.localeCompare(b.stream.id);
-  const matchingIds = new Set(matching.map((s) => s.stream.id));
-  const classified = attentionGroups.map((group) => ({
-    ...group,
-    roots: group.roots
-      .filter((node) => matchingIds.has(node.summary.stream.id))
-      .sort((a, b) => compare(a.summary, b.summary)),
-  }));
-  const placed = liveRetained.reduce(
-    (groups, placement) => placeAttentionGroups(matching, groups, placement),
-    classified,
-  );
-  const inbox = placed.flatMap((group) => group.roots.map((node) => node.summary));
-  const snoozed = matching
-    .filter(
-      (s) =>
-        s.status.involvement === "yours" &&
-        s.status.snooze.effective !== null &&
-        s.status.lifecycle.state === "open",
-    )
-    .sort(compare);
-  const archived = { history, from: historyFrom, to: historyTo };
-  const done = doneStreams(matching, archivedWindow(archived, now)).sort(compare);
-  const prs = hasPrStreams(commonMatching, prState, lifecycle).sort(compare);
-  const team = matching
-    .filter(
-      (s) =>
-        s.status.involvement === "team" &&
-        (s.status.lifecycle.state === "open" ||
-          (s.status.recentlyFinished &&
-            s.status.pullRequest !== null &&
-            s.status.pullRequest.state !== "open")),
-    )
-    .sort(compare);
-  const groups =
-    mode === "inbox"
-      ? placed.map((group) => ({
-          value: group.key,
-          label: group.label,
-          rows: group.roots.map((node) => node.summary),
-        }))
-      : mode === "pr"
-        ? (["ready_to_merge", "in_review", "draft", "merged", "closed_without_merge"] as const)
-            .map((phase) => ({
-              value: phase,
-              label: DELIVERY_LABEL[phase],
-              rows: prs.filter((s) => s.status.delivery === phase),
-            }))
-            .filter((group) => group.rows.length > 0)
-        : [
-            {
-              value: mode,
-              label:
-                mode === "team"
-                  ? "Team"
-                  : mode === "snoozed"
-                    ? "Snoozed"
-                    : `Archived · ${archivedWindowLabel(archived)}`,
-              rows: mode === "team" ? team : mode === "snoozed" ? snoozed : done,
-            },
-          ];
-  if (streams.length === 0 && !streamsLoading) {
+  if (!hasOverview) {
     return (
       <>
         {chrome !== null && (
@@ -347,88 +487,6 @@ export function Home({
       </>
     );
   }
-  const filterMeta: Record<
-    OverviewFilterKey,
-    { label: string; ariaLabel: string; anyLabel: string; options: readonly SelectOption[] }
-  > = {
-    signal: {
-      label: "Attention",
-      ariaLabel: "Attention filter",
-      anyLabel: "Attention: Any",
-      options: [{ value: "unread", label: "Unread" }, ...INBOX_GROUPS],
-    },
-    delivery: {
-      label: "Delivery",
-      ariaLabel: "Delivery filter",
-      anyLabel: "Delivery: Any",
-      options: [
-        { value: "has_pr", label: "Has PR" },
-        { value: "no_pr", label: "No PR" },
-        ...Object.entries(DELIVERY_LABEL).map(([value, label]) => ({ value, label })),
-      ],
-    },
-    review: {
-      label: "Review",
-      ariaLabel: "Review filter",
-      anyLabel: "Review: Any",
-      options: [
-        { value: "requested", label: "Requested" },
-        { value: "you", label: "Requested from you" },
-        ...[...new Set(scoped.flatMap((s) => s.status.pullRequest?.reviewRequestedFrom ?? []))]
-          .sort()
-          .map((login) => ({ value: `reviewer:${login}`, label: login })),
-        { value: "approved", label: "Approved" },
-        { value: "changes_requested", label: "Changes requested" },
-      ],
-    },
-    checks: {
-      label: "Checks",
-      ariaLabel: "Checks filter",
-      anyLabel: "Checks: Any",
-      options: [
-        { value: "failing", label: "Failing" },
-        { value: "pending", label: "Running" },
-        { value: "passing", label: "Passing" },
-        { value: "none", label: "None" },
-      ],
-    },
-    prFact: {
-      label: "PR facts",
-      ariaLabel: "PR facts filter",
-      anyLabel: "PR facts: Any",
-      options: [
-        { value: "conflicts", label: "Conflicts" },
-        { value: "stack", label: "Stack dependency" },
-      ],
-    },
-    author: {
-      label: "Author",
-      ariaLabel: "Author filter",
-      anyLabel: "Author: Any",
-      options: [
-        { value: "you", label: "You" },
-        ...[
-          ...new Set(
-            scoped.flatMap((s) =>
-              s.status.pullRequest?.author ? [s.status.pullRequest.author] : [],
-            ),
-          ),
-        ]
-          .sort()
-          .map((login) => ({ value: login, label: login })),
-      ],
-    },
-    responsible: {
-      label: "Responsible",
-      ariaLabel: "Responsibility filter",
-      anyLabel: "Responsible: Any",
-      options: [
-        { value: "you", label: "You" },
-        { value: "reviewers", label: "Reviewers" },
-        { value: "external", label: "External process" },
-      ],
-    },
-  };
   const secondaryKeys = popoverFilterKeys(mode);
   const activeSecondary = activePopoverFilters(state, mode);
 
@@ -478,12 +536,7 @@ export function Home({
         />
       </div>
       {mode === "inbox" && (
-        <LiveGraph
-          streams={scoped}
-          onSelectStream={onSelectStream}
-          highlightId={linked}
-          onHoverStream={setLinked}
-        />
+        <LiveGraph streams={scoped} onSelectStream={onSelectStream} linked={linked} />
       )}
       <div className="overview-toolbar">
         <div className="overview-toolbar-filters">
@@ -668,13 +721,13 @@ export function Home({
                       : [{ key: "all", label: null, rows: group.rows }]
                   }
                   streams={streams}
-                  repositories={repositories}
+                  repoNameById={repoNameById}
                   localDeviceId={localDeviceId}
                   remoteConnections={remoteConnections}
                   onSelectStream={onSelectStream}
                   onOpenSource={onOpenSource}
-                  linkedId={mode === "inbox" ? linked : null}
-                  onLink={mode === "inbox" ? setLinked : undefined}
+                  linked={mode === "inbox" ? linked : undefined}
+                  onLayoutChange={remeasureNextMoveWidth}
                   onRead={(summary) => {
                     if (mode !== "inbox") return;
                     const placement = {
@@ -734,40 +787,96 @@ function OverviewTabs({
   );
 }
 
+/** Text rendered inside `.overview-next-content`, used to detect width-affecting changes. */
+function nextMoveLabel(
+  summary: StreamSummary,
+  mode: Mode,
+  localDeviceId: DeviceId | undefined,
+  remoteConnections: readonly RemoteHostConnectionStatus[],
+): string {
+  const offlineDevice = offlineDeviceName(summary, localDeviceId, remoteConnections);
+  if (offlineDevice !== null) return `${offlineDevice} is offline`;
+  if (mode === "snoozed") return wakesText(summary.status.snooze, summary.stream.id);
+  if (mode === "done") return "Reactivate";
+  const next = nextMoveOf(summary);
+  if (next !== null) return next;
+  return summary.status.execution
+    .filter((s) => s.state === "working" || s.state === "starting")
+    .map((s) => `${SESSION_PROVIDERS[s.provider].name} is working`)
+    .join(", ");
+}
+
+function measureNextMoveWidth(root: HTMLElement | null) {
+  if (root === null) return;
+  let widest = 0;
+  for (const element of root.querySelectorAll(".overview-table .overview-next-content")) {
+    widest = Math.max(widest, element.scrollWidth);
+  }
+  const tableWidth = root.querySelector(".overview-table")?.clientWidth ?? 0;
+  const fitted = Math.ceil(widest) + 28;
+  const capped = tableWidth > 0 ? Math.min(fitted, Math.floor(tableWidth * 0.4)) : fitted;
+  const value = widest > 0 ? `${String(capped)}px` : "";
+  if (root.style.getPropertyValue("--overview-next-width") !== value)
+    root.style.setProperty("--overview-next-width", value);
+}
+
 /**
  * Sizes the Next move column to its widest entry across every group table, so
  * the columns line up from table to table, capped at 40% so Stream keeps room.
  * The cap is applied here because a fixed-layout table ignores a CSS width
  * that mixes pixels and percentages.
  */
-function useSharedNextMoveWidth(ref: RefObject<HTMLElement | null>) {
+function useSharedNextMoveWidth(
+  ref: RefObject<HTMLElement | null>,
+  active: boolean,
+  contentKey: string,
+): () => void {
+  const remeasure = useCallback(() => {
+    measureNextMoveWidth(ref.current);
+  }, [ref]);
+
   useLayoutEffect(() => {
+    if (!active) return;
+    measureNextMoveWidth(ref.current);
+  }, [ref, active, contentKey]);
+
+  useEffect(() => {
+    if (!active) return;
     const root = ref.current;
     if (root === null) return;
-    const measure = () => {
-      let widest = 0;
-      for (const element of root.querySelectorAll(".overview-table .overview-next-content")) {
-        widest = Math.max(widest, element.scrollWidth);
-      }
-      const tableWidth = root.querySelector(".overview-table")?.clientWidth ?? 0;
-      const fitted = Math.ceil(widest) + 28;
-      const capped = tableWidth > 0 ? Math.min(fitted, Math.floor(tableWidth * 0.4)) : fitted;
-      const value = widest > 0 ? `${String(capped)}px` : "";
-      if (root.style.getPropertyValue("--overview-next-width") !== value)
-        root.style.setProperty("--overview-next-width", value);
-    };
-    measure();
+    let cancelled = false;
+    let lastWidth = root.clientWidth;
     // Re-measure once web fonts load; jsdom has no FontFaceSet.
-    if ("fonts" in document) void document.fonts.ready.then(measure);
+    if ("fonts" in document) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measureNextMoveWidth(ref.current);
+      });
+    }
     // The cap follows the table's width, which also changes when the sidebar or
     // Oracle dock opens, closes, or is dragged. jsdom has no ResizeObserver.
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const width =
+        entry !== undefined && entry.contentRect.width > 0
+          ? Math.round(entry.contentRect.width)
+          : root.clientWidth;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      measureNextMoveWidth(root);
+    });
     observer.observe(root);
     return () => {
+      cancelled = true;
       observer.disconnect();
     };
-  });
+  }, [ref, active]);
+
+  return remeasure;
 }
 
 /** Shared row anatomy for attention and delivery phase groups. */
@@ -775,32 +884,76 @@ function OverviewTable({
   mode,
   sections,
   streams,
-  repositories,
+  repoNameById,
   localDeviceId,
   remoteConnections,
   onSelectStream,
   onOpenSource,
-  linkedId = null,
-  onLink,
+  linked,
+  onLayoutChange,
   onRead,
-}: Pick<HomeProps, "streams" | "repositories" | "onSelectStream" | "onOpenSource"> & {
+}: Pick<HomeProps, "streams" | "onSelectStream" | "onOpenSource"> & {
   mode: Mode;
   /** Row groups sharing one header and column layout; a labelled group gets a heading row. */
   sections: readonly { key: string; label: string | null; rows: readonly StreamSummary[] }[];
-  /** The stream marked on Happening now, and where row hovers report to it. */
-  linkedId?: string | null;
-  onLink?: ((id: string | null) => void) | undefined;
+  repoNameById: ReadonlyMap<RepositoryId, string>;
+  /** Shared hover link with Happening now, updated directly on rows without re-rendering. */
+  linked?: LinkedStream | undefined;
+  /** Called synchronously when folding changes the visible Next move entries. */
+  onLayoutChange?: (() => void) | undefined;
   localDeviceId: DeviceId | undefined;
   remoteConnections: readonly RemoteHostConnectionStatus[];
   onRead: (summary: StreamSummary) => void;
 }) {
   const dispatch = useDispatch();
   const settings = useSettings();
+  const tableRef = useRef<HTMLTableElement>(null);
+  const rowsByIdRef = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const markedRowRef = useRef<HTMLTableRowElement | null>(null);
   // Waiting sections folded from their heading, remembered across visits.
   const [folded, setFolded] = useState(storedCollapsedWaiting);
+  const didMountFoldRef = useRef(false);
   useEffect(() => {
     storeCollapsedWaiting(folded);
   }, [folded]);
+  useLayoutEffect(() => {
+    if (!didMountFoldRef.current) {
+      didMountFoldRef.current = true;
+      return;
+    }
+    onLayoutChange?.();
+  }, [folded, onLayoutChange]);
+  const applyLinked = useCallback((id: string | null) => {
+    const previous = markedRowRef.current;
+    const next = id === null ? null : (rowsByIdRef.current.get(id) ?? null);
+    if (previous !== null && previous !== next) previous.classList.remove("overview-linked");
+    if (next !== null) next.classList.add("overview-linked");
+    markedRowRef.current = next;
+  }, []);
+  useLayoutEffect(() => {
+    const map = rowsByIdRef.current;
+    map.clear();
+    const table = tableRef.current;
+    if (table !== null) {
+      for (const row of table.querySelectorAll<HTMLTableRowElement>("tr[data-stream-id]")) {
+        const id = row.dataset["streamId"];
+        if (id !== undefined) map.set(id, row);
+      }
+    }
+    applyLinked(linked?.get() ?? null);
+  });
+  useEffect(() => {
+    if (linked === undefined) {
+      applyLinked(null);
+      return;
+    }
+    applyLinked(linked.get());
+    const unsubscribe = linked.subscribe(applyLinked);
+    return () => {
+      unsubscribe();
+      applyLinked(null);
+    };
+  }, [linked, applyLinked]);
   const toggleFolded = (key: string) => {
     setFolded((current) => {
       const next = new Set(current);
@@ -849,7 +1002,7 @@ function OverviewTable({
         <ErrorNotice error={apiErrorOf(markRead.error ?? dispatch.error)} />
       )}
       <div className="overview-table-wrap">
-        <table className="overview-table">
+        <table className="overview-table" ref={tableRef}>
           <thead>
             <tr>
               <th>Stream</th>
@@ -907,7 +1060,11 @@ function OverviewTable({
                   const snooze = status.snooze.effective;
                   const parent =
                     stream.parentId === null ? undefined : streamsById.get(stream.parentId);
-                  const place = `${parent ? `${parent.stream.title} › ` : ""}${repositoryOf(repositories, stream.repositoryId)}`;
+                  const repoLabel =
+                    stream.repositoryId === null
+                      ? "No repository"
+                      : (repoNameById.get(stream.repositoryId) ?? "No repository");
+                  const place = `${parent ? `${parent.stream.title} › ` : ""}${repoLabel}`;
                   const next = offline ? null : nextMoveOf(summary);
                   const wakes = mode === "snoozed" ? wakesText(status.snooze, stream.id) : "";
                   const working = offline
@@ -925,22 +1082,22 @@ function OverviewTable({
                   return (
                     <tr
                       key={stream.id}
+                      data-stream-id={stream.id}
                       onMouseEnter={
-                        onLink &&
+                        linked &&
                         (() => {
-                          onLink(stream.id);
+                          linked.set(stream.id);
                         })
                       }
                       onMouseLeave={
-                        onLink &&
+                        linked &&
                         (() => {
-                          onLink(null);
+                          linked.clear(stream.id);
                         })
                       }
                       className={[
                         unread ? "overview-unread" : "overview-read",
                         offline && "overview-offline",
-                        linkedId === stream.id && "overview-linked",
                       ]
                         .filter(Boolean)
                         .join(" ")}
@@ -1213,12 +1370,6 @@ function OverviewDelivery({ summary }: { summary: StreamSummary }) {
       </span>
     </div>
   );
-}
-
-/** The name of a stream's repository, or "No repository" when it has none or it's gone. */
-function repositoryOf(repositories: readonly RepositoryView[], id: RepositoryId | null): string {
-  const repository = repositories.find((view) => view.repository.id === id)?.repository;
-  return repository === undefined ? "No repository" : repositoryName(repository);
 }
 
 interface FilterFacetMeta {
