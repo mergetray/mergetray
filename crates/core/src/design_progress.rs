@@ -178,6 +178,17 @@ fn tool_line(name: &str, detail: Option<&str>) -> Option<String> {
     let line = match own.to_lowercase().as_str() {
         "toolsearch" | "tool_search" => return None,
         "restart_preview" => "Restarting preview".to_owned(),
+        // MergeTray's own tools, worded as the transcript words them.
+        "read_context" => "Reading the context doc".to_owned(),
+        "edit_context" => "Updating the context doc".to_owned(),
+        "add_context_comment" => "Commenting on the context doc".to_owned(),
+        "list_context_comments" => "Reading the context comments".to_owned(),
+        "start_building" => "Starting the build".to_owned(),
+        "get_stream" => "Checking the stream".to_owned(),
+        "get_stream_git_status" => "Checking the stream's Git status".to_owned(),
+        "get_pull_request" => "Checking the pull request".to_owned(),
+        "list_review_comments" => "Reading the review comments".to_owned(),
+        "update_review_comment" => "Updating a review comment".to_owned(),
         "read" | "view" | "read_file" | "open" if notes => "Reading its notes".to_owned(),
         "read" | "view" | "read_file" | "open" => file.map_or_else(
             || "Reading files".to_owned(),
@@ -753,9 +764,42 @@ mod tests {
     #[test]
     fn another_tool_reads_as_its_own_name_in_words() {
         assert_eq!(
-            line(&tool("mcp__mergetray__get_stream", "")).as_deref(),
-            Some("Using get stream")
+            line(&tool("mcp__linear__create_issue", "")).as_deref(),
+            Some("Using create issue")
         );
+    }
+
+    #[test]
+    fn mergetrays_own_tools_read_as_what_they_do_from_any_agent() {
+        for (name, expected) in [
+            ("mcp__mergetray__read_context", "Reading the context doc"),
+            ("mergetray.edit_context", "Updating the context doc"),
+            ("add_context_comment", "Commenting on the context doc"),
+            (
+                "mcp__mergetray__list_context_comments",
+                "Reading the context comments",
+            ),
+            ("mcp__mergetray__start_building", "Starting the build"),
+            ("mcp__mergetray__get_stream", "Checking the stream"),
+            (
+                "mcp__mergetray__get_stream_git_status",
+                "Checking the stream's Git status",
+            ),
+            (
+                "mcp__mergetray__get_pull_request",
+                "Checking the pull request",
+            ),
+            (
+                "mcp__mergetray__list_review_comments",
+                "Reading the review comments",
+            ),
+            (
+                "mcp__mergetray__update_review_comment",
+                "Updating a review comment",
+            ),
+        ] {
+            assert_eq!(line(&tool(name, "")).as_deref(), Some(expected), "{name}");
+        }
     }
 
     #[test]

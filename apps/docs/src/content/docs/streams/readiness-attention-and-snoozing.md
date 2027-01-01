@@ -20,6 +20,8 @@ An **Issue** stream stays in Planning: it never builds itself. Once it has a tit
 | Waiting   | The next step belongs elsewhere, such as running checks or a requested review.                                                           |
 | Idle      | There’s no current action or running work driving the stream. You can still start another session.                                       |
 
+A working stream says which workflow step it's on and what its agent is doing right now, such as **Address comments · running the core tests**, in the sidebar, the stream header, and Overview's **Next move** column. It updates as the agent works, and says only which agent is working until the agent has done something.
+
 The Inbox and the sidebar's **Attention** grouping split **Waiting** into folders by what each stream waits on: **Waiting for review** (reviewers you asked, people or bots), **CI running**, **Merging** (the merge queue or auto-merge), **Waiting on the PR below** (a stacked pull request's base hasn't merged), **Being built** (an Issue whose BUILD stream is open), **Waiting for other work** (an idle agent that [asked to be woken](/docs/agents/what-agents-can-do-in-mergetray/#wait-for-updates-and-run-workflows) when other work has news), **Waiting on the author** (someone else's pull request you reviewed), and **Blocked on GitHub** (GitHub hasn't caught up with a push or decided whether it can merge). Click a folder's heading to fold it.
 
 A bold title means something in the stream is unread. Opening the stream marks it read, but reading never moves a stream out of **Needs you**. It leaves when you act or the reason goes away:

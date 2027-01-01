@@ -542,3 +542,145 @@ fn build_it_without_a_workflow_asks_to_keep_the_context_current() {
     // The brief says it once; the prompt doesn't repeat it.
     assert!(!prompt.contains(KEEP_CONTEXT), "{prompt}");
 }
+
+/// A Build turn opens with tool lookups after reading a file. The stream still
+/// says what the agent did last, and an open view hears about it, so it
+/// updates without polling.
+#[test]
+fn a_build_turn_says_what_the_agent_is_doing_and_views_hear_it() {
+    use mergetray_core::ChangeNotifier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let worktrees = tempfile::tempdir().unwrap();
+    let notified = Arc::new(AtomicBool::new(false));
+    let mut core_deps = deps(github.clone(), clock.clone(), worktrees.path());
+    let flag = Arc::clone(&notified);
+    core_deps.on_change = Some(ChangeNotifier(Arc::new(move || {
+        flag.store(true, Ordering::SeqCst);
+    })));
+    let h = Harness {
+        core: Arc::new(Core::open_in_memory(core_deps).unwrap()),
+        github,
+        clock,
+        dirs: Vec::new(),
+        worktrees,
+    };
+    let fixture = h.register_clone("start-building");
+    let stream = h.create("Build from chat", Some(fixture.repository), None);
+    let session = h
+        .start_with(stream, SessionProvider::ClaudeCode, "reply Planned", false)
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let _built = start_building(&h, agent(&session), stream).unwrap();
+    assert_eq!(cursor(&h, stream).as_deref(), Some("build"));
+
+    let _working = h
+        .follow_up(session.id, "tools-hang crates/core/src/readiness.rs")
+        .unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let next_action = || {
+        h.core
+            .list_streams()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.stream.id == stream)
+            .unwrap()
+            .readiness
+            .next_action
+    };
+    // As the interface does: read the streams again only when told something changed.
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen != "Build · reading readiness.rs" {
+        assert!(
+            Instant::now() < deadline,
+            "a view never heard what the agent is doing; it last showed {seen:?}, and now {:?}",
+            next_action()
+        );
+        if notified.swap(false, Ordering::SeqCst) {
+            seen = next_action();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _interrupted = h
+        .dispatch(Action::InterruptSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _stopped = h.wait_for_state(session.id, SessionState::Interrupted);
+}
+
+/// An in-progress command shows in the working label while it is still
+/// running, and notifies open views so they update without waiting for the
+/// command to finish.
+#[test]
+fn an_in_progress_command_shows_while_running_and_notifies_views() {
+    use mergetray_core::ChangeNotifier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let github = Arc::new(FakeGitHub::default());
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(1_800_000_000_000)));
+    let worktrees = tempfile::tempdir().unwrap();
+    let notified = Arc::new(AtomicBool::new(false));
+    let mut core_deps = deps(github.clone(), clock.clone(), worktrees.path());
+    let flag = Arc::clone(&notified);
+    core_deps.on_change = Some(ChangeNotifier(Arc::new(move || {
+        flag.store(true, Ordering::SeqCst);
+    })));
+    let h = Harness {
+        core: Arc::new(Core::open_in_memory(core_deps).unwrap()),
+        github,
+        clock,
+        dirs: Vec::new(),
+        worktrees,
+    };
+    let fixture = h.register_clone("start-building");
+    let stream = h.create("Build with live command", Some(fixture.repository), None);
+    let session = h
+        .start_with(stream, SessionProvider::ClaudeCode, "reply Planned", false)
+        .unwrap();
+    let _idle = h.wait_for_state(session.id, SessionState::Idle);
+    let _built = start_building(&h, agent(&session), stream).unwrap();
+    assert_eq!(cursor(&h, stream).as_deref(), Some("build"));
+
+    let _working = h
+        .follow_up(session.id, "command-hang Running the core tests")
+        .unwrap();
+    let _working = h.wait_for_state(session.id, SessionState::Working);
+    let next_action = || {
+        h.core
+            .list_streams()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.stream.id == stream)
+            .unwrap()
+            .readiness
+            .next_action
+    };
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen != "Build · running the core tests" {
+        assert!(
+            Instant::now() < deadline,
+            "a view never heard the in-progress command; it last showed {seen:?}, and now {:?}",
+            next_action()
+        );
+        if notified.swap(false, Ordering::SeqCst) {
+            seen = next_action();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        h.detail(stream).summary.readiness.next_action,
+        "Build · running the core tests"
+    );
+
+    let _interrupted = h
+        .dispatch(Action::InterruptSession {
+            session_id: session.id,
+        })
+        .unwrap();
+    let _stopped = h.wait_for_state(session.id, SessionState::Interrupted);
+    assert_ne!(next_action(), "Build · running the core tests");
+}

@@ -1318,7 +1318,7 @@ export function createAttachedWorkflowsMock(
       }
     },
     /** What the sidebar shows, as readiness does in the core. */
-    activity(streamId: string): { busy: boolean; text: string } | null {
+    activity(streamId: string): { busy: boolean; step: string; text: string } | null {
       const run = runs.get(streamId);
       if (run === undefined) return null;
       const activeRule =
@@ -1328,9 +1328,9 @@ export function createAttachedWorkflowsMock(
         run.definition.nodes.find((node) => node.id === run.cursor)?.label ??
         "";
       if (run.state === "running" || run.state === "ready")
-        return { busy: true, text: `Workflow: ${label}` };
+        return { busy: true, step: label, text: `Workflow: ${label}` };
       if (run.state === "needs_you" && run.detail !== null)
-        return { busy: false, text: run.detail };
+        return { busy: false, step: label, text: run.detail };
       return null;
     },
   };

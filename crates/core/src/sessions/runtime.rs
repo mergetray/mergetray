@@ -49,6 +49,10 @@ pub(crate) struct SessionRuntime {
     codex_quota_reset: Mutex<Option<Timestamp>>,
     /// Agent messages being written, per session: item id → text so far.
     streaming: Mutex<HashMap<SessionId, Vec<StreamingText>>>,
+    /// What each session's agent is currently doing (including in-progress
+    /// items not yet saved to `session_items`), keyed with its turn id, so
+    /// views show live work and hear when the line changes, and only then.
+    doing: Mutex<HashMap<SessionId, (String, String)>>,
     /// Dingus sessions whose current turn was said aloud.
     spoken: Mutex<HashSet<SessionId>>,
     /// How each agent message of a spoken turn is split, by session and item.
@@ -300,6 +304,7 @@ impl SessionRuntime {
             tokens: AtomicU64::new(1),
             codex_quota_reset: Mutex::new(None),
             streaming: Mutex::new(HashMap::new()),
+            doing: Mutex::new(HashMap::new()),
             spoken: Mutex::new(HashSet::new()),
             voices: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
@@ -708,6 +713,9 @@ impl SessionRuntime {
     /// Drops buffered streaming text and per-item voice splitters without
     /// changing whether the incoming turn is spoken.
     pub(super) fn clear_streaming_buffers(&self, session_id: SessionId) {
+        if let Ok(mut doing) = self.doing.lock() {
+            let _removed = doing.remove(&session_id);
+        }
         if let Ok(mut streaming) = self.streaming.lock() {
             let had_entries = streaming
                 .remove(&session_id)
@@ -729,6 +737,9 @@ impl SessionRuntime {
     /// Forgets text being written for a session (its turn ended), and whether
     /// that turn was spoken: the next turn is typed unless a person says it.
     pub(crate) fn clear_streaming(&self, session_id: SessionId) {
+        if let Ok(mut doing) = self.doing.lock() {
+            let _removed = doing.remove(&session_id);
+        }
         if let Ok(mut streaming) = self.streaming.lock() {
             let had_entries = streaming
                 .remove(&session_id)
@@ -910,10 +921,54 @@ impl SessionRuntime {
         {
             entries.retain(|entry| entry.item_id != record.item_id);
         }
+        let notify = self.note_doing(session_id, &record.turn_id, &record.item);
         self.send(session_id, SessionEvent::ItemCompleted { record });
         if opened_pr {
             self.wake_pull_request_sync();
         }
+        // A working stream says what its agent is doing (`readiness`), from
+        // its live and saved items: tell views when that changes, so they
+        // refresh without polling. Viewers of the session already have the item.
+        if notify {
+            self.notify_change();
+        }
+    }
+
+    /// What `session_id` is doing right now in `turn_id`, if observed live in
+    /// this process (including in-progress commands and tools not yet written
+    /// to `session_items`).
+    pub(crate) fn doing_for(&self, session_id: SessionId, turn_id: &str) -> Option<String> {
+        let doing = self.doing.lock().ok()?;
+        let (active_turn, line) = doing.get(&session_id)?;
+        (active_turn == turn_id).then(|| line.clone())
+    }
+
+    /// Records what the session's agent is doing in `turn_id` from `item`;
+    /// true when that changes what views should show.
+    pub(super) fn note_doing(
+        &self,
+        session_id: SessionId,
+        turn_id: &str,
+        item: &super::SessionItem,
+    ) -> bool {
+        crate::design_progress::status_line(item)
+            .is_some_and(|line| self.doing_changed(session_id, turn_id, &line))
+    }
+
+    pub(super) fn notify_change(&self) {
+        if let Some(notify) = &self.on_change {
+            (notify.0)();
+        }
+    }
+
+    /// Records `line` as what the session's agent is doing in `turn_id`;
+    /// true when that's news.
+    fn doing_changed(&self, session_id: SessionId, turn_id: &str, line: &str) -> bool {
+        let Ok(mut doing) = self.doing.lock() else {
+            return true;
+        };
+        let now = (turn_id.to_owned(), line.to_owned());
+        doing.insert(session_id, now.clone()) != Some(now)
     }
 
     pub(crate) fn item_started(&self, session_id: SessionId, params: &Value) {
@@ -936,6 +991,10 @@ impl SessionRuntime {
                 });
             }
         }
+        let notify = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .is_some_and(|turn_id| self.note_doing(session_id, turn_id, &normalized));
         self.send(
             session_id,
             SessionEvent::ItemStarted {
@@ -943,6 +1002,9 @@ impl SessionRuntime {
                 item: normalized,
             },
         );
+        if notify {
+            self.notify_change();
+        }
     }
 
     pub(crate) fn agent_delta(&self, session_id: SessionId, params: &Value) {

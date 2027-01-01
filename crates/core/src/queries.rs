@@ -23,6 +23,7 @@ use crate::pulls::PullRequest;
 use crate::pulls::store as pull_store;
 use crate::readiness::{self, Facts, Readiness, ReadinessCounts, SessionFact, StreamRef};
 use crate::service::Core;
+use crate::sessions::runtime::SessionRuntime;
 use crate::sessions::store as session_store;
 use crate::sessions::{Approval, Session, SessionItemRecord, SessionTurn};
 use crate::sources::parse_reference;
@@ -383,6 +384,7 @@ impl Core {
             &crate::snooze::load(&conn, now)?,
             local_changes,
             &probed_heads,
+            Some(self.sessions.as_ref()),
         )?
         .0)
     }
@@ -583,6 +585,23 @@ impl Core {
         Ok(detail)
     }
 
+    fn tree_summaries_for(
+        &self,
+        conn: &Connection,
+        id: StreamId,
+        local_changes: Option<Result<readiness::LocalChangesFact, String>>,
+        probed_head: Option<(String, String)>,
+    ) -> Result<TreeSummariesWithPulls, CoreError> {
+        tree_summaries_with_code_and_pulls(
+            conn,
+            self.now(),
+            id,
+            local_changes,
+            probed_head,
+            Some(self.sessions.as_ref()),
+        )
+    }
+
     fn load_stream_detail(
         &self,
         id: StreamId,
@@ -591,13 +610,7 @@ impl Core {
         let conn = self.lock()?;
         let probed_head = observed.head.zip(observed.head_tree);
         let (summaries, mut pull_requests, fixed_review_threads_by_stream) =
-            tree_summaries_with_code_and_pulls(
-                &conn,
-                self.now(),
-                id,
-                observed.readiness,
-                probed_head,
-            )?;
+            self.tree_summaries_for(&conn, id, observed.readiness, probed_head)?;
         let by_id: HashMap<StreamId, &StreamSummary> = summaries
             .iter()
             .map(|summary| (summary.stream.id, summary))
@@ -817,10 +830,20 @@ impl Core {
 
         let conn = self.lock()?;
         let linked_ids = db::streams_linked_to(&conn, source.kind(), &source.external_id())?;
-        let linked_streams = all_summaries(&conn, self.now())?
-            .into_iter()
-            .filter(|summary| linked_ids.contains(&summary.stream.id))
-            .collect();
+        let now = self.now();
+        let linked_streams = summaries_with_pulls(
+            &conn,
+            now,
+            None,
+            &crate::snooze::load(&conn, now)?,
+            HashMap::new(),
+            &HashMap::new(),
+            Some(self.sessions.as_ref()),
+        )?
+        .0
+        .into_iter()
+        .filter(|summary| linked_ids.contains(&summary.stream.id))
+        .collect();
         let matched_repository_id =
             db::find_repository_by_repo(&conn, &issue.repo)?.map(|repository| repository.id);
         Ok(SourceResolution {
@@ -1507,7 +1530,7 @@ impl StreamRuleContext {
     ) -> Result<Self, CoreError> {
         let probed_head = probed_head_from_cached(conn, stream_id, observation)?;
         let (summaries, mut pulls, _) =
-            tree_summaries_with_code_and_pulls(conn, now, stream_id, None, probed_head)?;
+            tree_summaries_with_code_and_pulls(conn, now, stream_id, None, probed_head, None)?;
         let summary = summaries
             .into_iter()
             .find(|summary| summary.stream.id == stream_id)
@@ -1549,6 +1572,7 @@ impl StreamRuleContext {
             &snoozes,
             HashMap::new(),
             &probed_heads,
+            None,
         )?;
         let wanted: HashSet<StreamId> = stream_ids.iter().copied().collect();
         let mut contexts = HashMap::with_capacity(wanted.len());
@@ -1721,6 +1745,7 @@ fn status_occurrences(
     rows.collect::<Result<_, _>>().map_err(CoreError::from)
 }
 
+#[cfg(test)]
 fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>, CoreError> {
     Ok(summaries_with_pulls(
         conn,
@@ -1729,6 +1754,7 @@ fn all_summaries(conn: &Connection, now: Timestamp) -> Result<Vec<StreamSummary>
         &crate::snooze::load(conn, now)?,
         HashMap::new(),
         &HashMap::new(),
+        None,
     )?
     .0)
 }
@@ -1884,7 +1910,7 @@ fn tree_summaries(
     now: Timestamp,
     id: StreamId,
 ) -> Result<Vec<StreamSummary>, CoreError> {
-    Ok(tree_summaries_with_code_and_pulls(conn, now, id, None, None)?.0)
+    Ok(tree_summaries_with_code_and_pulls(conn, now, id, None, None, None)?.0)
 }
 
 type TreeSummariesWithPulls = (
@@ -1899,6 +1925,7 @@ fn tree_summaries_with_code_and_pulls(
     id: StreamId,
     local_changes: Option<Result<readiness::LocalChangesFact, String>>,
     probed_head: Option<(String, String)>,
+    runtime: Option<&SessionRuntime>,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let tree = crate::snooze::tree(conn, id)?;
     if tree.is_empty() {
@@ -1912,6 +1939,7 @@ fn tree_summaries_with_code_and_pulls(
         &crate::snooze::load_tree(conn, now, id)?,
         local_changes.map(|code| (id, code)).into_iter().collect(),
         &probed_heads,
+        runtime,
     )
 }
 
@@ -1941,9 +1969,10 @@ fn summaries_with_pulls(
     snoozes: &HashMap<StreamId, crate::status::SnoozeStatus>,
     local_changes: LocalChanges,
     probed_heads: &ProbedHeadTrees,
+    runtime: Option<&SessionRuntime>,
 ) -> Result<TreeSummariesWithPulls, CoreError> {
     let mut summaries = base_summaries(conn, now, scope, snoozes)?;
-    let mut inputs = ReadinessInputs::load(conn, now, scope, &summaries, probed_heads)?;
+    let mut inputs = ReadinessInputs::load(conn, now, scope, &summaries, probed_heads, runtime)?;
     inputs.local_changes.extend(local_changes);
     inputs.track_progress(&summaries);
     let catalog = crate::tasks::load(conn)?;
@@ -2819,6 +2848,7 @@ fn awaiting_pr_comments_by_stream(
 fn sessions_by_stream(
     conn: &Connection,
     scope: Option<&[StreamId]>,
+    runtime: Option<&SessionRuntime>,
 ) -> Result<HashMap<StreamId, Vec<SessionFact>>, CoreError> {
     let mut sessions: HashMap<StreamId, Vec<SessionFact>> = HashMap::new();
     let session_scope = scope.map(serde_json::to_string).transpose()?;
@@ -2874,15 +2904,45 @@ fn sessions_by_stream(
                 reviewed: row.get(6)?,
                 changed_files: row.get(7)?,
                 reviews,
+                doing: None,
                 watching: row.get(11)?,
             },
         ))
     })?;
     for row in rows {
-        let (stream_id, fact) = row?;
+        let (stream_id, mut fact) = row?;
+        fact.doing = doing_now(conn, &fact, runtime)?;
         sessions.entry(stream_id).or_default().push(fact);
     }
     Ok(sessions)
+}
+
+/// How many of a turn's newest items to look through for what its agent is doing.
+const DOING_ITEMS: u32 = 8;
+
+/// What a working session is doing now, in a few words, from its live
+/// in-progress activity or its current turn's latest saved items. Starting or
+/// saving a describable item notifies the interface, so this stays live
+/// without polling.
+fn doing_now(
+    conn: &Connection,
+    fact: &SessionFact,
+    runtime: Option<&SessionRuntime>,
+) -> Result<Option<String>, CoreError> {
+    if !matches!(
+        fact.state,
+        crate::sessions::SessionState::Working | crate::sessions::SessionState::Starting
+    ) {
+        return Ok(None);
+    }
+    let Some(turn_id) = fact.current_turn_id.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(live) = runtime.and_then(|runtime| runtime.doing_for(fact.id, turn_id)) {
+        return Ok(Some(live));
+    }
+    let items = session_store::describable_turn_items(conn, fact.id, turn_id, DOING_ITEMS)?;
+    Ok(items.iter().find_map(crate::design_progress::status_line))
 }
 
 impl ReadinessInputs {
@@ -2904,6 +2964,7 @@ impl ReadinessInputs {
         scope: Option<&[StreamId]>,
         summaries: &[StreamSummary],
         probed_heads: &ProbedHeadTrees,
+        runtime: Option<&SessionRuntime>,
     ) -> Result<Self, CoreError> {
         let scope_json = scope.map(serde_json::to_string).transpose()?;
         let mut repositories = HashMap::new();
@@ -2932,7 +2993,7 @@ impl ReadinessInputs {
             let environment = environment?;
             let _previous = environments.insert(environment.stream_id, environment);
         }
-        let sessions = sessions_by_stream(conn, scope)?;
+        let sessions = sessions_by_stream(conn, scope, runtime)?;
         let mut pull_requests: HashMap<StreamId, Vec<PullRequest>> = HashMap::new();
         let pulls = if let Some(ids) = scope {
             pull_store::for_streams(conn, ids)?

@@ -480,6 +480,45 @@ pub(crate) fn recent_items(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// How many of the session's newest items to look through for what its agent
+/// is doing. Bounds the read whatever the turn holds.
+pub(crate) const DESCRIBABLE_SCAN: u32 = 32;
+
+/// The inner query reads only the session's newest `?3` rows through the
+/// `(session_id, seq)` index; filtering there instead would walk back through
+/// the session's whole history whenever the turn has fewer matches. The outer
+/// one keeps the turn's items that can say what the agent is doing: prompts,
+/// warnings, diffs, images and tool lookups never do
+/// (`design_progress::status_line`).
+const DESCRIBABLE_TURN_ITEMS_SQL: &str = r"SELECT item_json FROM (
+         SELECT seq, turn_id, item_json FROM session_items INDEXED BY session_items_order
+         WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?3)
+     WHERE turn_id = ?2
+       AND json_extract(item_json, '$.type')
+           NOT IN ('user_message', 'warning', 'turn_diff', 'tool_image')
+       AND NOT (json_extract(item_json, '$.type') = 'tool_call'
+                AND (lower(json_extract(item_json, '$.name')) LIKE '%toolsearch'
+                     OR lower(json_extract(item_json, '$.name')) LIKE '%tool\_search' ESCAPE '\'))
+     ORDER BY seq DESC LIMIT ?4";
+
+/// The turn's newest `limit` items that can say what its agent is doing,
+/// among the session's newest [`DESCRIBABLE_SCAN`], newest first. A turn that
+/// opens with many tool lookups still finds what the agent did before them.
+pub(crate) fn describable_turn_items(
+    conn: &Connection,
+    session_id: SessionId,
+    turn_id: &str,
+    limit: u32,
+) -> Result<Vec<SessionItem>, CoreError> {
+    let mut statement = conn.prepare_cached(DESCRIBABLE_TURN_ITEMS_SQL)?;
+    Ok(statement
+        .query_map(
+            params![session_id, turn_id, DESCRIBABLE_SCAN, limit],
+            |row| db::json_column(row, 0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 // ---- approvals ---------------------------------------------------------------
 
 pub(crate) struct NewApproval<'a> {
@@ -1093,6 +1132,89 @@ mod tests {
         assert_eq!(
             latest_finished_turn(&conn, SessionId::generate()).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_fresh_turns_items_are_read_without_walking_the_sessions_history() {
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let session = SessionId::generate();
+        let item = |text: &str| SessionItem::AgentMessage {
+            text: text.to_owned(),
+            final_answer: false,
+        };
+        let message = |text: &str| serde_json::to_string(&item(text)).unwrap();
+        let _old = conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                 INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                 SELECT ?1, 'old-' || i, 'old', i, ?2, 0 FROM n",
+                params![session, message("Earlier")],
+            )
+            .unwrap();
+        let _new = conn
+            .execute(
+                "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                 VALUES (?1, 'a', 'now', 1001, ?2, 0), (?1, 'b', 'now', 1002, ?3, 0)",
+                params![session, message("First"), message("Second")],
+            )
+            .unwrap();
+
+        assert_eq!(
+            describable_turn_items(&conn, session, "now", 8).unwrap(),
+            [item("Second"), item("First")]
+        );
+
+        let mut statement = conn.prepare(DESCRIBABLE_TURN_ITEMS_SQL).unwrap();
+        let rows = statement
+            .query_map(params![session, "old", DESCRIBABLE_SCAN, 8], |_row| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(rows, 8);
+        // Bound database work: the earlier turn's thousand items aren't walked.
+        let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 400, "{steps}");
+    }
+
+    #[test]
+    fn tool_lookups_and_prompts_dont_hide_what_the_agent_did_before_them() {
+        use super::super::ItemStatus;
+
+        let conn = db::open(None).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let session = SessionId::generate();
+        let tool = |name: &str, detail: &str| SessionItem::ToolCall {
+            name: name.to_owned(),
+            status: ItemStatus::Completed,
+            detail: Some(detail.to_owned()),
+        };
+        let mut items = vec![
+            SessionItem::UserMessage {
+                text: "Build it".to_owned(),
+            },
+            tool("Read", "crates/core/src/readiness.rs"),
+        ];
+        items.extend((0..9).map(|_| tool("ToolSearch", "select:Read")));
+        items.push(tool("mcp__claude_ai_Docs__ToolSearch", "docs"));
+        for (seq, item) in items.iter().enumerate() {
+            let _inserted = conn
+                .execute(
+                    "INSERT INTO session_items (session_id, item_id, turn_id, seq, item_json, completed_at)
+                     VALUES (?1, ?2, 'now', ?3, ?4, 0)",
+                    params![
+                        session,
+                        format!("item-{seq}"),
+                        i64::try_from(seq).unwrap(),
+                        serde_json::to_string(item).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            describable_turn_items(&conn, session, "now", 8).unwrap(),
+            [tool("Read", "crates/core/src/readiness.rs")]
         );
     }
 

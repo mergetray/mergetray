@@ -168,6 +168,17 @@ it("pins and unpins a stream in the mock backend and records events without dupl
   ).toMatchObject([{ payload: { pinned: false } }, { payload: { pinned: true } }]);
 });
 
+it("says which step a working stream is on and what its agent is doing, as the core does", async () => {
+  const streams = await mockBackend.listStreams();
+  const nextAction = (title: string) =>
+    streams.find((summary) => summary.stream.title === title)?.readiness.nextAction;
+  expect(nextAction("Gift cards")).toBe("Build · reading charge.ts");
+  expect(nextAction("Lesson reminders")).toBe("Agent review · reading schedule.ts");
+  expect(nextAction("Refund a cancelled lesson")).toBe(
+    "Address comments · running the refund tests",
+  );
+});
+
 it("seeds replies waiting to post: Post with a clean worktree, Update PR with local changes", async () => {
   const streams = await mockBackend.listStreams();
   const lead = async (title: string) => {
