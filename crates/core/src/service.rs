@@ -394,6 +394,27 @@ impl Core {
         Self::from_connection(conn, deps, Some(path.to_path_buf()), Some(owner))
     }
 
+    /// Opens the database inside an explicit data directory, claiming exclusive
+    /// ownership of both the directory (`.mergetray-engine`) and the database
+    /// file, matching [`crate::runtime::Runtime::start_in_data_dir`].
+    pub fn open_in_data_dir(path: &Path, deps: CoreDeps) -> Result<Self, CoreError> {
+        Self::open_in_data_dir_timed(path, deps, db::OWNERSHIP_WAIT)
+    }
+
+    pub(crate) fn open_in_data_dir_timed(
+        path: &Path,
+        deps: CoreDeps,
+        ownership_wait: Duration,
+    ) -> Result<Self, CoreError> {
+        if let Some(parent) = path.parent() {
+            crate::fs_security::ensure_private_dir(parent)?;
+        }
+        let owner = db::claim_ownership(&path.with_file_name(".mergetray-engine"), ownership_wait)?;
+        let mut core = Self::open(path, deps)?;
+        core.directory_owner = Some(owner);
+        Ok(core)
+    }
+
     /// Opens a private in-memory database. Intended for tests and previews.
     pub fn open_in_memory(deps: CoreDeps) -> Result<Self, CoreError> {
         let now = deps.clock.now();

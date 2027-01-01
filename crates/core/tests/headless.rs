@@ -5,9 +5,12 @@
 )]
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::symlink;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -80,7 +83,9 @@ impl Engine {
             output,
             events: VecDeque::new(),
         };
-        assert_eq!(engine.receive().get("event"), Some(&json!("ready")));
+        let ready = engine.receive();
+        assert_eq!(ready.get("event"), Some(&json!("ready")));
+        assert!(ready.get("remoteHost").is_some(), "{ready}");
         engine
     }
 
@@ -306,4 +311,262 @@ fn signals_stop_active_sessions_and_crash_recovery_releases_ownership() {
         );
         restarted.stop(None);
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Tests invoke the headless CLI binary directly"
+)]
+fn run_headless_cli(data_dir: &Path, tools: &Path, shell: &Path, extra_args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
+        .args(["--data-dir", data_dir.to_str().unwrap()])
+        .args(extra_args)
+        .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+        .env("SHELL", shell)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("RUST_LOG", "info")
+        .output()
+        .unwrap()
+}
+
+fn run_headless_cli_ok(data_dir: &Path, tools: &Path, shell: &Path, extra_args: &[&str]) -> String {
+    let output = run_headless_cli(data_dir, tools, shell, extra_args);
+    assert!(
+        output.status.success(),
+        "args={extra_args:?} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn setup_fake_stopped_tailscale_env(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let tools = root.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let shell = tools.join("shell");
+    write_executable(
+        &shell,
+        "#!/bin/sh\nif [ \"$1\" = -ilc ]; then\n  printf '__MERGETRAY_VALUE_START__%s__MERGETRAY_VALUE_END__' \"$PATH\"\nelse\n  exec /bin/sh \"$@\"\nfi\n",
+    )
+    .unwrap();
+    let fake_tailscale = tools.join("tailscale");
+    write_executable(
+        &fake_tailscale,
+        "#!/bin/sh\nif [ \"$1\" = status ]; then\n  printf '{\"BackendState\":\"Stopped\",\"TailscaleIPs\":[]}'\n  exit 0\nfi\necho 'Tailscale is stopped.' >&2\nexit 1\n",
+    )
+    .unwrap();
+    (tools, shell)
+}
+
+/// Matches `database()` in `mergetray-headless.rs` so tests work under both
+/// debug (`cargo test`) and release (`cargo test --release`) profiles.
+fn test_database_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(if cfg!(debug_assertions) {
+        "mergetray-dev.sqlite"
+    } else {
+        "mergetray.sqlite"
+    })
+}
+
+/// Ensures a spawned `serve` daemon is always terminated and reaped even if
+/// startup or a test assertion fails before `SIGTERM`.
+struct DaemonGuard(Option<Child>);
+
+impl DaemonGuard {
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn stop_with_sigterm(mut self) -> Output {
+        let child = self.0.take().unwrap();
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _killed = rustix::process::kill_process(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::Signal::KILL,
+            );
+            let _waited = child.wait();
+        }
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Tests spawn the headless binary directly in serve mode"
+)]
+fn spawn_serve_daemon(data_dir: &Path, tools: &Path, shell: &Path) -> DaemonGuard {
+    let mut daemon = DaemonGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_mergetray-headless"))
+            .args(["--data-dir", data_dir.to_str().unwrap(), "serve"])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("SHELL", shell)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let admin_sock = test_database_path(data_dir).with_extension("admin.sock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let exited = daemon.child_mut().try_wait().unwrap();
+        if exited.is_some() {
+            let mut err = String::new();
+            let _read = daemon
+                .child_mut()
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err);
+            assert!(
+                exited.is_none(),
+                "serve mode exited early ({exited:?}) on /dev/null stdin:\n{err}"
+            );
+        }
+        if admin_sock.exists() && UnixStream::connect(&admin_sock).is_ok() {
+            return daemon;
+        }
+        assert!(Instant::now() < deadline, "admin.sock did not appear");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn remote_enable_rejects_a_symlink_without_touching_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, shell) = setup_fake_stopped_tailscale_env(dir.path());
+    let target = dir.path().join("data");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.path().join("link");
+    symlink(&target, &link).unwrap();
+
+    let output = run_headless_cli(&link, &tools, &shell, &["remote", "enable"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a regular directory"));
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(target.read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn serve_mode_ignores_stdin_eof_manages_remote_cli_and_stops_on_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, shell) = setup_fake_stopped_tailscale_env(dir.path());
+    // Keep the directory path short enough for macOS's 103-byte Unix socket
+    // `sun_path` limit after `/private` canonicalization.
+    let data_dir = dir.path().join("d");
+    let db_path = test_database_path(&data_dir);
+    let cli = |args: &[&str]| run_headless_cli_ok(&data_dir, &tools, &shell, args);
+
+    // 1. Offline status before initialization and offline enable before daemon start.
+    let status = cli(&["remote", "status"]);
+    assert!(
+        status.contains("Engine: stopped (not initialized)"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Tailscale: not running (Stopped)"),
+        "{status}"
+    );
+    assert!(!db_path.exists());
+
+    let enabled = cli(&["remote", "enable", "--port", "48111"]);
+    assert!(
+        enabled.contains("Remote access enabled (port 48111)."),
+        "{enabled}"
+    );
+    assert!(
+        enabled.contains("Tailscale: not running (Stopped)"),
+        "{enabled}"
+    );
+
+    // 2. Start `serve` with stdin connected to /dev/null (as under launchd/systemd).
+    let mut daemon = spawn_serve_daemon(&data_dir, &tools, &shell);
+    let admin_sock = db_path.with_extension("admin.sock");
+    let control_sock = db_path.with_extension("control.sock");
+    assert_eq!(
+        std::fs::symlink_metadata(&admin_sock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(daemon.child_mut().try_wait().unwrap().is_none());
+
+    // 3. Control socket remains isolated from remote admin requests.
+    let mut ctrl = UnixStream::connect(&control_sock).unwrap();
+    ctrl.write_all(br#"{"command":"enable"}"#).unwrap();
+    ctrl.shutdown(Shutdown::Write).unwrap();
+    let mut ctrl_reply = String::new();
+    let _read = ctrl.read_to_string(&mut ctrl_reply).unwrap();
+    assert!(ctrl_reply.contains("Missing token"), "{ctrl_reply}");
+
+    // 4. Live CLI commands talk to the running `serve` daemon.
+    let status = cli(&["remote", "status"]);
+    assert!(status.contains("Engine: running"), "{status}");
+    assert!(status.contains("Version: "), "{status}");
+    assert!(
+        status.contains("Remote access: enabled (port 48111)"),
+        "{status}"
+    );
+    assert!(status.contains("Host listener: error:"), "{status}");
+    assert!(
+        status.contains("Tailscale: not running (Stopped)"),
+        "{status}"
+    );
+
+    let pair = cli(&["remote", "pair"]);
+    assert!(pair.contains("Pairing code: "), "{pair}");
+    assert!(pair.contains("Warning: host listener error:"), "{pair}");
+    assert_eq!(
+        cli(&["remote", "pair", "--cancel"]).trim(),
+        "Pairing code cancelled."
+    );
+    assert_eq!(cli(&["remote", "devices"]).trim(), "No paired devices.");
+    assert_eq!(
+        cli(&["remote", "disable"]).trim(),
+        "Remote access disabled."
+    );
+
+    let status = cli(&["remote", "status"]);
+    assert!(
+        status.contains("Remote access: disabled (port 48111)"),
+        "{status}"
+    );
+    assert!(status.contains("Host listener: disabled"), "{status}");
+
+    // 5. SIGTERM shuts down cleanly and startup logs surfaced the listener error.
+    let output = daemon.stop_with_sigterm();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "serve mode wrote to stdout");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("could not start the remote access listener"),
+        "{stderr}"
+    );
+    assert!(
+        !admin_sock.exists(),
+        "admin.sock should be cleaned up on exit"
+    );
 }
