@@ -826,6 +826,16 @@ function mergeRow(
       "Checks run now, but nobody is asked to review until you mark it ready.",
     ];
   if (s.inMergeQueue) return ["live", "In the merge queue", "GitHub is checking it before merging"];
+  if (s.autoMerge) {
+    const blocker = mergeBlocker(s, ahead, fixed);
+    if (blocker === null || blocker === "Checks are still running")
+      return [
+        "live",
+        "Auto-merge is on",
+        blocker === null ? "Merging on GitHub" : "Merges on GitHub once checks pass",
+      ];
+    return ["warn", "Merging is blocked", blocker];
+  }
   const blocker = mergeBlocker(s, ahead, fixed);
   if (blocker !== null) return ["warn", "Merging is blocked", blocker];
   const rejection = mergeQueueRejection(s);
@@ -948,6 +958,7 @@ export function MergeBox({
   ahead,
   fixed,
   children,
+  mergeActions,
 }: {
   pr: PullRequest;
   ahead: boolean;
@@ -955,6 +966,8 @@ export function MergeBox({
   fixed: number;
   /** Buttons that belong with the review row, such as an agent review. */
   children?: ReactNode;
+  /** Merge actions that belong with the merge row, like GitHub's merge box. */
+  mergeActions?: ReactNode;
 }) {
   const s = pr.snapshot;
   const [reviewState, reviewTitle, reviewSub] = reviewsRow(s, fixed);
@@ -988,7 +1001,9 @@ export function MergeBox({
           {s.checks.runs.length > 0 && <CheckSections runs={s.checks.runs} />}
         </>
       )}
-      <Row state={mergeState} title={mergeTitle} sub={mergeSub} />
+      <Row state={mergeState} title={mergeTitle} sub={mergeSub}>
+        {mergeActions}
+      </Row>
     </section>
   );
 }

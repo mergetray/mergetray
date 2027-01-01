@@ -23,7 +23,7 @@ Read the review and check results before merging. Checks are grouped by result. 
 
 ## Merge
 
-Use the merge button for the method you want. Its menu lists other methods the repository allows. **Squash and merge** combines the pull request’s commits into one commit on the base branch. A **when ready** option asks GitHub to merge once its requirements pass. If auto-merge is unavailable, wait for checks and refresh. When the base branch has a merge queue enabled, the button reads **Merge when ready** without a method menu because GitHub’s merge queue controls how it merges.
+Merge from the merge box at the bottom of the **Pull Request** tab or from the stream header. Use the merge button for the method you want. Its menu lists other methods the repository allows. **Squash and merge** combines the pull request’s commits into one commit on the base branch. A **when ready** option asks GitHub to merge once its requirements pass. If auto-merge is unavailable, wait for checks and refresh. When the base branch has a merge queue enabled, the button reads **Merge when ready** without a method menu because GitHub’s merge queue controls how it merges.
 
 When GitHub adds your pull request to its merge queue, MergeTray shows it as waiting while GitHub handles the merge. Review feedback and failed checks still show up under **Needs you**. If GitHub removes it from the merge queue, the stream returns to **Needs you** and says why until you push a new commit or re-queue it.
 

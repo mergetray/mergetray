@@ -365,6 +365,40 @@ fn leads_with_the_closed_pull_request(
 }
 
 #[test]
+fn a_session_running_a_workflow_step_cannot_watch_events() {
+    let h = harness();
+    let fixture = h.register_clone("attached-watch");
+    let stream = h.create("Step", Some(fixture.repository), None);
+    let workflow = approved(
+        &h,
+        fixture.repository,
+        line(vec![agent("build", "hang", Stage::Build, true, false)]),
+    );
+    attach(&h, stream, workflow).unwrap();
+    build(&h, stream);
+    until(&h, stream, "wait at manual step", |run| {
+        run.cursor.as_deref() == Some("build") && run.state() == State::NeedsYou
+    });
+    choose(&h, &run(&h, stream), start()).unwrap();
+    let session_id = working(&h, stream, "build");
+    let refused = h
+        .core
+        .dispatch(
+            Actor::Agent { session_id },
+            Action::WatchEvents {
+                session_id,
+                filter: mergetray_core::sessions::EventWatchFilter {
+                    stream_ids: vec![stream],
+                    ..Default::default()
+                },
+                after: None,
+            },
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("workflow step"), "{refused}");
+}
+
+#[test]
 fn a_close_outside_mergetray_stops_the_step_and_asks() {
     let h = harness();
     let fixture = h.register_clone("attached-close");

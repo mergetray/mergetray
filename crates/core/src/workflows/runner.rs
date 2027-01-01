@@ -90,6 +90,9 @@ impl Core {
         if let Err(error) = self.resume_refilled_sessions() {
             errors.push(error.to_string());
         }
+        if let Err(error) = self.fire_event_watches() {
+            errors.push(error.to_string());
+        }
         if let Err(error) = self.send_queued_session_messages() {
             errors.push(error.to_string());
         }

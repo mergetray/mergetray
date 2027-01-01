@@ -4,4 +4,4 @@
  * What a Waiting stream waits on, for grouping Waiting streams. In the
  * order the inbox lists them.
  */
-export type WaitingOn = "review" | "checks" | "merge" | "base_pull_request" | "sub_streams" | "author" | "github";
+export type WaitingOn = "review" | "checks" | "merge" | "base_pull_request" | "sub_streams" | "events" | "author" | "github";

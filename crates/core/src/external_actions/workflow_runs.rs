@@ -301,12 +301,12 @@ fn cancel_workflow_run(
     }
 }
 
-enum LocatedRun {
+pub(super) enum LocatedRun {
     Workflow(WorkflowRunId),
     Stream(Box<StreamRun>),
 }
 
-fn locate_run(conn: &Connection, id: Uuid) -> Result<LocatedRun, CoreError> {
+pub(super) fn locate_run(conn: &Connection, id: Uuid) -> Result<LocatedRun, CoreError> {
     let wf_id = WorkflowRunId::from_uuid(id);
     if conn
         .query_row(
@@ -425,7 +425,7 @@ fn get_workflow_run(
     }
 }
 
-fn ensure_read_workflow_run(
+pub(super) fn ensure_read_workflow_run(
     conn: &Connection,
     root_id: StreamId,
     scope: SessionToolScope,

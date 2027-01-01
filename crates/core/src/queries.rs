@@ -176,6 +176,10 @@ pub struct SessionSummary {
 #[ts(export)]
 pub struct SessionDetail {
     pub refill_resume_at: Option<Timestamp>,
+    /// What the session waits for while idle, or why MergeTray stopped waking
+    /// it. Missing from a device running an earlier version.
+    #[serde(default)]
+    pub event_watch: Option<crate::sessions::EventWatch>,
     pub read_sources: Vec<crate::reading::ReadSource>,
     pub unread_sources: Vec<crate::reading::ReadSource>,
     pub summary: SessionSummary,
@@ -941,6 +945,9 @@ impl Core {
             current_branch.as_deref(),
             inspection.changed_paths,
         )?;
+        if changed {
+            self.runner_signal.notify();
+        }
         Ok((Some(inspection), changed))
     }
 
@@ -1216,6 +1223,8 @@ impl Core {
             turns,
             approvals,
             queued_messages: session_store::queued_messages(&conn, session_id)?,
+            event_watch: crate::sessions::watches::load(&conn, session_id)?
+                .filter(|watch| watch.status.is_shown()),
             suggestion,
             summary,
         })
@@ -2829,7 +2838,8 @@ fn sessions_by_stream(
             EXISTS (SELECT 1 FROM session_items i WHERE i.session_id = s.id
                 AND json_extract(i.item_json, '$.type') = 'file_change'),
             s.task, s.current_turn_id,
-            (SELECT json_group_array(a.id ORDER BY a.id) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending')
+            (SELECT json_group_array(a.id ORDER BY a.id) FROM approvals a WHERE a.session_id = s.id AND a.status = 'pending'),
+            EXISTS (SELECT 1 FROM session_event_watches w WHERE w.session_id = s.id AND w.status = 'armed')
          FROM sessions s WHERE s.ended_at IS NULL
          {session_filter}
          AND (s.state IN {SESSION_WORKING_STATES} OR s.state = 'idle' OR NOT EXISTS (
@@ -2864,6 +2874,7 @@ fn sessions_by_stream(
                 reviewed: row.get(6)?,
                 changed_files: row.get(7)?,
                 reviews,
+                watching: row.get(11)?,
             },
         ))
     })?;

@@ -102,8 +102,8 @@ pub(crate) struct Tracking {
     pub pull: Option<PullRequestState>,
     /// A person merged the stream into the main branch locally.
     pub merged_locally: bool,
-    /// Without a GitHub remote, the code changed after the run's agent
-    /// review, so that work goes back through review, commit and merge.
+    /// Code files changed after the run's last clean review, so a run parked
+    /// after review returns to its review check.
     pub reworked: bool,
 }
 

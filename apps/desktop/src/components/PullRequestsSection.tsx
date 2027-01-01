@@ -11,6 +11,7 @@ import { useLiveTranscript } from "./SessionView";
 import type { AgentTask } from "../bindings/AgentTask";
 import type { SessionSummary } from "../bindings/SessionSummary";
 import { draftPullRequest } from "../lib/pullRequestDraft";
+import { pullRequestMergeAction } from "../lib/mergeButton";
 import { sourceFacts } from "../lib/sources";
 import { StatusSpinner } from "./StatusDot";
 import type { PullRequest } from "../bindings/PullRequest";
@@ -37,6 +38,7 @@ import {
   useThreadChoices,
 } from "./PullRequestTimeline";
 import { Button } from "./Button";
+import { MergeButton } from "./MergeButton";
 import { DetailCardActions, DetailCardBody } from "./DetailCard";
 import { TextInput } from "./TextInput";
 import { ExplodedModule } from "./ExplodedModule";
@@ -49,6 +51,7 @@ interface PullRequestsSectionProps extends WorkflowNavigation {
   detail: StreamDetail;
   demotePrimary?: boolean;
   onCreatePullRequest: () => void;
+  onUpdatePullRequest?: () => void;
   onShowComment?: (id: string) => void;
 }
 
@@ -120,6 +123,7 @@ export function PullRequestsSection({
   detail,
   demotePrimary = false,
   onCreatePullRequest,
+  onUpdatePullRequest,
   onShowComment,
   ...navigation
 }: PullRequestsSectionProps) {
@@ -261,6 +265,7 @@ export function PullRequestsSection({
           detail={detail}
           pr={pr}
           demotePrimary={demotePrimary}
+          {...(onUpdatePullRequest !== undefined ? { onUpdatePullRequest } : {})}
           {...(onShowComment !== undefined ? { onShowComment } : {})}
           refresh={
             <span className="prp-checked">
@@ -307,11 +312,73 @@ export function PullRequestsSection({
   );
 }
 
+/** Merge or mark ready, shown inside the merge row at the bottom of the PR page. */
+function PullRequestMergeActions({
+  detail,
+  pr,
+  ahead,
+  uncommittedFiles,
+  demotePrimary,
+  onUpdatePullRequest,
+}: {
+  detail: StreamDetail;
+  pr: PullRequest;
+  ahead: boolean;
+  uncommittedFiles: number;
+  demotePrimary: boolean;
+  onUpdatePullRequest?: () => void;
+}) {
+  const dispatch = useDispatch();
+  const streamId = detail.summary.stream.id;
+  const action = pullRequestMergeAction({
+    streamId,
+    pr: pr.snapshot,
+    readiness: detail.summary.readiness,
+    ahead,
+    uncommittedFiles,
+  });
+  if (action === null) return null;
+  return (
+    <>
+      <div className="prp-actions">
+        {action.kind === "ready_for_review" ? (
+          <Button
+            variant={action.primary && !demotePrimary ? "solid" : "outline"}
+            loading={dispatch.isPending}
+            disabled={dispatch.isPending}
+            onClick={() => {
+              dispatch.mutate({ type: "mark_pull_request_ready", streamId });
+            }}
+          >
+            Ready for review
+          </Button>
+        ) : (
+          <MergeButton
+            action={action.action}
+            primary={action.primary && !demotePrimary}
+            mergeQueue={action.mergeQueue}
+            disabled={dispatch.isPending || action.unavailable !== null}
+            {...(action.unavailable === null ? {} : { title: action.unavailable })}
+            loading={dispatch.isPending}
+            caution={action.caution}
+            {...(onUpdatePullRequest === undefined ? {} : { onUpdatePullRequest })}
+            onMerge={(chosen) => {
+              dispatch.mutate(chosen);
+            }}
+          />
+        )}
+      </div>
+      {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+    </>
+  );
+}
+
 /** The pull request, shaped like GitHub's page: header, timeline, boxes, comment, footer. */
 function PullRequestPageBody({
   detail,
   pr,
   demotePrimary = false,
+  onUpdatePullRequest,
   onShowComment,
   refresh,
   ...navigation
@@ -319,6 +386,7 @@ function PullRequestPageBody({
   detail: StreamDetail;
   pr: PullRequest;
   demotePrimary?: boolean;
+  onUpdatePullRequest?: () => void;
   onShowComment?: (id: string) => void;
   refresh: ReactNode;
 } & WorkflowNavigation) {
@@ -366,7 +434,21 @@ function PullRequestPageBody({
           />
         </PullRequestDocument>
         <DeploymentsBox pr={pr} />
-        <MergeBox pr={pr} ahead={ahead} fixed={fixed}>
+        <MergeBox
+          pr={pr}
+          ahead={ahead}
+          fixed={fixed}
+          mergeActions={
+            <PullRequestMergeActions
+              detail={detail}
+              pr={pr}
+              ahead={ahead}
+              uncommittedFiles={code.data?.uncommittedFiles ?? 0}
+              demotePrimary={demotePrimary}
+              {...(onUpdatePullRequest === undefined ? {} : { onUpdatePullRequest })}
+            />
+          }
+        >
           {(detail.reviewActions.length > 0 ||
             threads.kept.size > 0 ||
             (s.state === "open" && detail.localReviewActions.length > 0)) && (

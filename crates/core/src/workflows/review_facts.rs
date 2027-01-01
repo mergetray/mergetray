@@ -255,12 +255,31 @@ pub(super) fn loop_stop(
     edge: &WorkflowEdge,
     open: &[ReviewCommentId],
 ) -> Option<String> {
-    let limit = run
+    let attached = run.definition.attached.as_ref()?;
+    let limit = attached.loops.get(&edge.id)?;
+    let looped_ports: std::collections::HashSet<&str> = run
         .definition
-        .attached
-        .as_ref()
-        .and_then(|attached| attached.loops.get(&edge.id))?;
-    let checks: Vec<&StreamStep> = since_person(earlier)
+        .edges
+        .iter()
+        .filter(|candidate| {
+            candidate.from == edge.from && attached.loops.contains_key(&candidate.id)
+        })
+        .map(|candidate| candidate.port.as_str())
+        .collect();
+    let recent = since_person(earlier);
+    // Leaving the check through a non-looped exit (such as `clean`) finishes
+    // that loop cycle, so later rework starts with a fresh count.
+    let cycle = recent
+        .iter()
+        .rposition(|step| {
+            step.node_id == edge.from
+                && step
+                    .port
+                    .as_deref()
+                    .is_some_and(|port| !looped_ports.contains(port))
+        })
+        .map_or(recent, |pos| recent.get(pos + 1..).unwrap_or_default());
+    let checks: Vec<&StreamStep> = cycle
         .iter()
         .filter(|step| step.node_id == edge.from && step.port.is_some())
         .collect();
@@ -425,5 +444,128 @@ mod tests {
         assert!(changed_code(&conn, session, None).unwrap());
         item("fix", "review", "file_change");
         assert!(changed_code(&conn, session, Some("review")).unwrap());
+    }
+
+    fn check_loop_run() -> (StreamRun, WorkflowEdge) {
+        use crate::ids::StreamRunId;
+        use crate::workflows::attached::ApprovedWorkflow;
+        use crate::workflows::{
+            AttachedNode, AttachedWorkflow, FactCheck, LoopLimit, WorkflowDefinition,
+            WorkflowTarget,
+        };
+
+        let limit = LoopLimit {
+            max_rounds: 2,
+            stop_without_progress: true,
+            on_stop: None,
+        };
+        let attached = AttachedWorkflow {
+            start: Some("check".to_owned()),
+            nodes: std::collections::BTreeMap::from([(
+                "check".to_owned(),
+                AttachedNode {
+                    stage: crate::stream_workflow::WorkflowStage::LocalReview,
+                    starts_stage: true,
+                    automatic: true,
+                    while_changed: false,
+                    time_limit_minutes: None,
+                },
+            )]),
+            loops: std::collections::BTreeMap::from([
+                ("check:findings".to_owned(), limit.clone()),
+                ("check:otherwise".to_owned(), limit),
+            ]),
+            state_actions: Vec::new(),
+        };
+        let edge = |port: &str, to: &str| WorkflowEdge {
+            id: format!("check:{port}"),
+            from: "check".to_owned(),
+            port: port.to_owned(),
+            to: to.to_owned(),
+        };
+        let findings_edge = edge("findings", "fix");
+        let definition = WorkflowDefinition {
+            id: crate::ids::WorkflowId::generate(),
+            name: "Loop".to_owned(),
+            repository_ids: Vec::new(),
+            target: WorkflowTarget::TriggerStream,
+            failure_policy: crate::workflows::WorkflowFailurePolicy::KeepEnabled,
+            memory_enabled: false,
+            requires_review: false,
+            overall_duration_minutes: None,
+            attached: Some(attached),
+            nodes: vec![crate::workflows::WorkflowNode {
+                id: "check".to_owned(),
+                label: "Is the review clean?".to_owned(),
+                max_iterations: None,
+                shared: None,
+                body: NodeBody::Check {
+                    checks: vec![
+                        FactCheck {
+                            id: "clean".to_owned(),
+                            label: "Clean".to_owned(),
+                            fact: WorkflowFact::ReviewClean,
+                        },
+                        FactCheck {
+                            id: "findings".to_owned(),
+                            label: "Findings".to_owned(),
+                            fact: WorkflowFact::FindingsOpen,
+                        },
+                    ],
+                },
+            }],
+            edges: vec![
+                edge("clean", "open-pr"),
+                findings_edge.clone(),
+                edge("otherwise", "review"),
+            ],
+        };
+        let mut run = StreamRun::new(
+            StreamId::generate(),
+            ApprovedWorkflow {
+                revision: 1,
+                definition,
+            },
+            Some("check"),
+            Timestamp::from_millis(0),
+        );
+        run.id = StreamRunId::generate();
+        (run, findings_edge)
+    }
+
+    #[test]
+    fn loop_stop_resets_round_count_and_returned_findings_after_clean_exit() {
+        use crate::workflows::attached::StreamStepStatus;
+
+        let (run, findings_edge) = check_loop_run();
+        let check_step = |visit: u32, port: &str, findings: Vec<ReviewCommentId>| StreamStep {
+            node_id: "check".to_owned(),
+            visit,
+            status: StreamStepStatus::Succeeded,
+            automatic: true,
+            session_id: None,
+            previous_turn_id: None,
+            port: Some(port.to_owned()),
+            findings,
+            detail: None,
+            started_at: Timestamp::from_millis(i64::from(visit)),
+            finished_at: Some(Timestamp::from_millis(i64::from(visit))),
+        };
+        let (f1, f2, f3) = (
+            ReviewCommentId::generate(),
+            ReviewCommentId::generate(),
+            ReviewCommentId::generate(),
+        );
+
+        let before_clean = vec![
+            check_step(1, "findings", vec![f1]),
+            check_step(2, "findings", vec![f2]),
+        ];
+        assert!(loop_stop(&run, &before_clean, &findings_edge, &[f3]).is_some());
+
+        let mut after_clean = before_clean;
+        after_clean.push(check_step(3, "clean", Vec::new()));
+        after_clean.push(check_step(4, "otherwise", Vec::new()));
+        assert_eq!(loop_stop(&run, &after_clean, &findings_edge, &[f1]), None);
     }
 }
