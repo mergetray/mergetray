@@ -6,6 +6,7 @@
 //! - `speak <line> | <text>`: answers with a `<spoken>` line, the tags split
 //!   across deltas; `speak_hang` streams it and then works until interrupted
 //! - `run <command>`: asks for approval, then runs or declines the command
+//! - `run_hang <command>`: starts a command (`item/started`) and hangs without completing it
 //! - `edit <path>`: reports a file change
 //! - `ask`: asks a mid-turn question and reports the answer
 //! - `hang`: works until interrupted
@@ -731,6 +732,25 @@ impl Server {
         }
     }
 
+    /// Starts a command (`item/started`) and keeps working until interrupted.
+    fn run_hang(&mut self, thread: &str, turn: &str, command: &str) {
+        let item_id = self.id("cmd");
+        let item = json!({
+            "type": "commandExecution",
+            "id": item_id,
+            "command": command,
+            "cwd": "/work",
+            "status": "inProgress",
+            "exitCode": null,
+            "aggregatedOutput": ""
+        });
+        self.notify(
+            "item/started",
+            &json!({ "threadId": thread, "turnId": turn, "item": item, "startedAtMs": 0 }),
+        );
+        let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
+    }
+
     /// Answers with a spoken line; with `hang`, streams it and keeps working.
     fn speak(&mut self, thread: &str, turn: &str, rest: &str, hang: bool) {
         let (text, deltas) = speak::answer(rest);
@@ -806,6 +826,7 @@ impl Server {
             "hang" => {
                 let _previous = self.hanging.insert(thread.to_owned(), turn.to_owned());
             }
+            "run_hang" => self.run_hang(thread, turn, rest),
             "speak" | "speak_hang" => self.speak(thread, turn, rest, verb == "speak_hang"),
             "quota" => {
                 self.notify(

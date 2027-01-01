@@ -98,7 +98,8 @@ fn main() {
 ///   autonomous turn requesting approval for `touch autonomous.txt` once `<gate>` appears
 /// - `hang`: starts a command and never finishes
 /// - `tools-hang <path>`: reads `<path>`, looks up tools nine times (`ToolSearch`),
-///   then starts a command and never finishes, as a Build turn opens
+///   then hangs, as a Build turn opens
+/// - `command-hang <description>`: starts a `Bash` command with `<description>` and never finishes
 /// - `crash`: exits with an error on stderr in the middle of the turn
 ///
 /// A resume of a conversation it has no history for fails like Claude Code
@@ -646,7 +647,17 @@ mod stream {
                 let search = self.tool("ToolSearch", &json!({ "query": "select:Read" }), n);
                 self.tool_result(&search, "Read", false, &json!({}));
             }
-            let _tool = self.tool("Bash", &json!({ "command": "sleep forever" }), 11);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
+        fn command_hang_turn(&self, description: &str) -> ! {
+            let _tool = self.tool(
+                "Bash",
+                &json!({ "command": "cargo test -p mergetray-core", "description": description }),
+                1,
+            );
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
@@ -886,6 +897,7 @@ mod stream {
                 "wait" => self.wait_turn(rest),
                 "hang" => self.hang_turn(),
                 "tools-hang" => self.tools_hang_turn(rest),
+                "command-hang" => self.command_hang_turn(rest),
                 "crash" => {
                     let _tool = self.tool("Bash", &json!({ "command": "make" }), 1);
                     fail_process("fake claude crashed", 3);

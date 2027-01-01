@@ -585,8 +585,12 @@ impl SessionRuntime {
                 self.changed(session_id);
             }
             Observation::ItemStarted { item_id, item } => {
-                if self.active_or_autonomous_turn(session_id)?.is_some() {
+                if let Some(turn_id) = self.active_or_autonomous_turn(session_id)? {
+                    let notify = self.note_doing(session_id, &turn_id, &item);
                     self.send(session_id, SessionEvent::ItemStarted { item_id, item });
+                    if notify {
+                        self.notify_change();
+                    }
                 }
             }
             Observation::Delta { item_id, delta } => {
