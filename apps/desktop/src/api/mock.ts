@@ -9684,6 +9684,65 @@ export const mockBackend: Backend = {
     const oracle = streams.find((s) => s.origin === "oracle");
     return oracle === undefined ? delay(() => null) : mockBackend.streamDetail(oracle.id);
   },
+  oracleChats: (query, limit, offset) =>
+    delay(() => {
+      const oracle = streams.find((s) => s.origin === "oracle");
+      if (oracle === undefined) return { items: [], total: 0, hasMore: false };
+      const oracleSessions = mockSessions
+        .filter((entry) => entry.session.streamId === oracle.id)
+        .sort(
+          (a, b) =>
+            b.session.updatedAt - a.session.updatedAt ||
+            b.session.createdAt - a.session.createdAt ||
+            b.session.id.localeCompare(a.session.id),
+        );
+      const trimmed = query?.trim().toLowerCase() ?? "";
+      const terms = trimmed.split(/\s+/).filter((term) => term !== "");
+      const matched =
+        terms.length === 0
+          ? oracleSessions.map((entry) => ({
+              session: { ...entry.session },
+              snippet: null,
+              matchedAt: null,
+            }))
+          : oracleSessions.flatMap((entry) => {
+              const titleLower = entry.session.title.toLowerCase();
+              const titleMatches = terms.every((term) => titleLower.includes(term));
+              const matchingItem = [...entry.items].reverse().find((record) => {
+                const text =
+                  record.item.type === "user_message" ||
+                  record.item.type === "agent_message" ||
+                  record.item.type === "plan"
+                    ? record.item.text
+                    : "";
+                const lower = text.toLowerCase();
+                return terms.every((term) => lower.includes(term));
+              });
+              if (!titleMatches && matchingItem === undefined) return [];
+              const snippetText =
+                matchingItem !== undefined &&
+                (matchingItem.item.type === "user_message" ||
+                  matchingItem.item.type === "agent_message" ||
+                  matchingItem.item.type === "plan")
+                  ? matchingItem.item.text.replace(/\s+/g, " ").slice(0, 140)
+                  : entry.session.title;
+              return [
+                {
+                  session: { ...entry.session },
+                  snippet: snippetText,
+                  matchedAt: matchingItem?.completedAt ?? entry.session.updatedAt,
+                },
+              ];
+            });
+      const safeLimit = Math.min(Math.max(1, limit), 100);
+      const safeOffset = Math.max(0, offset);
+      const slice = matched.slice(safeOffset, safeOffset + safeLimit);
+      return {
+        items: slice,
+        total: matched.length,
+        hasMore: safeOffset + slice.length < matched.length,
+      };
+    }),
   runningTerminals: () =>
     delay(() =>
       terminals

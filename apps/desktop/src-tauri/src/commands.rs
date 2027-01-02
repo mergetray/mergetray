@@ -17,6 +17,7 @@ use mergetray_core::context::ContextVersion;
 use mergetray_core::device::DeviceIdentity;
 use mergetray_core::dingus_skins::{self, DingusSkinDraft, DingusSkins};
 use mergetray_core::error::{ApiError, CoreError};
+use mergetray_core::history_search::OracleChatPage;
 use mergetray_core::ids::{
     DeviceId, DingusSkinId, RepositoryId, ServerId, SessionId, StreamId, TerminalId, TriggerId,
     WorkflowId,
@@ -349,6 +350,26 @@ pub(crate) async fn oracle_stream(
     routed(&router, device_id, Request::OracleStream, |response| {
         expect_response!(response, Response::OracleStream(stream) => stream.map(|detail| *detail))
     })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn oracle_chats(
+    router: State<'_, RemoteRouter>,
+    query: Option<String>,
+    limit: u32,
+    offset: u32,
+) -> Result<OracleChatPage, ApiError> {
+    routed(
+        &router,
+        None,
+        Request::OracleChats {
+            query,
+            limit,
+            offset,
+        },
+        |response| expect_response!(response, Response::OracleChats(page) => page),
+    )
     .await
 }
 

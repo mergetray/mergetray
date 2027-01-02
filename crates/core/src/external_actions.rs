@@ -404,7 +404,7 @@ impl Core {
             }
             catalog::Group::Streams => streams::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Reviews => reviews::call(self, session_id, root_id, scope, name, args),
-            catalog::Group::History => history::call(self, root_id, scope, name, args),
+            catalog::Group::History => history::call(self, session_id, root_id, scope, name, args),
             catalog::Group::Events => {
                 events::call(self, session_id, root_id, scope, name, args, stopping)
             }

@@ -77,6 +77,14 @@ pub enum Request {
     ListPullRequests,
     ListStreams,
     OracleStream,
+    /// Paginated browsing and FTS5 search over Dingus's past conversations.
+    OracleChats {
+        #[serde(default)]
+        query: Option<String>,
+        limit: u32,
+        #[serde(default)]
+        offset: u32,
+    },
     /// What a new Dingus conversation would be told, part by part.
     DingusPrompt,
     /// The saved Dingus skins and the one in use.
@@ -232,6 +240,7 @@ pub enum Response {
     PullRequests(Vec<PullRequest>),
     Streams(Vec<StreamSummary>),
     OracleStream(Option<Box<StreamDetail>>),
+    OracleChats(crate::history_search::OracleChatPage),
     DingusPrompt(Box<crate::sessions::DingusPrompt>),
     DingusSkins(crate::dingus_skins::DingusSkins),
     DingusSkinDraft(crate::dingus_skins::DingusSkinDraft),
@@ -291,6 +300,7 @@ impl Response {
             Self::PullRequests(value) => serde_json::to_value(value),
             Self::Streams(value) => serde_json::to_value(value),
             Self::OracleStream(value) => serde_json::to_value(value),
+            Self::OracleChats(value) => serde_json::to_value(value),
             Self::DingusPrompt(value) => serde_json::to_value(value),
             Self::DingusSkins(value) => serde_json::to_value(value),
             Self::DingusSkinDraft(value) => serde_json::to_value(value),
@@ -385,6 +395,11 @@ impl Core {
             Request::ListPullRequests => Response::PullRequests(self.list_pull_requests()?),
             Request::ListStreams => Response::Streams(self.list_streams()?),
             Request::OracleStream => Response::OracleStream(self.oracle_stream()?.map(Box::new)),
+            Request::OracleChats {
+                query,
+                limit,
+                offset,
+            } => Response::OracleChats(self.oracle_chats(query.as_deref(), limit, offset)?),
             Request::DingusPrompt => Response::DingusPrompt(Box::new(self.dingus_prompt()?)),
             Request::DingusSkins => Response::DingusSkins(self.dingus_skins()?),
             Request::GenerateDingusSkin {

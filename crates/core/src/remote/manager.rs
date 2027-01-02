@@ -1154,6 +1154,7 @@ fn cached_response_for(request: &Request, cache: &HostCache) -> Option<Response>
         | Request::DraftPullRequest { .. }
         | Request::ListReviewers { .. }
         | Request::OracleStream
+        | Request::OracleChats { .. }
         | Request::DingusPrompt
         | Request::DingusSkins
         | Request::GenerateDingusSkin { .. }
@@ -1224,6 +1225,7 @@ fn update_cache_from_response(entry: &HostEntry, response: &Response) {
         | Response::PullRequestDraft(_)
         | Response::Reviewers(_)
         | Response::OracleStream(_)
+        | Response::OracleChats(_)
         | Response::DingusPrompt(_)
         | Response::DingusSkins(_)
         | Response::DingusSkinDraft(_)

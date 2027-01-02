@@ -466,6 +466,12 @@ List a stream's agent sessions, newest first, with state, model, turn and comman
 
 Read a session's transcript: its brief, turns, task result, transcript items (oldest first), pending and recent approvals (so coordinators can report what awaits a person without resolving approvals themselves), and queued messages. Pages items with offset and limit; nextOffset is null on the last page. Strings over 4000 characters are cut (command output keeps its end) and the item is marked clipped. Reading never marks output as read.
 
+### `search_history`
+
+**Ordinary** · read-only · `(kind?, limit?, query, repositoryId?, scope?, since?, streamId?)`
+
+Full-text search across past conversations, stream context docs, and session transcripts. For the Oracle, covers past Dingus chats plus all streams' context docs and session transcripts. For ordinary sessions, covers the caller's stream tree (or all non-Oracle streams when cross-stream reads MCP access is enabled in Settings → Agents) and never includes Oracle chats. Excludes the caller's own live session. Use read_session or read_context to inspect a hit in full.
+
 ## [Reviews](../crates/core/src/external_actions/reviews.json)
 
 ### `read_review_diff`

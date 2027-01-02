@@ -92,6 +92,7 @@ const MERGETRAY_LABELS: Record<string, MergeTrayLabel> = {
   read_context: { verb: "Read", one: "the context doc" },
   edit_context: { verb: "Edited", one: "the context doc" },
   context_history: { verb: "Read", one: "the context doc's history" },
+  search_history: { verb: "Searched", one: "workspace history" },
   add_context_comment: { verb: "Commented on", one: "the context doc" },
   edit_context_comment: { verb: "Edited", one: "a context comment", many: "context comments" },
   list_context_comments: { verb: "Read", one: "the context comments" },

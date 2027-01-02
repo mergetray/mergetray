@@ -6,6 +6,7 @@ import {
   skipToken,
   keepPreviousData,
   queryOptions,
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
@@ -536,6 +537,7 @@ export const queryKeys = {
   localStreams: ["streams", "local"] as const,
   pullRequests: ["pull-requests"] as const,
   oracleStream: ["oracle-stream"] as const,
+  oracleChats: (query: string) => ["oracle-chats", query] as const,
   dingusPrompt: ["dingus-prompt"] as const,
   dingusSkins: ["dingus-skins"] as const,
   stream: (id: StreamId, deviceId?: DeviceId) => withDeviceKey(["stream", id] as const, deviceId),
@@ -1023,6 +1025,23 @@ export function useOracleStream() {
     queryKey: queryKeys.oracleStream,
     queryFn: () => backend.oracleStream(),
     refetchOnWindowFocus: "always",
+  });
+}
+
+const ORACLE_CHATS_PAGE_SIZE = 20;
+
+/** Past Dingus conversations, paginated and optionally filtered by FTS5 search. */
+export function useOracleChats(query: string, enabled = true) {
+  const trimmed = query.trim();
+  return useInfiniteQuery({
+    queryKey: queryKeys.oracleChats(trimmed),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      backend.oracleChats(trimmed === "" ? null : trimmed, ORACLE_CHATS_PAGE_SIZE, pageParam),
+    getNextPageParam: (lastPage, allPages) =>
+      lastPage.hasMore ? allPages.reduce((count, page) => count + page.items.length, 0) : undefined,
+    placeholderData: keepPreviousData,
+    enabled,
   });
 }
 

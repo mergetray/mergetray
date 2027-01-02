@@ -1,12 +1,18 @@
 //! Read-only views of other sessions. These are queries: they never
 //! dispatch, write, or mark output as read.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
-use crate::ids::{SessionId, StreamId};
+use crate::history_search::{
+    HistorySearchKind, HistorySearchOptions, HistorySearchScope, SearchVisibility, search_on,
+};
+use crate::ids::{RepositoryId, SessionId, StreamId};
 use crate::service::Core;
+use crate::time::Timestamp;
 
 use super::catalog::SessionToolScope;
 
@@ -34,6 +40,18 @@ enum Request {
         #[serde(default = "default_items")]
         limit: u32,
     },
+    SearchHistory {
+        query: String,
+        #[serde(default)]
+        scope: HistorySearchScope,
+        #[serde(default)]
+        kind: HistorySearchKind,
+        stream_id: Option<StreamId>,
+        repository_id: Option<RepositoryId>,
+        since: Option<i64>,
+        #[serde(default = "default_search_limit")]
+        limit: u32,
+    },
 }
 
 const fn default_sessions() -> u32 {
@@ -44,8 +62,13 @@ const fn default_items() -> u32 {
     40
 }
 
+const fn default_search_limit() -> u32 {
+    15
+}
+
 pub(super) fn call(
     core: &Core,
+    caller_session_id: SessionId,
     root_id: StreamId,
     scope: SessionToolScope,
     name: &str,
@@ -75,6 +98,65 @@ pub(super) fn call(
                 crate::sessions::store::require_session(&*core.lock()?, session_id)?.stream_id;
             let _target = super::resolve_read_stream(core, root_id, scope, Some(target_stream))?;
             read_session_payload(core, session_id, offset, limit, true)
+        }
+        Request::SearchHistory {
+            query,
+            scope: search_scope,
+            kind,
+            stream_id,
+            repository_id,
+            since,
+            limit,
+        } => {
+            if query.trim().is_empty() {
+                return Err(CoreError::invalid("Provide a non-empty search query."));
+            }
+            let conn = core.lock()?;
+            let is_oracle = crate::db::is_oracle_stream(&conn, root_id)?;
+            if !is_oracle && search_scope == HistorySearchScope::Chats {
+                return Err(CoreError::invalid(
+                    "Only the Oracle can search its own past chats.",
+                ));
+            }
+            let target_stream = match stream_id {
+                Some(id) => Some(super::resolve_read_stream_on(
+                    &conn,
+                    root_id,
+                    scope,
+                    Some(id),
+                )?),
+                None => None,
+            };
+            let visibility = if is_oracle {
+                SearchVisibility::Oracle {
+                    oracle_stream_id: root_id,
+                }
+            } else if scope.cross_stream_reads {
+                SearchVisibility::AllRegularStreams
+            } else {
+                let mut allowed = HashSet::from([root_id]);
+                for descendant in crate::db::stream_descendants(&conn, root_id)? {
+                    if descendant.origin != crate::domain::StreamOrigin::Oracle {
+                        let _inserted = allowed.insert(descendant.id);
+                    }
+                }
+                SearchVisibility::StreamTree(allowed)
+            };
+            let hits = search_on(
+                &conn,
+                &HistorySearchOptions {
+                    query: &query,
+                    scope: search_scope,
+                    kind,
+                    stream_id: target_stream,
+                    repository_id,
+                    since: since.map(Timestamp::from_millis),
+                    limit,
+                    exclude_session_id: Some(caller_session_id),
+                    visibility,
+                },
+            )?;
+            Ok(json!({ "query": query, "hits": hits }))
         }
     }
 }

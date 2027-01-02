@@ -30,6 +30,9 @@ pub(crate) const STYLE_HEADING: &str = "How they talk";
 const MAX_STYLE_CHARS: usize = 1_200;
 const NO_STYLE_YET: &str = "Nothing learned yet. Start plain, short, and unhurried.";
 const MAX_PERSONA_CHARS: usize = 20_000;
+/// Number of recent Dingus conversations surfaced in each new brief for continuity.
+const RECENT_ORACLE_CHATS: u32 = 5;
+const MAX_RECENT_CHAT_TITLE_CHARS: usize = 120;
 
 /// Where a part of the prompt comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -108,6 +111,7 @@ pub(crate) struct OracleInputs<'a> {
     pub name: Option<&'a str>,
     pub repositories: &'a [String],
     pub open_streams: &'a [String],
+    pub recent_chats: &'a [String],
     /// The Oracle scratch folder, once it exists.
     pub workspace: Option<&'a str>,
 }
@@ -225,6 +229,24 @@ fn stream_link(title: &str, id: crate::ids::StreamId) -> String {
     format!("[{label}](mergetray://stream/{id})")
 }
 
+fn format_recent_chat(
+    session_id: crate::ids::SessionId,
+    title: &str,
+    updated_at: crate::time::Timestamp,
+) -> String {
+    let cleaned = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = if cleaned.is_empty() {
+        "Conversation".to_owned()
+    } else {
+        super::brief::clip(&cleaned, MAX_RECENT_CHAT_TITLE_CHARS)
+    };
+    let timestamp = jiff::Timestamp::from_millisecond(updated_at.as_millis()).map_or_else(
+        |_error| format!("{} ms", updated_at.as_millis()),
+        |instant| instant.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+    );
+    format!("{label} ({timestamp}, session {session_id})")
+}
+
 fn live_state(inputs: &OracleInputs<'_>) -> String {
     let mut out = Vec::new();
     if !inputs.repositories.is_empty() {
@@ -235,6 +257,14 @@ fn live_state(inputs: &OracleInputs<'_>) -> String {
     if !inputs.open_streams.is_empty() {
         out.push("Open streams at session start (call list_streams for live details):".to_owned());
         out.extend(inputs.open_streams.iter().map(|line| format!("- {line}")));
+        out.push(String::new());
+    }
+    if !inputs.recent_chats.is_empty() {
+        out.push(
+            "Recent conversations at session start (call search_history or read_session for details):"
+                .to_owned(),
+        );
+        out.extend(inputs.recent_chats.iter().map(|line| format!("- {line}")));
         out.push(String::new());
     }
     out.push(inputs.workspace.map_or_else(
@@ -371,11 +401,24 @@ impl Core {
                 )
             })
             .collect();
-        let (saved, name) = {
+        let (saved, name, recent_chats) = {
             let conn = self.lock()?;
+            let recent_chats =
+                crate::history_search::oracle_chats_on(&conn, None, RECENT_ORACLE_CHATS, 0)?
+                    .items
+                    .into_iter()
+                    .map(|entry| {
+                        format_recent_chat(
+                            entry.session.id,
+                            &entry.session.title,
+                            entry.session.updated_at,
+                        )
+                    })
+                    .collect::<Vec<_>>();
             (
                 load_persona_override(&conn)?,
                 crate::dingus_skins::active_name(&conn)?,
+                recent_chats,
             )
         };
         Ok(compose(&OracleInputs {
@@ -384,6 +427,7 @@ impl Core {
             name: name.as_deref(),
             repositories: &repositories,
             open_streams: &open_streams,
+            recent_chats: &recent_chats,
             workspace,
         }))
     }
@@ -400,6 +444,7 @@ mod tests {
             name: None,
             repositories: &[],
             open_streams: &[],
+            recent_chats: &[],
             workspace: Some("/tmp/oracle"),
         }
     }
@@ -422,6 +467,7 @@ mod tests {
             name: None,
             repositories: &repositories,
             open_streams: &open_streams,
+            recent_chats: &[],
             workspace: Some("/tmp/oracle"),
         });
         assert_eq!(
@@ -533,5 +579,43 @@ mod tests {
         assert!(validate_persona("   ").is_err());
         assert!(validate_persona(&"a".repeat(MAX_PERSONA_CHARS + 1)).is_err());
         assert_eq!(validate_persona("  Be dry.\n").ok(), Some("Be dry."));
+    }
+
+    #[test]
+    fn recent_chats_appear_in_live_workspace_part_and_format_deterministically() {
+        let session_id = crate::ids::SessionId::generate();
+        let formatted = format_recent_chat(
+            session_id,
+            "  Billing\nretries   plan  ",
+            crate::time::Timestamp::from_millis(1_798_853_000_000),
+        );
+        assert_eq!(
+            formatted,
+            format!("Billing retries plan (2027-01-02 01:23 UTC, session {session_id})")
+        );
+
+        let untitled = format_recent_chat(
+            session_id,
+            "   ",
+            crate::time::Timestamp::from_millis(1_798_853_000_000),
+        );
+        assert!(untitled.starts_with("Conversation (2027-01-02 01:23 UTC, session "));
+
+        let recent_chats = vec![formatted.clone()];
+        let prompt = compose(&OracleInputs {
+            recent_chats: &recent_chats,
+            ..inputs("", None)
+        });
+        let text = prompt.text();
+        assert!(
+            text.contains(
+                "Recent conversations at session start (call search_history or read_session for details):"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(&format!("- {formatted}")), "{text}");
+        // Omitted when there are no prior chats.
+        let empty = compose(&inputs("", None)).text();
+        assert!(!empty.contains("Recent conversations at session start"));
     }
 }

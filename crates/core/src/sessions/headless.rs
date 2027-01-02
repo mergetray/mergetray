@@ -29,7 +29,12 @@ use crate::events::EventPayload;
 use crate::ids::{ApprovalId, SessionId};
 use crate::service::Core;
 
-fn claude_launch_options(session: &Session, sandboxed_commands: bool) -> claude::LaunchOptions<'_> {
+fn claude_launch_options<'a>(
+    session: &'a Session,
+    sandboxed_commands: bool,
+    disable_auto_memory: bool,
+    extra_settings: Option<&'a Value>,
+) -> claude::LaunchOptions<'a> {
     claude::LaunchOptions {
         provider_thread_id: &session.provider_thread_id,
         model: session.model.as_deref(),
@@ -41,6 +46,8 @@ fn claude_launch_options(session: &Session, sandboxed_commands: bool) -> claude:
             .as_ref()
             .and_then(crate::prompts::AgentTask::result_schema),
         sandboxed_commands,
+        disable_auto_memory,
+        extra_settings,
     }
 }
 
@@ -90,19 +97,19 @@ impl Core {
             })
             .transpose()
             .inspect_err(|_| self.revoke_control_session(session.id))?;
-        let launch_options = claude_launch_options(session, sandbox.is_some());
-        let mut args = claude::arguments(
+        let oracle = db::is_oracle_stream(&*self.lock()?, session.stream_id)?;
+        let extra_settings = (session.execution_policy != super::ExecutionPolicy::WorktreeOnly)
+            .then(|| self.agent_path.claude_settings())
+            .flatten();
+        let launch_options =
+            claude_launch_options(session, sandbox.is_some(), oracle, extra_settings.as_ref());
+        let args = claude::arguments(
             &launch_options,
             launch,
             brief.as_deref(),
             mcp.as_deref(),
             trusted,
         );
-        if session.execution_policy != super::ExecutionPolicy::WorktreeOnly
-            && let Some(settings) = self.agent_path.claude_settings()
-        {
-            args.extend(["--settings".to_owned(), settings.to_string()]);
-        }
         let normalizer = Mutex::new(Normalizer::new(&environment.path));
         let runtime = Arc::clone(&self.sessions);
         let (usage_ready, ready) = std::sync::mpsc::sync_channel(1);
@@ -135,6 +142,9 @@ impl Core {
         });
         let mut env = self.agent_path.child_env(session, environment);
         env.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1".to_owned()));
+        if oracle {
+            env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1".to_owned()));
+        }
         let spawned = ClaudeProcess::spawn(
             &Spawn {
                 exe: &exe,

@@ -26,6 +26,7 @@ pub mod error;
 pub mod events;
 pub mod external_actions;
 pub mod handoff;
+pub mod history_search;
 mod jsx;
 mod lifecycle;
 pub mod links;

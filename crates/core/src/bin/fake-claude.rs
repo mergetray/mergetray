@@ -113,6 +113,27 @@ mod stream {
 
     use serde_json::{Value, json};
 
+    fn auto_memory_report(args: &[String]) -> String {
+        let settings_flags: Vec<Value> = args
+            .windows(2)
+            .filter_map(|pair| {
+                (pair.first().map(String::as_str) == Some("--settings"))
+                    .then(|| pair.get(1).and_then(|raw| serde_json::from_str(raw).ok()))
+                    .flatten()
+            })
+            .collect();
+        let env_disabled = std::env::var("CLAUDE_CODE_DISABLE_AUTO_MEMORY").as_deref() == Ok("1");
+        let settings_disabled = settings_flags
+            .iter()
+            .any(|s| s.get("autoMemoryEnabled") == Some(&json!(false)));
+        json!({
+            "settingsCount": settings_flags.len(),
+            "settingsDisabled": settings_disabled,
+            "envDisabled": env_disabled,
+        })
+        .to_string()
+    }
+
     #[derive(Clone)]
     struct Headless {
         session_id: String,
@@ -831,6 +852,7 @@ mod stream {
                     },
                     1,
                 ),
+                "auto-memory" => self.say(&auto_memory_report(args), 1),
                 "think" => {
                     self.assistant(
                         &self.id("msg", 1),

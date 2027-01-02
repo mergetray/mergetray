@@ -14,10 +14,10 @@ use crate::error::CoreError;
 use crate::ids::{ApprovalId, EnvironmentId, SessionId, StreamId};
 use crate::time::Timestamp;
 
-const SESSION_COLUMNS: &str = "id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, \
+pub(crate) const SESSION_COLUMNS: &str = "id, stream_id, environment_id, provider, provider_thread_id, title, brief, state, \
      state_detail, current_turn_id, created_at, updated_at, model, reasoning_effort, reviewed_turn_id, ended_at, task, execution_policy, approval_level";
 
-fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
+pub(crate) fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
         id: row.get(0)?,
         stream_id: row.get(1)?,
