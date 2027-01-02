@@ -649,6 +649,63 @@ function panelWindowTitleBarHeight(): number {
 }
 
 /**
+ * Makes `titleBar` move the panel window `label` when dragged, and zoom it
+ * when double-clicked, as a native title bar does. Like Tauri's own drag
+ * regions on macOS, the second click of a double-click doesn't drag, and the
+ * zoom waits for the release in the same spot.
+ */
+function moveWindowFromTitleBar(titleBar: HTMLElement, label: string) {
+  let pressedAt: { x: number; y: number } | null = null;
+  titleBar.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || event.target !== titleBar) return;
+    pressedAt = null;
+    if (event.detail === 2) {
+      pressedAt = { x: event.clientX, y: event.clientY };
+      return;
+    }
+    if (event.detail !== 1) return;
+    event.preventDefault();
+    void backend.startPanelWindowDrag(label);
+  });
+  titleBar.addEventListener("mouseup", (event) => {
+    const pressed = pressedAt;
+    pressedAt = null;
+    if (
+      event.button === 0 &&
+      event.detail === 2 &&
+      pressed?.x === event.clientX &&
+      pressed.y === event.clientY
+    )
+      void backend.togglePanelWindowZoom(label);
+  });
+}
+
+const DRAG_REGION = "data-tauri-drag-region";
+
+/**
+ * Keeps Tauri's drag regions in an undocked window's page from acting. WebKit
+ * sends that page's IPC as the main window's, so a drag region there would
+ * move the main window (`panel_window.rs`). Tauri's `drag.js` listens on the
+ * document as events bubble, and uses the drag region nearest the pressed
+ * element. When a left press or release is under one that isn't `"false"`,
+ * this stops it at `body`, so `drag.js` never sees it. The page's own
+ * handlers, React's included, run first. The title bar has no drag region,
+ * and moves its window with `moveWindowFromTitleBar`.
+ */
+function ignoreDragRegions(doc: Document) {
+  const ignore = (event: MouseEvent) => {
+    if (event.button !== 0) return;
+    const region = event
+      .composedPath()
+      .find((target) => target instanceof Element && target.hasAttribute(DRAG_REGION));
+    if (region instanceof Element && region.getAttribute(DRAG_REGION) !== "false")
+      event.stopPropagation();
+  };
+  doc.body.addEventListener("mousedown", ignore);
+  doc.body.addEventListener("mouseup", ignore);
+}
+
+/**
  * Opens an undocked window at `place`: on the screen, or in the window
  * `from`. Its dock shows `fill` once it loads.
  */
@@ -701,9 +758,10 @@ function openPanelWindow(
       const doc = panelWindow.document;
       // The main window's title bar, under the window buttons (panel_window.rs).
       if (backend.kind !== "mock") {
+        ignoreDragRegions(doc);
         const titleBar = doc.createElement("div");
         titleBar.className = "window-titlebar";
-        titleBar.setAttribute("data-tauri-drag-region", "");
+        moveWindowFromTitleBar(titleBar, label);
         doc.body.append(titleBar);
       }
       const container = doc.createElement("div");

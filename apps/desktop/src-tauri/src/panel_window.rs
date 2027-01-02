@@ -1,17 +1,21 @@
 //! Undocked panels. The stream dock undocks a panel with
 //! `window.open("/popout.html")`; the panel moves into that window and keeps
-//! running on the main window's JavaScript. Its only permissions of its own
-//! (`capabilities/panel-windows.json`) let its drawn title bar move and zoom
-//! the window. Every other `window.open` is refused, as it was before.
+//! running on the main window's JavaScript. `WebKit` gives the window the
+//! main window's webview configuration, so any IPC from its page comes from
+//! `main`: its drawn title bar moves and zooms it through
+//! [`start_panel_window_drag`] and [`toggle_panel_window_zoom`], which name
+//! the window by label, not through `data-tauri-drag-region`. Every other
+//! `window.open` is refused, as it was before.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mergetray_core::error::ApiError;
 use serde::Serialize;
+use tauri::utils::config::WindowConfig;
 use tauri::webview::{NewWindowFeatures, NewWindowResponse, Url};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, Manager, TitleBarStyle, WebviewUrl, WebviewWindowBuilder,
-    Window, WindowEvent,
+    AppHandle, Emitter, Manager, TitleBarStyle, WebviewUrl, WebviewWindowBuilder, Window,
+    WindowEvent,
 };
 
 /// The page the dock opens; it lives in the interface's `public` folder.
@@ -351,17 +355,82 @@ pub(crate) async fn close_panel_window(app: AppHandle, label: String) -> Result<
         .map_err(|error| ApiError::internal(format!("Couldn't close the window: {error}")))
 }
 
-/// Where the main window's buttons are (`trafficLightPosition` in
-/// `tauri.conf.json`), so panel windows put theirs in the same place.
-fn main_traffic_lights(app: &AppHandle) -> Option<LogicalPosition<f64>> {
-    let main = app
-        .config()
+/// Moves the undocked panel window `label` with the pointer, from its drawn
+/// title bar. The page can't use `data-tauri-drag-region`: `WebKit` gives a
+/// `window.open` window the opener's configuration, so its IPC comes from
+/// `main` and would move the main window instead. The label names the window.
+#[tauri::command]
+pub(crate) async fn start_panel_window_drag(app: AppHandle, label: String) -> Result<(), ApiError> {
+    let Some(window) = panel_window(&app, &label)? else {
+        return Ok(());
+    };
+    window
+        .start_dragging()
+        .map_err(|error| ApiError::internal(format!("Couldn't move the window: {error}")))
+}
+
+/// Zooms or unzooms the undocked panel window `label`, as double-clicking a
+/// title bar does.
+#[tauri::command]
+pub(crate) async fn toggle_panel_window_zoom(
+    app: AppHandle,
+    label: String,
+) -> Result<(), ApiError> {
+    let Some(window) = panel_window(&app, &label)? else {
+        return Ok(());
+    };
+    let failed =
+        |error: tauri::Error| ApiError::internal(format!("Couldn't zoom the window: {error}"));
+    if window.is_maximized().map_err(failed)? {
+        window.unmaximize().map_err(failed)
+    } else {
+        window.maximize().map_err(failed)
+    }
+}
+
+/// The undocked panel window `label`, if it's open.
+fn panel_window(app: &AppHandle, label: &str) -> Result<Option<Window>, ApiError> {
+    if !is_panel_window(label) {
+        return Err(ApiError::internal(format!("{label} isn't a panel window")));
+    }
+    Ok(app.get_window(label))
+}
+
+/// The window `label`'s setup from `tauri.conf.json`.
+fn configured_window<'a>(app: &'a AppHandle, label: &str) -> Option<&'a WindowConfig> {
+    app.config()
         .app
         .windows
         .iter()
-        .find(|window| window.label == "main")?;
-    let spot = main.traffic_light_position.as_ref()?;
-    Some(LogicalPosition::new(spot.x, spot.y))
+        .find(|window| window.label == label)
+}
+
+/// A panel window's setup: `url` in a `width` by `height` window whose page
+/// draws the same title bar as the main window, under window buttons that sit
+/// where the main window's do (`trafficLightPosition` in `tauri.conf.json`).
+/// The buttons are placed at the window level, so they stay put when the
+/// window lays out again (on resize, or when Design's view moves in). Nothing
+/// else of the main window's setup applies.
+fn panel_window_config(
+    main: Option<&WindowConfig>,
+    label: &str,
+    url: Url,
+    (width, height): (f64, f64),
+) -> WindowConfig {
+    WindowConfig {
+        label: label.to_owned(),
+        url: WebviewUrl::External(url),
+        width,
+        height,
+        min_width: Some(MIN_WIDTH),
+        min_height: Some(MIN_HEIGHT),
+        // No title: the window's tabs say what's in it.
+        title: String::new(),
+        title_bar_style: TitleBarStyle::Overlay,
+        hidden_title: true,
+        traffic_light_position: main.and_then(|main| main.traffic_light_position.clone()),
+        ..WindowConfig::default()
+    }
 }
 
 /// Answers a `window.open` from the main window.
@@ -395,8 +464,16 @@ pub(crate) fn open(
     let position = requested_position(app, &asked)
         .filter(|&(x, y)| usable_on_a_display(x, y, width, height, &displays(app)));
     let label = format!("{LABEL_PREFIX}{}", window_id(&url));
+    let config = panel_window_config(configured_window(app, "main"), &label, url, (width, height));
+    let mut builder = match WebviewWindowBuilder::from_config(app, &config) {
+        Ok(builder) => builder,
+        Err(error) => {
+            tracing::warn!(%error, "could not open an undocked panel");
+            return NewWindowResponse::Deny;
+        }
+    };
     // After the features, so this size replaces theirs.
-    let mut builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
+    builder = builder
         .window_features(features)
         // Undocked panels can show Dingus too.
         .on_web_resource_request(|request, response| {
@@ -407,16 +484,7 @@ pub(crate) fn open(
     if let Some((x, y)) = position {
         builder = builder.position(x, y);
     }
-    // The page draws the same title bar as the main window, under the window
-    // buttons, which sit where they do in the main window.
-    builder = builder
-        .title_bar_style(TitleBarStyle::Overlay)
-        .hidden_title(true);
-    if let Some(spot) = main_traffic_lights(app) {
-        builder = builder.traffic_light_position(spot);
-    }
-    // No title: the window's tabs say what's in it.
-    let built = builder.title("").build();
+    let built = builder.build();
     match built {
         Ok(window) => {
             // At the app's zoom, like every other window.
@@ -445,12 +513,66 @@ pub(crate) fn open(
 mod tests {
     use super::{
         DEFAULT_HEIGHT, DEFAULT_WIDTH, Display, MIN_HEIGHT, MIN_WIDTH, page_point, panel_size,
-        place_from, requested, title_bar_on_a_display, usable_on_a_display,
+        panel_window_config, place_from, requested, title_bar_on_a_display, usable_on_a_display,
     };
-    use tauri::Url;
+    use tauri::utils::config::{LogicalPosition, WindowConfig};
+    use tauri::{TitleBarStyle, Url, WebviewUrl};
 
     fn url(query: &str) -> Url {
         Url::parse(&format!("http://localhost:1420/popout.html?{query}")).unwrap()
+    }
+
+    fn main_window() -> WindowConfig {
+        serde_json::from_str(
+            r#"{
+                "label": "main",
+                "create": false,
+                "title": "MergeTray",
+                "width": 1320,
+                "height": 860,
+                "minWidth": 960,
+                "minHeight": 600,
+                "titleBarStyle": "Overlay",
+                "hiddenTitle": true,
+                "trafficLightPosition": { "x": 14, "y": 21 }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_panel_window_keeps_its_buttons_where_the_main_windows_are() {
+        let page = url("window=a");
+        let config = panel_window_config(
+            Some(&main_window()),
+            "panel-a",
+            page.clone(),
+            (640.0, 480.0),
+        );
+        assert_eq!(config.label, "panel-a");
+        assert_eq!(config.url, WebviewUrl::External(page));
+        assert_eq!(config.title, "");
+        assert_eq!(config.title_bar_style, TitleBarStyle::Overlay);
+        assert!(config.hidden_title);
+        // At the window level, so the buttons stay put when the window
+        // lays out again.
+        assert_eq!(
+            config.traffic_light_position,
+            Some(LogicalPosition { x: 14.0, y: 21.0 })
+        );
+        assert_eq!((config.width, config.height), (640.0, 480.0));
+        assert_eq!(config.min_width, Some(MIN_WIDTH));
+        assert_eq!(config.min_height, Some(MIN_HEIGHT));
+        // Nothing else of the main window's comes along.
+        assert!(config.create && config.visible && config.focus);
+    }
+
+    #[test]
+    fn a_panel_window_without_a_main_window_config_still_draws_its_own_title_bar() {
+        let config = panel_window_config(None, "panel-a", url("window=a"), (640.0, 480.0));
+        assert_eq!(config.title_bar_style, TitleBarStyle::Overlay);
+        assert!(config.hidden_title);
+        assert_eq!(config.traffic_light_position, None);
     }
 
     #[test]

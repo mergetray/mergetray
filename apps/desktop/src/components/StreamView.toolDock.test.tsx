@@ -1128,12 +1128,139 @@ it("draws the main window's title bar across an undocked window in the app, and 
     const box = stream.host.getBoundingClientRect();
     expect(Number(url.searchParams.get("top"))).toBe(Math.round(box.top - 46));
     const bar = panelWindow.document.body.querySelector(":scope > .window-titlebar");
-    expect(bar?.hasAttribute("data-tauri-drag-region")).toBe(true);
+    expect(bar).not.toBeNull();
     expect(tabsIn(panelWindow.document)).toEqual(["Code"]);
   } finally {
     stream.close();
     Object.defineProperty(backend, "kind", { value: kind, configurable: true });
     document.documentElement.style.removeProperty("--titlebar-height");
+  }
+});
+
+it("moves and zooms an undocked window from its title bar by the window's label, never the main window", async () => {
+  // WebKit sends the undocked page's IPC as the main window's, so Tauri's
+  // own drag regions there would move the main window.
+  const kind = backend.kind;
+  Object.defineProperty(backend, "kind", { value: "tauri", configurable: true });
+  const drag = vi.spyOn(backend, "startPanelWindowDrag");
+  const zoom = vi.spyOn(backend, "togglePanelWindowZoom");
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const { panelWindow, opened } = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    const label = String(opened.mock.calls[0]?.[1]);
+    const doc = panelWindow.document;
+    const bar = doc.body.querySelector(":scope > .window-titlebar");
+    expect(bar?.hasAttribute("data-tauri-drag-region")).toBe(false);
+    const press = (type: string, detail: number, button = 0, at = { x: 200, y: 20 }) =>
+      bar?.dispatchEvent(
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          detail,
+          button,
+          clientX: at.x,
+          clientY: at.y,
+        }),
+      );
+    press("mousedown", 1, 2);
+    expect(drag).not.toHaveBeenCalled();
+    press("mousedown", 1);
+    expect(drag).toHaveBeenCalledExactlyOnceWith(label);
+    press("mouseup", 1);
+    // The second click of a double-click zooms on release, and doesn't drag.
+    press("mousedown", 2);
+    expect(drag).toHaveBeenCalledOnce();
+    expect(zoom).not.toHaveBeenCalled();
+    press("mouseup", 2);
+    expect(zoom).toHaveBeenCalledExactlyOnceWith(label);
+    // Moving before the release cancels the zoom, as on macOS.
+    press("mousedown", 1);
+    press("mouseup", 1);
+    press("mousedown", 2);
+    press("mouseup", 2, 0, { x: 204, y: 20 });
+    expect(zoom).toHaveBeenCalledOnce();
+    // A release with no double-click press before it doesn't zoom.
+    press("mouseup", 2);
+    expect(zoom).toHaveBeenCalledOnce();
+  } finally {
+    stream.close();
+    drag.mockRestore();
+    zoom.mockRestore();
+    Object.defineProperty(backend, "kind", { value: kind, configurable: true });
+  }
+});
+
+it("keeps Tauri's drag regions in an undocked window from acting, since they'd move the main window", async () => {
+  const kind = backend.kind;
+  Object.defineProperty(backend, "kind", { value: "tauri", configurable: true });
+  await setAlpha([]);
+  const [one] = await streamIds();
+  const { panelWindow } = fakePanelWindow();
+  const stream = await open(one);
+  try {
+    const undock = tabMenu(stream.host, "Code").find((item) => item.textContent === "Undock");
+    act(() => {
+      undock?.click();
+    });
+    act(() => {
+      panelWindow.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    const doc = panelWindow.document;
+    // Stands in for Tauri's drag.js, which listens on the document.
+    const reached: string[] = [];
+    const listen = (event: Event) => {
+      if (event.target instanceof Element) reached.push(`${event.type} ${event.target.id}`);
+    };
+    doc.addEventListener("mousedown", listen);
+    doc.addEventListener("mouseup", listen);
+    const header = doc.createElement("header");
+    header.setAttribute("data-tauri-drag-region", "deep");
+    header.innerHTML = `<span id="deep"></span><div data-tauri-drag-region="false"><span id="opted-out"></span></div>`;
+    // The page's own handlers under a drag region still get the press.
+    const own: string[] = [];
+    const listenOwn = (event: Event) => {
+      own.push(event.type);
+    };
+    header.addEventListener("mousedown", listenOwn);
+    header.addEventListener("mouseup", listenOwn);
+    const plain = doc.createElement("span");
+    plain.id = "plain";
+    doc.body.append(header, plain);
+    const press = (id: string, button = 0) => {
+      for (const type of ["mousedown", "mouseup"])
+        doc.getElementById(id)?.dispatchEvent(new MouseEvent(type, { bubbles: true, button }));
+    };
+    press("deep");
+    press("opted-out");
+    press("plain");
+    press("deep", 2);
+    expect(reached).toEqual([
+      "mousedown opted-out",
+      "mouseup opted-out",
+      "mousedown plain",
+      "mouseup plain",
+      "mousedown deep",
+      "mouseup deep",
+    ]);
+    expect(own).toEqual(["mousedown", "mouseup", "mousedown", "mouseup", "mousedown", "mouseup"]);
+    doc.removeEventListener("mousedown", listen);
+    doc.removeEventListener("mouseup", listen);
+    header.remove();
+    plain.remove();
+  } finally {
+    stream.close();
+    Object.defineProperty(backend, "kind", { value: kind, configurable: true });
   }
 });
 

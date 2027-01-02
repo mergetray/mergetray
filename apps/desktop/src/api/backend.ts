@@ -381,6 +381,14 @@ export interface Backend {
   /** Closes an undocked panel window, by its label (`panel-<id>`). */
   closePanelWindow(label: string): Promise<void>;
   /**
+   * Moves an undocked panel window with the pointer, by its label, from its
+   * drawn title bar. Its page can't use `data-tauri-drag-region`: WebKit sends
+   * its IPC as the main window's, so that would move the main window.
+   */
+  startPanelWindowDrag(label: string): Promise<void>;
+  /** Zooms or unzooms an undocked panel window, by its label. */
+  togglePanelWindowZoom(label: string): Promise<void>;
+  /**
    * Where an undocked panel window is, by its label, or `null` where only the
    * page knows (the browser mock). `window.screenX` and `screenY` can't be
    * used: on macOS, WebKit measures them up from the bottom of the screen.

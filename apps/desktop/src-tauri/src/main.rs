@@ -512,6 +512,8 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::clipboard_file_paths,
             panel_window::window_under_pointer,
             panel_window::close_panel_window,
+            panel_window::start_panel_window_drag,
+            panel_window::toggle_panel_window_zoom,
             panel_window::panel_window_place,
             preview_canvas::preview_canvas_port,
             preview_view::preview_view_open,
