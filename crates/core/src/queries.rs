@@ -111,6 +111,8 @@ pub struct StreamDetail {
     pub context: crate::context::ContextState,
     /// Comments on the context doc, by thread, oldest first.
     pub context_threads: Vec<crate::context_comments::ContextThread>,
+    /// Whether this stream has stored context images or uploaded files on disk.
+    pub has_stored_files: bool,
     /// What the person has done about comments on the linked issues.
     pub comment_states: Vec<crate::domain::CommentState>,
     /// Newest first.
@@ -686,6 +688,7 @@ impl Core {
             comment_states: db::comment_states_for_stream(&conn, id)?,
             context: crate::context::state(&conn, id)?,
             context_threads: crate::context_comments::threads(&conn, id)?,
+            has_stored_files: self.stream_has_stored_files(id),
             pull_request_preparation: crate::pulls::pull_request_preparation(
                 &conn, &sessions, &links,
             )?,

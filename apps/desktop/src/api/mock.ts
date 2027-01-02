@@ -3206,6 +3206,7 @@ function wakeMock(stream: Stream, now: number) {
 }
 
 const involvementOverrides = new Map<StreamId, Involvement>();
+const storedFileStreams = new Set<StreamId>();
 
 const streamWorkflows = new Map<StreamId, StreamWorkflowInstance>();
 
@@ -4737,6 +4738,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         const extension = /\.(png|jpe?g|gif|webp)$/i.exec(action.path)?.[1]?.toLowerCase();
         if (extension === undefined)
           fail({ kind: "invalid", message: "Choose a PNG, JPEG, GIF, or WebP image." });
+        storedFileStreams.add(stream.id);
         return {
           type: "context_image_added",
           stream,
@@ -4748,6 +4750,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         const extension = /\.(png|jpe?g|gif|webp)$/i.exec(action.fileName)?.[1]?.toLowerCase();
         if (extension === undefined)
           fail({ kind: "invalid", message: "Choose a PNG, JPEG, GIF, or WebP image." });
+        storedFileStreams.add(stream.id);
         return {
           type: "context_image_added",
           stream,
@@ -4758,6 +4761,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         const stream = findStream(action.streamId);
         const name = action.fileName.trim().split(/[\\/]/).at(-1) ?? "";
         if (name === "") fail({ kind: "invalid", message: "File name cannot be blank." });
+        storedFileStreams.add(stream.id);
         return {
           type: "stream_file_uploaded",
           stream,
@@ -5072,6 +5076,7 @@ function execute(action: Action, notify = true): ActionOutcome {
         if (touched)
           fail({ kind: "invalid", message: "This stream has work in it. Archive it instead." });
         streams.splice(streams.indexOf(stream), 1);
+        storedFileStreams.delete(stream.id);
         return { type: "stream_discarded", streamId: stream.id };
       }
       case "set_note": {
@@ -9925,6 +9930,7 @@ export const mockBackend: Backend = {
         ),
         context: contextMock.state(stream.id),
         contextThreads: threadsMock.threads(stream.id),
+        hasStoredFiles: storedFileStreams.has(stream.id),
         summary,
         commentStates: commentStates.filter((state) =>
           links.some((link) => link.id === state.linkId && link.streamId === stream.id),

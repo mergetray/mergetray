@@ -230,6 +230,7 @@ function makeDetail(
     readSources: [],
     context: { revision: 0, proposals: [] },
     contextThreads: [],
+    hasStoredFiles: false,
   };
 }
 

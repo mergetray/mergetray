@@ -130,7 +130,8 @@ interface SidebarProps {
   onSettings: () => void;
   onMetrics: () => void;
   creatingStream: boolean;
-  onNewStream: () => void;
+  onNewStream: (deviceId?: DeviceId) => void;
+  onQuickStream?: () => void;
   /** Which build this is, shown at the bottom. */
   status: ReactNode;
   /** The draggable right edge. */
@@ -690,6 +691,14 @@ export function Sidebar(props: SidebarProps) {
     />
   );
 
+  const connectedRemoteMachines = useMemo(
+    () =>
+      remoteConnections
+        .filter((conn) => conn.state.state === "connected")
+        .map((conn) => ({ deviceId: conn.deviceId, name: conn.name })),
+    [remoteConnections],
+  );
+
   return (
     <nav className="sidebar" aria-label="Streams">
       {/* Room for the app's navigation controls, pinned over this corner. */}
@@ -697,6 +706,8 @@ export function Sidebar(props: SidebarProps) {
       <NewStreamButton
         className="sidebar-new-stream"
         creating={props.creatingStream}
+        remoteMachines={connectedRemoteMachines}
+        {...(props.onQuickStream === undefined ? {} : { onQuickStream: props.onQuickStream })}
         onClick={props.onNewStream}
       />
 
@@ -909,7 +920,9 @@ export function Sidebar(props: SidebarProps) {
                         size="compact"
                         className="nav-stage-action"
                         loading={props.creatingStream}
-                        onClick={props.onNewStream}
+                        onClick={() => {
+                          props.onNewStream();
+                        }}
                         label="New stream"
                         title="New stream (⌘N)"
                       >

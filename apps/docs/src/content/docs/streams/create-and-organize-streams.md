@@ -19,7 +19,7 @@ Press **⌘N** to create a stream. Give it a title you’ll recognize in the sid
 
 Use **Quick stream** (**⌘⇧N**) when you already know what to ask. Enter the request, choose a repository, and select **Start**. MergeTray creates a stream and sends your request as its first session prompt. If the session fails to start after the stream was created, choose **Retry start** or **Open stream** to keep working in it.
 
-When another Mac is connected through [Remote access](/docs/integrations/remote-access/), **New stream on** appears in **New stream** and **Quick stream** so you can choose **This Mac** or any connected Mac that has the selected repository. Sub-streams stay locked to their parent’s machine.
+When another Mac is connected through [Remote access](/docs/integrations/remote-access/), a menu beside **New stream** lets you create a stream directly on **This Mac** or any connected Mac (or open **Quick stream**). On a fresh top-level stream before work starts, you can also change **Computer** under the title to move it to another connected Mac, and **Quick stream** (**⌘⇧N**) includes a **New stream on** picker. Sub-streams stay locked to their parent’s machine.
 
 ## Find the work again
 

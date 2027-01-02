@@ -86,6 +86,7 @@ function makeDetail(pullRequestPreparation: PullRequestPreparation | null): Stre
     readSources: [],
     context: { revision: 0, proposals: [] },
     contextThreads: [],
+    hasStoredFiles: false,
   };
 }
 

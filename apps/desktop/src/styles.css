@@ -891,6 +891,36 @@
   color: rgb(255 255 255 / 0.7);
 }
 
+.new-stream-split {
+  display: flex;
+  align-items: stretch;
+}
+
+.new-stream-split .nav-item.new-stream-button {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.new-stream-split .new-stream-menu-trigger {
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-left: 1px solid rgb(255 255 255 / 0.25);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  background: color-mix(in srgb, var(--accent) 82%, #000);
+  color: #fff;
+}
+
+.new-stream-split .new-stream-menu-trigger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 72%, #000);
+  color: #fff;
+}
+
+.new-stream-split .new-stream-menu-trigger:disabled {
+  opacity: 0.6;
+}
+
 /* The outline segmented control's highlight, sliding behind the chosen
    option: neutral, a step lighter than the Planning and Delivery rows. */
 .segmented-highlight {

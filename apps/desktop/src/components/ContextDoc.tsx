@@ -57,6 +57,8 @@ interface DocControls {
   flush: (() => void) | null;
   /** Save what's typed now, and settle once the saves running have, so a comment checks the doc as shown. */
   saved: (() => Promise<void>) | null;
+  /** Save what's typed now and reject if any context draft still hasn't persisted. */
+  persist: (() => Promise<void>) | null;
 }
 
 /** An issue's body as the doc: its markdown, without the template comments issue forms leave. */
@@ -82,6 +84,7 @@ export function ContextDoc({
 }) {
   const { stream } = detail.summary;
   const [showHistory, setShowHistory] = useState(false);
+  const [moving, setMoving] = useState(false);
   // Text chosen in the doc to comment on, and the thread in focus.
   const [draft, setDraft] = useState<QuoteDraft | null>(null);
   const [active, setActive] = useState<ActiveThread | null>(null);
@@ -90,6 +93,7 @@ export function ContextDoc({
     dropIssue: null,
     flush: null,
     saved: null,
+    persist: null,
   });
   // The editor registers what the issue bar can drive.
   const register = useCallback((part: Partial<DocControls>) => {
@@ -105,9 +109,21 @@ export function ContextDoc({
       {!showHistory && (
         <IssueBar detail={detail} doc={doc} selected={selected} onSelect={setChosen} />
       )}
-      <DocTitle streamId={stream.id} title={stream.title} />
+      <DocTitle streamId={stream.id} title={stream.title} disabled={moving} />
       <div className="ctx-head">
-        <StreamParent detail={detail} onSelectStream={onSelectStream} />
+        <StreamParent
+          detail={detail}
+          onSelectStream={onSelectStream}
+          onMovingChange={setMoving}
+          beforeMoveMachine={async () => {
+            const persist = doc().persist;
+            if (persist !== null) {
+              await persist();
+            } else if (drafts.held(stream.id) !== null) {
+              throw new Error("Context edits haven't been saved yet.");
+            }
+          }}
+        />
         {versions > 0 && (
           <div className="ctx-toolbar">
             <Button
@@ -127,19 +143,21 @@ export function ContextDoc({
         <ContextHistory detail={detail} onOpenSession={onOpenSession} />
       ) : (
         <>
-          <DocEditor
-            streamId={stream.id}
-            intent={stream.intent}
-            revision={detail.context.revision}
-            proposals={detail.context.proposals}
-            keys={keys}
-            selected={selected}
-            register={register}
-            threads={detail.contextThreads}
-            active={active}
-            onActivate={setActive}
-            onComment={setDraft}
-          />
+          <div inert={moving}>
+            <DocEditor
+              streamId={stream.id}
+              intent={stream.intent}
+              revision={detail.context.revision}
+              proposals={detail.context.proposals}
+              keys={keys}
+              selected={selected}
+              register={register}
+              threads={detail.contextThreads}
+              active={active}
+              onActivate={setActive}
+              onComment={setDraft}
+            />
+          </div>
           <ContextComments
             detail={detail}
             beforeComment={async () => {
@@ -164,7 +182,15 @@ export function ContextDoc({
 const UNTITLED = "Untitled stream";
 
 /** The stream's title at the top of its doc, edited in place like the header's. */
-function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
+function DocTitle({
+  streamId,
+  title,
+  disabled = false,
+}: {
+  streamId: StreamId;
+  title: string;
+  disabled?: boolean;
+}) {
   const dispatch = useDispatch();
   const shown = title === UNTITLED ? "" : title;
   const [draft, setDraft] = useState(shown);
@@ -224,6 +250,7 @@ function DocTitle({ streamId, title }: { streamId: StreamId; title: string }) {
         placeholder={UNTITLED}
         autoComplete="off"
         rows={1}
+        disabled={disabled}
         value={draft}
         onFocus={() => {
           editing.current = true;
@@ -727,6 +754,18 @@ function DocEditor({
         flush();
         await saving;
       },
+      persist: async () => {
+        flush();
+        await saving;
+        if (drafts.held(streamId) !== null) {
+          const retry = drafts.retry(streamId, send);
+          track(retry);
+          await retry;
+        }
+        if (drafts.held(streamId) !== null) {
+          throw new Error("Context edits haven't been saved yet.");
+        }
+      },
       openIssue: async (key, body) => {
         flush();
         editing.current = key;
@@ -752,7 +791,7 @@ function DocEditor({
       flush();
       instance.destroy();
       editor.current = null;
-      register({ openIssue: null, dropIssue: null, flush: null, saved: null });
+      register({ openIssue: null, dropIssue: null, flush: null, saved: null, persist: null });
     };
   }, [streamId, latest, send, settle, register, images]);
 

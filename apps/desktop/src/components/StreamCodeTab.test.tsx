@@ -153,6 +153,7 @@ const detail: StreamDetail = {
   readSources: [],
   context: { revision: 0, proposals: [] },
   contextThreads: [],
+  hasStoredFiles: false,
 };
 
 const originalFiles = code.files;
