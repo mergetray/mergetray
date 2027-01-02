@@ -133,3 +133,14 @@ describe("what a sketch's board may change for a person's edit", () => {
     expect(edits.step(undefined, [step("n1", "opacity", "0.5")], () => undefined)).toEqual([]);
   });
 });
+
+describe("one inspector change on several layers of a sketch's board", () => {
+  it("lets through the change to every selected layer, not only the first", () => {
+    const edits = globalThis.createEdits();
+    const corners = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
+    const changes = Object.fromEntries(corners.map((name) => [name, "12px"]));
+    const edit = edits.ask({ type: "style", id: 4, changes }, { nodes: ["n1", "n2", "n3"] });
+    const stepped = ["n1", "n2", "n3"].flatMap((node) => corners.map((name) => ({ node, name, before: null, after: "12px", home: null })));
+    expect(edits.step(edit, stepped, () => undefined)).toHaveLength(12);
+  });
+});

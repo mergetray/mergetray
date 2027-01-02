@@ -65,6 +65,8 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     box: ["Layout", "In its parent", "Position", "Appearance", "Fill", "Stroke", "Effects", "Typography", "Text color", "Element"],
     words: ["Content", "Typography", "Fill ", "Layout", "Position", "In its parent", "Appearance", "Effects", "Type details", "Fill", "Stroke", "Element"],
     last: ["Type details", "Selection colors", "Motion", "Interaction", "All CSS"],
+    // A sketch's rectangle, ellipse, line, polygon or star: only what a design tool shows.
+    shape: ["Shape position", "Shape layout", "Shape appearance", "Shape fill", "Shape stroke", "Shape effects", "Shape export"],
   };
   const $ = (id) => document.getElementById(id);
   const ICONS = {
@@ -72,10 +74,11 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     right: "M5.5 3 10.5 8 5.5 13",
     back: "M5.5 3 2.5 6l3 3M2.5 6h7a4 4 0 0 1 0 8H7",
     // Direction: two layers and a triangle pointing the way they flow.
-    row: "M1.5 6.25h3.5v3.5h-3.5zM6.5 6.25h3.5v3.5h-3.5zM11.75 5.5 14.5 8l-2.75 2.5z",
-    column: "M6.25 1.5h3.5v3.5h-3.5zM6.25 6.5h3.5v3.5h-3.5zM5.5 11.75 8 14.5l2.5-2.75z",
-    rowBack: "M11 6.25h3.5v3.5h-3.5zM6 6.25h3.5v3.5h-3.5zM4.25 5.5 1.5 8l2.75 2.5z",
-    columnBack: "M6.25 11h3.5v3.5h-3.5zM6.25 6h3.5v3.5h-3.5zM5.5 4.25 8 1.5l2.5 2.75z",
+    // Direction: two rounded squares, and an arrow along the way they flow (beneath, or beside for a column).
+    row: "M3 3.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM10 3.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM2.5 12.5h11M11 10l2.5 2.5L11 15",
+    column: "M3 2h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM3 9h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM12.5 2.5v11M10 11l2.5 2.5L15 11",
+    rowBack: "M3 3.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM10 3.5h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM13.5 12.5h-11M5 10l-2.5 2.5L5 15",
+    columnBack: "M3 2h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM3 9h3a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1zM12.5 13.5v-11M10 5l2.5-2.5L15 5",
     start: "M2.5 2.5v11M5.5 5h8M5.5 11h5",
     center: "M8 2.5v11M3.5 5h9M5 11h6",
     end: "M13.5 2.5v11M10.5 5h-8M10.500 11h-5",
@@ -117,6 +120,20 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     cornerBottomRight: "M12.5 3v5.5a4 4 0 0 1-4 4H3",
     cornerBottomLeft: "M13 12.5H7.5a4 4 0 0 1-4-4V3",
     columns: "M4.5 3v10M11.500 3v10M6.500 8h3",
+    rotate90: "M12.5 8a4.5 4.5 0 1 1-1.32-3.18M12.5 2.5v3h-3",
+    lock: "M4.5 7.5h7v6h-7zM6 7.5V5.5a2 2 0 0 1 4 0v2",
+    eye: "M1.5 8s2.5-4.5 6.5-4.5 6.5 4.5 6.5 4.5-2.5 4.5-6.5 4.5S1.5 8 1.5 8zM8 6.25a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5z",
+    eyeOff: "M1.5 8s2.5-4.5 6.5-4.5 6.5 4.5 6.5 4.5-2.5 4.5-6.5 4.5S1.5 8 1.5 8zM2.5 13.5l11-11",
+    plus: "M8 3v10M3 8h10",
+    // How a size is set: a bar with ticks (Fixed), arrows in (Hug), arrows out (Fill), an arrow to a bar (min, max).
+    sizeFixed: "M2.5 8h11M2.5 5.5v5M13.5 5.5v5M8 6.75v2.5",
+    sizeHug: "M1.5 8h4.5M4 5.5 6.5 8 4 10.5M14.5 8H10M12 5.5 9.5 8l2.5 2.5M8 4v8",
+    sizeFill: "M6 8H1.5M4 5.5 1.5 8 4 10.5M10 8h4.5M12 5.5l2.5 2.5-2.5 2.5",
+    sizeMin: "M3 4v8M13.5 8H4.5M7 5.5 4.5 8 7 10.5",
+    sizeMax: "M13 4v8M2.5 8h9M9 5.5l2.5 2.5L9 10.5",
+    more: "M3.25 8a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0zM7.25 8a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0zM11.25 8a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0z",
+    dropper: "M10.5 2.75a1.77 1.77 0 0 1 2.5 2.5l-1.25 1.25.5.5-1 1-.5-.5-5.25 5.25H3.25v-2.25L8.5 5.25 8 4.75l1-1 .5.5z",
+    minus: "M3 8h10",
   };
   const svg = (name) => {
     const made = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -738,6 +755,82 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     },
     true,
   );
+  /*
+   * The eyedropper (eyedropper.js): a color from anywhere in the canvas. Its button sits left
+   * of the hue and opacity sliders; I does the same while the picker's open, and with a
+   * sketch's layer selected it colors that layer (eyedrop).
+   */
+  const dropper = button("dropper", "Pick a color from the screen (I)", svg("dropper"));
+  const dropFailed = make("p", "dropper-failed");
+  dropFailed.setAttribute("role", "alert");
+  dropFailed.hidden = true;
+  {
+    const hue = picker.querySelector("#hue");
+    const alpha = picker.querySelector("#alpha");
+    if (hue && alpha) {
+      const bars = make("div", "picker-bars");
+      hue.before(make("div", "picker-slides", dropper, bars));
+      bars.append(hue, alpha);
+    }
+    picker.append(dropFailed);
+  }
+  let dropping = false;
+  /**
+   * Picks a color and hands it to `put`; nothing when it's called off. The picker stays out of
+   * the snapshot. When the screen can't be read, the open picker says why; with no picker open
+   * it throws, for the caller to show.
+   */
+  async function dropColor(put) {
+    const eyedropper = window.mergetrayEyedropper;
+    if (!eyedropper || dropping) return null;
+    const inPicker = !picker.hidden;
+    dropping = true;
+    dropFailed.hidden = true;
+    picker.style.visibility = "hidden";
+    try {
+      const color = await eyedropper.pick();
+      if (color) put(color);
+      return color;
+    } catch (caught) {
+      if (!inPicker) throw caught;
+      // Why the screen couldn't be read (the app's own words), where the picker is.
+      dropFailed.textContent = caught instanceof Error ? caught.message : String(caught);
+      dropFailed.hidden = false;
+      return null;
+    } finally {
+      picker.style.visibility = "";
+      dropping = false;
+    }
+  }
+  const intoPicker = (color) => picked(toHsv(rgba(color)));
+  dropper.addEventListener("click", () => picking && dropColor(intoPicker));
+  const typingIn = (target) => Boolean(target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])"));
+  addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key.toLowerCase() !== "i" || event.metaKey || event.ctrlKey || event.altKey || !picking || picker.hidden || typingIn(event.target)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      dropColor(intoPicker);
+    },
+    true,
+  );
+  /** I on a sketch: into the open picker's field, or the selected layer's own color. */
+  function eyedrop() {
+    if (picking && !picker.hidden) return dropColor(intoPicker);
+    if (!data || data.drawn === undefined) return Promise.resolve(null);
+    return dropColor((color) => {
+      if (isShape(data)) {
+        if (data.drawn === "line") return send({ stroke: color });
+        const list = readFills();
+        if (list.length) list[0] = color;
+        else list.push(color);
+        return writeFills(list);
+      }
+      send(data.words ? { color } : { "background-color": color });
+    });
+  }
+
   /** A swatch that opens the picker, the hex value, and how solid it is. */
   function colorField(get, put) {
     const swatch = button("swatch", "Pick a color");
@@ -804,19 +897,175 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     return control([prop], field, () => field.show(), name);
   }
 
+  /*
+   * A sketch layer's W and H (frames and shapes): the size in pixels, and how it's set as a word
+   * at the end of the field (Fixed, Hug, Fill). The word opens a menu of the ways, with min and
+   * max to add; a number typed in makes it Fixed. The classes are those sizeModeCss has always
+   * written in a Flex frame (grow, self-stretch, w-fit, w-[…px]), and w-fit or w-[…px] elsewhere.
+   */
+  const sizedLayer = (each) => each.drawn !== undefined && each.drawn !== "text" && !each.words;
+  const flexParent = (each) => /flex$/.test(each.parent ?? "") && Boolean(each.parentDirection);
+  // Fixed, Hug and Fill mean something in a Flex frame, and for a Flex frame's own size (it can
+  // hug what's in it anywhere). On the board or in a free frame a size is only its pixels.
+  const sizedByMode = (each) => flexParent(each) || (each.drawn === "frame" && /flex$/.test(each.css?.display ?? ""));
+  // Whether each layer keeps its shape as its size changes, for as long as the canvas is open.
+  const ratioLocked = new Map();
+  const limitsAsked = new Set(); // `${layer} ${min-width…}`: a min or max row asked for
+  const WORDS = { width: "width", height: "height" };
+  const MODES = { fixed: "Fixed", hug: "Hug", fill: "Fill", mixed: "Mixed" };
+  function sizeModeNow(axis) {
+    if (data.mixed?.includes(axis)) return "mixed";
+    if (flexParent(data))
+      return window.sizeModeOf({ axis, sized: data.sized, grow: data.css["flex-grow"], alignSelf: data.css["align-self"], parentDirection: data.parentDirection, parentAlign: data.parentAlign });
+    const size = String(data.sized?.[axis] ?? "auto");
+    if (size === "100%") return "fill";
+    return /^-?[\d.]+px$/.test(size) ? "fixed" : "hug";
+  }
+  /** The CSS for sizing `axis` as `mode`, Fixed at `size` (the layer's own size unless given). */
+  function sizeModeChanges(axis, mode, size = data.size) {
+    if (flexParent(data)) return window.sizeModeCss({ axis, mode, parentDirection: data.parentDirection, size, page: false });
+    if (mode === "hug") return { [axis]: "fit-content" };
+    if (mode === "fill") return { [axis]: "100%" };
+    return { [axis]: `${Math.round(size?.[axis] ?? 0)}px` };
+  }
+  const shownLimit = (each, prop) => {
+    const value = each.css?.[prop];
+    return limitsAsked.has(`${each.id} ${prop}`) || (Boolean(value) && !["none", "auto", "0px", "0"].includes(value));
+  };
+  /* The menu of ways to size a side: one at a time, closed by a choice, Escape or a click elsewhere. */
+  let sizeMenu = null;
+  function closeSizeMenu() {
+    if (sizeMenu) sizeMenu.hidden = true;
+    for (const mode of panel.querySelectorAll('.size-field .mode[aria-expanded="true"]')) mode.setAttribute("aria-expanded", "false");
+  }
+  function openSizeMenu(axis, from) {
+    sizeMenu ??= make("div", "size-menu");
+    sizeMenu.setAttribute("role", "menu");
+    if (!sizeMenu.isConnected) document.body.append(sizeMenu);
+    const word = WORDS[axis];
+    const now = sizeModeNow(axis);
+    const item = (role, icon, label, run, checked = false) => {
+      const made = button("", "", make("span", "tick", svg("check")), svg(icon), make("span", "label", label));
+      made.setAttribute("role", role);
+      made.removeAttribute("title");
+      made.removeAttribute("aria-label");
+      made.firstChild.firstChild.setAttribute("class", "tick-mark");
+      made.children[1].setAttribute("class", "icon");
+      if (role === "menuitemradio") made.setAttribute("aria-checked", String(checked));
+      made.addEventListener("click", () => {
+        closeSizeMenu();
+        run();
+      });
+      return made;
+    };
+    const ways = !sizedByMode(data) ? [] : [
+      item("menuitemradio", "sizeFixed", `Fixed ${word} (${round(data.size?.[axis] ?? 0)})`, () => send(sizeModeChanges(axis, "fixed")), now === "fixed"),
+      item("menuitemradio", "sizeHug", "Hug contents", () => send(sizeModeChanges(axis, "hug")), now === "hug"),
+      ...(flexParent(data) ? [item("menuitemradio", "sizeFill", "Fill container", () => send(sizeModeChanges(axis, "fill")), now === "fill")] : []),
+    ];
+    const limit = (which) =>
+      item("menuitem", which === "min" ? "sizeMin" : "sizeMax", `Add ${which} ${word}…`, () => {
+        limitsAsked.add(`${data.id} ${which}-${axis}`);
+        for (const each of [...controls]) each.update();
+        panel.querySelector(`input[aria-label="${which === "min" ? "Min" : "Max"} ${word}"]`)?.focus();
+      });
+    sizeMenu.replaceChildren(...ways, ...(ways.length ? [make("hr")] : []), limit("min"), limit("max"));
+    // The icons are drawn across, for width: height's are the same turned upright.
+    sizeMenu.classList.toggle("upright", axis === "height");
+    sizeMenu.hidden = false;
+    from.querySelector(".mode")?.setAttribute("aria-expanded", "true");
+    const at = from.getBoundingClientRect();
+    sizeMenu.style.left = `${Math.max(8, Math.min(at.left, innerWidth - (sizeMenu.offsetWidth || 220) - 8))}px`;
+    sizeMenu.style.top = `${Math.min(at.bottom + 4, innerHeight - (sizeMenu.offsetHeight || 180) - 8)}px`;
+    sizeMenu.querySelector('[aria-checked="true"]')?.focus();
+  }
+  addEventListener(
+    "pointerdown",
+    ({ target }) => {
+      if (sizeMenu && !sizeMenu.hidden && !sizeMenu.contains(target) && !target.closest?.(".size-field .mode")) closeSizeMenu();
+    },
+    true,
+  );
+  addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && sizeMenu && !sizeMenu.hidden) {
+      event.stopPropagation();
+      closeSizeMenu();
+    }
+  }, true);
+  /** W or H: the pixels, typed Fixed, and the way it's sized as the word at the end. */
+  function sizeField(axis) {
+    const made = typed([axis], {
+      pre: axis === "width" ? "W" : "H", title: axis === "width" ? "Width" : "Height", step: 1, low: 0, clears: false,
+      read: () => round(data.size?.[axis] ?? 0),
+      write: (text) => {
+        const value = Number.parseFloat(text);
+        if (!Number.isFinite(value) || value < 0) return null;
+        const size = { ...data.size, [axis]: value };
+        const changes = sizeModeChanges(axis, "fixed", size);
+        const other = axis === "width" ? "height" : "width";
+        if (ratioLocked.get(data.id) && data.size?.[axis]) Object.assign(changes, sizeModeChanges(other, "fixed", { ...size, [other]: (value * data.size[other]) / data.size[axis] }));
+        return changes;
+      },
+    });
+    // What the way it's sized is read from, so the helper reads it too.
+    collecting?.push("flex-grow", "align-self");
+    const field = made.querySelector(".field");
+    field.classList.add("size-field");
+    field.dataset.axis = axis;
+    const mode = button("mode", `How the ${WORDS[axis]} is set`);
+    mode.setAttribute("aria-haspopup", "menu");
+    mode.addEventListener("click", () => (sizeMenu && !sizeMenu.hidden ? closeSizeMenu() : openSizeMenu(axis, field)));
+    field.querySelector("input").after(mode);
+    controls.push({
+      props: [], element: null,
+      update: () => {
+        // The way it's sized as a word, or only … (min and max) where there's no such thing.
+        const modal = sizedByMode(data);
+        mode.replaceChildren(modal ? MODES[sizeModeNow(axis)] ?? "" : svg("more"));
+        mode.classList.toggle("more", !modal);
+        const label = modal ? `How the ${WORDS[axis]} is set` : `More ${WORDS[axis]} options`;
+        mode.title = label;
+        mode.setAttribute("aria-label", label);
+      },
+    });
+    return made;
+  }
+  /** W and H with the lock beside them, then any min and max rows. */
+  function sizeLine() {
+    const lock = button("lock", "Lock aspect ratio", svg("lock"));
+    lock.addEventListener("click", () => {
+      ratioLocked.set(data.id, !ratioLocked.get(data.id));
+      lock.setAttribute("aria-pressed", String(Boolean(ratioLocked.get(data.id))));
+    });
+    const limitRow = (prop, pre, title) => only((each) => shownLimit(each, prop), num(prop, { pre, title, low: 0 }));
+    const locking = control([], lock, () => lock.setAttribute("aria-pressed", String(Boolean(ratioLocked.get(data.id)))));
+    locking.classList.add("trail-3");
+    return make("div", "fields flat",
+      make("div", "trail-row", line(sizeField("width"), sizeField("height")), locking),
+      limitRow("min-width", "Min W", "Min width"),
+      limitRow("max-width", "Max W", "Max width"),
+      limitRow("min-height", "Min H", "Min height"),
+      limitRow("max-height", "Max H", "Max height"),
+    );
+  }
+
   /* Sections */
-  function section(title, when, build, open = true) {
+  function section(title, when, build, open = true, key = title) {
     const props = [];
     collecting = props;
     const summary = make("summary", "", make("span", "", title.trim()), make("em"), svg("right"));
     const details = make("details", "", summary, make("div", "fields", ...build()));
     collecting = null;
     details.open = open;
-    sections.push({ element: details, when, props, title, name: summary.firstChild });
+    sections.push({ element: details, when, props, title: key, name: summary.firstChild });
     return details;
   }
   const always = () => true;
   const wordsOnly = ({ words }) => words;
+  // A sketch's layer (the helper says what was drawn) gets what a design tool
+  // shows; the CSS-only rest is for elements on a page.
+  const onPage = ({ drawn }) => drawn === undefined;
+  const pageOnly = (element) => only(onPage, element);
   const isFlex = ({ css }) => /flex$/.test(css.display);
   const isGrid = ({ css }) => /grid$/.test(css.display);
   const arranges = (each) => isFlex(each) || isGrid(each);
@@ -868,7 +1117,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   const named = make("div", "fields");
   named.style.padding = "0";
   let namedFor = "";
-  section("Element", always, () => [
+  section("Element", onPage, () => [
     line(
       typed(["@id"], { name: "ID", hint: "None", read: () => data.attributes.id ?? "", write: (value) => ({ "@id": value }) }),
     ),
@@ -903,12 +1152,12 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   }
 
   section("Position", always, () => [
-    pick("position", [["static", "Static"], ["relative", "Relative"], ["absolute", "Absolute"], ["fixed", "Fixed"], ["sticky", "Sticky"]], { name: "Type" }),
-    only(({ css }) => css.position !== "static", fourWay(["top", "right", "bottom", "left"], { name: "Inset", icon: "inset" })),
-    line(
+    pageOnly(pick("position", [["static", "Static"], ["relative", "Relative"], ["absolute", "Absolute"], ["fixed", "Fixed"], ["sticky", "Sticky"]], { name: "Type" })),
+    only((each) => onPage(each) && each.css.position !== "static", fourWay(["top", "right", "bottom", "left"], { name: "Inset", icon: "inset" })),
+    pageOnly(line(
       half("translate", 0, "0px", { pre: "X", name: "Move", title: "Move across" }),
       half("translate", 1, "0px", { pre: "Y", title: "Move down" }),
-    ),
+    )),
     line(
       typed(["rotate"], {
         name: "Rotation", pre: "turn", title: "Rotation", step: 1,
@@ -917,30 +1166,31 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       }),
       control([], make("div", "choice", flip(0, "flipX", "Flip across"), flip(1, "flipY", "Flip up and down")), () => {}),
     ),
-    line(
+    pageOnly(line(
       half("scale", 0, "1", { pre: "X", name: "Scale", title: "Scale across", step: 0.05 }),
       half("scale", 1, "1", { pre: "Y", title: "Scale down", step: 0.05 }),
-    ),
-    line(num("z-index", { name: "Z-index", unit: "" }), pick("float", ["none", "left", "right"], { name: "Float" })),
-    text("transform", { name: "Transform" }),
-    text("transform-origin", { name: "Transform origin" }),
+    )),
+    pageOnly(line(num("z-index", { name: "Z-index", unit: "" }), pick("float", ["none", "left", "right"], { name: "Float" }))),
+    pageOnly(text("transform", { name: "Transform" })),
+    pageOnly(text("transform-origin", { name: "Transform origin" })),
   ]);
 
   section("In its parent", (each) => inFlex(each) || inGrid(each), () => [
     // In an auto layout frame: Fixed, Hug or Fill on each axis, whichever way the frame runs.
     // Fill means another property in a row than in a column: several layers in both kinds can't share one.
-    only((each) => inFlex(each) && !(each.count && !each.parentDirection), line(sizeMode("width", "W"), sizeMode("height", "H"))),
+    // On a page and for a sketch's texts; its frames and shapes have them in their W and H fields (sizeLine).
+    only((each) => !sizedLayer(each) && inFlex(each) && !(each.count && !each.parentDirection), line(sizeMode("width", "W"), sizeMode("height", "H"))),
     choose("align-self", [
       ["auto", "Auto"], ["flex-start", "top", "Start"], ["center", "middle", "Center"], ["flex-end", "bottom", "End"], ["stretch", "stretch", "Stretch"],
     ], { name: "Align self" }),
     only(inGrid, choose("justify-self", [
       ["auto", "Auto"], ["start", "start", "Start"], ["center", "center", "Center"], ["end", "end", "End"], ["stretch", "stretch", "Stretch"],
     ], { name: "Justify self" })),
-    only(inFlex, line(
+    only((each) => onPage(each) && inFlex(each), line(
       num("flex-grow", { name: "Grow", unit: "", low: 0 }), num("flex-shrink", { name: "Shrink", unit: "", low: 0 }), num("flex-basis", { name: "Basis", low: 0 }),
     )),
     only(inGrid, line(text("grid-column-start", { name: "Column" }), text("grid-column-end", { name: "to" }), text("grid-row-start", { name: "Row" }), text("grid-row-end", { name: "to" }))),
-    num("order", { name: "Order", unit: "" }),
+    pageOnly(num("order", { name: "Order", unit: "" })),
   ]);
 
   /** Fixed, Hug or Fill for one axis of a layer in an auto layout frame. */
@@ -1063,17 +1313,22 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       ["wrapped", "wrapped", "Fixed width, as tall as it needs"], ["fixed", "fixed", "Fixed width and height"],
     ], { name: "Resizing", read: resizing, write: resize })),
     // Size, as design tools show it: the letter says which, so there's no label.
-    line(
+    only((each) => !sizedLayer(each), line(
       num("width", { pre: "W", title: "Width", low: 0, presets: [["fit-content", "Hug contents"], ["100%", "Fill"], ["auto", "Auto"]] }),
       num("height", { pre: "H", title: "Height", low: 0, presets: [["auto", "Hug contents"], ["100%", "Fill"]] }),
-    ),
+    )),
+    only(sizedLayer, sizeLine()),
     spilling("height", "taller", "auto", ({ top, bottom }) => top + bottom),
     spilling("width", "wider", "fit-content", ({ left, right }) => left + right),
-    line(num("min-width", { pre: "Min W", title: "Min width", low: 0 }), num("max-width", { pre: "Max W", title: "Max width", low: 0 })),
-    line(num("min-height", { pre: "Min H", title: "Min height", low: 0 }), num("max-height", { pre: "Max H", title: "Max height", low: 0 })),
-    choose("display", [["block", "Block"], ["flex", "Flex"], ["grid", "Grid"], ["inline", "Inline"], ["none", "None"]], { name: "Display" }),
-    only(({ css }) => !["block", "flex", "grid", "inline", "none"].includes(css.display),
+    pageOnly(line(num("min-width", { pre: "Min W", title: "Min width", low: 0 }), num("max-width", { pre: "Max W", title: "Max width", low: 0 }))),
+    pageOnly(line(num("min-height", { pre: "Min H", title: "Min height", low: 0 }), num("max-height", { pre: "Max H", title: "Max height", low: 0 }))),
+    pageOnly(choose("display", [["block", "Block"], ["flex", "Flex"], ["grid", "Grid"], ["inline", "Inline"], ["none", "None"]], { name: "Display" })),
+    only((each) => onPage(each) && !["block", "flex", "grid", "inline", "none"].includes(each.css.display),
       pick("display", ["inline-block", "inline-flex", "inline-grid", "list-item", "table", "contents", "flow-root"], { title: "Display" })),
+    // A sketch's frame: its layers placed freely, or in auto layout.
+    only(({ drawn }) => drawn === "frame", choose("display", [["block", "Free"], ["flex", "Flex"]], {
+      name: "Display", read: (css) => (/flex$/.test(css.display) ? "flex" : "block"),
+    })),
     only(isFlex, line(
       choose("flex-direction", [
         ["row", "row", "Across"], ["column", "column", "Down"], ["row-reverse", "rowBack", "Across, reversed"], ["column-reverse", "columnBack", "Down, reversed"],
@@ -1095,19 +1350,19 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     )),
     only((each) => isGrid(each) || (isFlex(each) && each.css["flex-wrap"] !== "nowrap"), pick("align-content", SPREAD, { name: "Align lines" })),
     lights(make("div", "fields flat",
-      fourWay(toSides("padding-*"), { name: "Padding", icon: "padding", low: 0, spacing: "padding" }),
-      fourWay(toSides("margin-*"), { name: "Margin", icon: "margin", spacing: "margin" }),
+      only((each) => onPage(each) || each.drawn === "frame", fourWay(toSides("padding-*"), { name: "Padding", icon: "padding", low: 0, spacing: "padding" })),
+      pageOnly(fourWay(toSides("margin-*"), { name: "Margin", icon: "margin", spacing: "margin" })),
     )),
-    line(
+    pageOnly(line(
       pick("overflow-x", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow across" }),
       pick("overflow-y", ["visible", "hidden", "clip", "auto", "scroll"], { name: "Overflow down" }),
-    ),
-    line(pick("box-sizing", [["border-box", "Border box"], ["content-box", "Content box"]], { name: "Sizing" }), text("aspect-ratio", { name: "Aspect ratio" })),
+    )),
+    pageOnly(line(pick("box-sizing", [["border-box", "Border box"], ["content-box", "Content box"]], { name: "Sizing" }), text("aspect-ratio", { name: "Aspect ratio" }))),
   ]);
 
   /* Text. Selecting words puts these first; see ORDERS. */
   const percent = (value, css) => `${round((Number.parseFloat(value) / Number.parseFloat(css["font-size"])) * 100)}%`;
-  section("Typography", always, () => [
+  section("Typography", (each) => onPage(each) || each.words, () => [
     typed(["font-family"], {
       title: "Font", read: (css) => css["font-family"], write: (value) => ({ "font-family": value }),
       presets: () => data.fonts, listed: true, preview: (font) => ({ fontFamily: font }),
@@ -1151,21 +1406,21 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       choose("font-style", [["normal", "Aa", "Upright"], ["italic", "italic", "Italic"]], { name: "Style" }),
       choose("text-transform", [["none", "–", "As typed"], ["uppercase", "AG", "Uppercase"], ["lowercase", "ag", "Lowercase"], ["capitalize", "Ag", "Title case"]], { name: "Case" }),
     ),
-    choose("text-decoration-line", [
+    pageOnly(choose("text-decoration-line", [
       ["none", "–", "No line"],
       ["underline", make("span", "deco underline", "U"), "Underline"],
       ["line-through", make("span", "deco strike", "S"), "Strikethrough"],
       ["overline", make("span", "deco over", "O"), "Overline"],
-    ], { name: "Decoration" }),
-    only(({ css }) => css["text-decoration-line"] !== "none", make("div", "fields flat",
+    ], { name: "Decoration" })),
+    only((each) => onPage(each) && each.css["text-decoration-line"] !== "none", make("div", "fields flat",
       line(
         pick("text-decoration-style", [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"], ["wavy", "Wavy"], ["double", "Double"]], { name: "Line style" }),
         num("text-decoration-thickness", { name: "Thickness" }), num("text-underline-offset", { name: "Offset" }),
       ),
       tint("text-decoration-color", "Line color"),
     )),
-    line(num("margin-bottom", { name: "Paragraph spacing" }), num("text-indent", { name: "Indent" })),
-    typed(["-webkit-line-clamp"], {
+    pageOnly(line(num("margin-bottom", { name: "Paragraph spacing" }), num("text-indent", { name: "Indent" }))),
+    pageOnly(typed(["-webkit-line-clamp"], {
       clears: false, name: "Truncate after", title: "Lines to show before it's cut off", step: 1, low: 0, hint: "Never",
       read: (css) => (/^\d+$/.test(css["-webkit-line-clamp"]) ? `${css["-webkit-line-clamp"]} line${css["-webkit-line-clamp"] === "1" ? "" : "s"}` : "Never"),
       write: (value) => {
@@ -1174,9 +1429,9 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
         if (lines < 1) return { "-webkit-line-clamp": "none", ...Object.fromEntries(also.map((prop) => [prop, null])) };
         return { "-webkit-line-clamp": String(lines), display: "-webkit-box", "-webkit-box-orient": "vertical", "overflow-x": "hidden", "overflow-y": "hidden" };
       },
-    }),
+    })),
   ]);
-  section("Type details", always, () => [
+  section("Type details", onPage, () => [
     line(
       pick("font-variant-numeric", [
         ["normal", "Normal"], ["tabular-nums", "Same width"], ["oldstyle-nums", "Old style"], ["lining-nums", "Lining"],
@@ -1260,9 +1515,9 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
         },
       }),
     )),
-    line(num("-webkit-text-stroke-width", { name: "Outline", low: 0 }), tint("-webkit-text-stroke-color", "Outline color")),
+    pageOnly(line(num("-webkit-text-stroke-width", { name: "Outline", low: 0 }), tint("-webkit-text-stroke-color", "Outline color"))),
   ]);
-  section("Text color", (each) => !each.words, () => [tint("color")]);
+  section("Text color", (each) => !each.words && onPage(each), () => [tint("color")]);
 
   const corners = ["top-left", "top-right", "bottom-right", "bottom-left"].map((each) => `border-${each}-radius`);
   section("Appearance", always, () => [
@@ -1272,19 +1527,22 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
         read: (css) => `${round(Number(css.opacity) * 100)}%`,
         write: (value) => (number(value) ? { opacity: String(within(Number.parseFloat(value) / 100)) } : null),
       }),
-      pick("mix-blend-mode", BLENDS, { name: "Blend" }),
+      pageOnly(pick("mix-blend-mode", BLENDS, { name: "Blend" })),
     ),
     fourWay(corners, { name: "Corner radius", icon: "corner", corners: true, low: 0 }),
-    choose("visibility", [["visible", "Shown"], ["hidden", "Hidden"]], { name: "Visibility" }),
+    // Layers hides a sketch's layer.
+    pageOnly(choose("visibility", [["visible", "Shown"], ["hidden", "Hidden"]], { name: "Visibility" })),
     only(({ tag }) => ["img", "video", "canvas"].includes(tag), line(
       pick("object-fit", ["fill", "contain", "cover", "none", "scale-down"], { name: "Fit" }), text("object-position", { name: "Fit position" }),
     )),
   ]);
 
-  section("Fill", always, () => [
+  // A sketch's text is filled with its color (the "Fill " section): no background or border.
+  const notSketchText = (each) => onPage(each) || !each.words;
+  section("Fill", notSketchText, () => [
     tint("background-color"),
     only(({ svg: drawing }) => drawing, text("fill", { name: "SVG fill" })),
-    text("background-image", { name: "Image or gradient", hint: "linear-gradient(…)" }),
+    only((each) => onPage(each) || each.css["background-image"] !== "none", text("background-image", { name: "Image or gradient", hint: "linear-gradient(…)" })),
     only(({ css }) => css["background-image"] !== "none", make("div", "fields",
       line(text("background-size", { name: "Size" }), text("background-position", { name: "Position" })),
       line(
@@ -1301,24 +1559,29 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     () => data.css[shades[0]],
     (color) => send(Object.fromEntries(shades.map((prop) => [prop, color]))),
   );
-  section("Stroke", always, () => [
+  section("Stroke", notSketchText, () => [
     control(shades, stroke, () => stroke.show(), "Color"),
     choose(styles[0], [["none", "–", "No line"], ["solid", "lineSolid", "Solid"], ["dashed", "lineDashed", "Dashed"], ["dotted", "lineDotted", "Dotted"]], {
       name: "Style", write: (value) => Object.fromEntries(styles.map((prop) => [prop, value])),
     }),
     fourWay(widths, {
       name: "Width", icon: "strokeWidth", low: 0,
-      // A width needs a style to show, so give it one.
+      // A width needs a style to show, so give it one; a new stroke starts black and opaque,
+      // not in whatever color the text is.
       write: (value, which) => {
         const width = number(value) && !number(value)[2] ? `${Number(value)}px` : value;
         const changes = Object.fromEntries(which.map((prop) => [prop, width]));
         if (Number.parseFloat(width) > 0)
-          for (const prop of which.map((each) => each.replace("-width", "-style"))) if (data.css[prop] === "none") changes[prop] = "solid";
+          for (const prop of which.map((each) => each.replace("-width", "-style")))
+            if (data.css[prop] === "none") {
+              changes[prop] = "solid";
+              changes[prop.replace("-style", "-color")] = "#000000";
+            }
         return changes;
       },
     }),
-    tint("outline-color", "Outline"),
-    line(num("outline-width", { name: "Width", low: 0 }), pick("outline-style", LINES, { name: "Style" }), num("outline-offset", { name: "Offset" })),
+    pageOnly(tint("outline-color", "Outline")),
+    pageOnly(line(num("outline-width", { name: "Width", low: 0 }), pick("outline-style", LINES, { name: "Style" }), num("outline-offset", { name: "Offset" }))),
     only(({ svg: drawing }) => drawing, line(text("stroke", { name: "SVG stroke" }), num("stroke-width", { name: "Width", low: 0 }))),
   ]);
 
@@ -1393,12 +1656,274 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     return [
       control(["box-shadow"], shadows, () => {}, "Shadows"),
       add,
-      text("text-shadow", { name: "Text shadow", hint: "0 1px 2px black" }),
-      text("filter", { name: "Filter", hint: "blur(4px)" }),
-      text("backdrop-filter", { name: "Background filter", hint: "blur(8px)" }),
-      text("clip-path", { name: "Clip path" }),
+      pageOnly(text("text-shadow", { name: "Text shadow", hint: "0 1px 2px black" })),
+      pageOnly(text("filter", { name: "Filter", hint: "blur(4px)" })),
+      pageOnly(text("backdrop-filter", { name: "Background filter", hint: "blur(8px)" })),
+      pageOnly(text("clip-path", { name: "Clip path" })),
     ];
   });
+
+  /*
+   * A sketch's shape: Position, Layout, Appearance, Fill, Stroke, Effects and
+   * Export, as a design tool has them. Each maps onto CSS the sketch writes as
+   * classes (cssOps), except where it is: a layer's place on a sketch is the
+   * sketch's to say (sketches.js, window.mergetraySketchShape).
+   */
+  const SHAPE_KINDS = new Set(["rect", "ellipse", "line", "polygon", "star"]);
+  const isShape = ({ drawn }) => SHAPE_KINDS.has(drawn);
+  const drawnInSvg = ({ drawn }) => drawn === "line" || drawn === "polygon" || drawn === "star";
+  const sketchShape = () => window.mergetraySketchShape ?? null;
+  /** A shape's section: its title, and a + in its header when it has one. */
+  function shapeSection(title, build, { when = always, add = null, addTitle = "", open = true } = {}) {
+    const details = section(title, (each) => isShape(each) && when(each), build, open, `Shape ${title.toLowerCase()}`);
+    sections.at(-1).shape = true;
+    if (add !== false) {
+      const plus = button("add", addTitle || `Add ${title.toLowerCase()}`, svg("plus"));
+      if (!add) plus.disabled = true;
+      plus.addEventListener("click", (event) => {
+        // The header's + adds; it doesn't fold the section.
+        event.preventDefault();
+        event.stopPropagation();
+        add?.();
+      });
+      const summary = details.querySelector("summary");
+      summary.insertBefore(plus, summary.lastChild);
+    }
+    return details;
+  }
+
+  shapeSection("Position", () => {
+    const aligner = (side, icon, title) => {
+      const made = button("", title, svg(icon));
+      made.addEventListener("click", () => sketchShape()?.align(side));
+      return made;
+    };
+    const across = make("div", "choice", aligner("left", "start", "Align left"), aligner("center", "center", "Align center"), aligner("right", "end", "Align right"));
+    const down = make("div", "choice", aligner("top", "top", "Align top"), aligner("middle", "middle", "Align middle"), aligner("bottom", "bottom", "Align bottom"));
+    const place = (axis) =>
+      typed([], {
+        pre: axis.toUpperCase(), title: axis.toUpperCase(), step: 1, clears: false,
+        read: () => {
+          const at = sketchShape()?.place();
+          return at ? round(at[axis]) : "";
+        },
+        write: (text) => {
+          const value = Number.parseFloat(text);
+          if (!Number.isFinite(value)) return null;
+          sketchShape()?.moveTo({ [axis]: value });
+          return {};
+        },
+      });
+    const quarter = button("", "Rotate 90°", svg("rotate90"));
+    quarter.addEventListener("click", () => {
+      const turn = data.css.rotate === "none" ? 0 : Number.parseFloat(data.css.rotate) || 0;
+      send({ rotate: `${(((turn + 90) % 360) + 360) % 360}deg` });
+    });
+    return [
+      control([], make("div", "line", across, down), () => {
+        const can = sketchShape()?.canAlign?.() ?? false;
+        for (const each of [...across.children, ...down.children]) each.disabled = !can;
+      }, "Alignment"),
+      line(place("x"), place("y")),
+      line(
+        typed(["rotate"], {
+          name: "Rotation", pre: "turn", title: "Rotation", step: 1,
+          read: (css) => (css.rotate === "none" ? "0°" : css.rotate.replace(/^(-?[\d.]+)deg$/, (_, turn) => `${round(Number(turn))}°`)),
+          write: (value) => {
+            const degrees = Number.parseFloat(value.replace("°", ""));
+            return Number.isFinite(degrees) ? { rotate: `${degrees}deg` } : null;
+          },
+        }),
+        control([], make("div", "choice", quarter, flip(0, "flipX", "Flip across"), flip(1, "flipY", "Flip up and down")), () => {}),
+      ),
+    ];
+  });
+
+  shapeSection("Layout", () => [sizeLine()], { add: false });
+
+  shapeSection("Appearance", () => {
+    const eye = button("eye", "Hide", svg("eye"));
+    eye.addEventListener("click", () => send({ visibility: data.css.visibility === "hidden" ? null : "hidden" }));
+    const hiding = control(["visibility"], eye, () => {
+      const hidden = data.css.visibility === "hidden";
+      eye.replaceChildren(svg(hidden ? "eyeOff" : "eye"));
+      eye.title = hidden ? "Show" : "Hide";
+      eye.setAttribute("aria-label", eye.title);
+      eye.setAttribute("aria-pressed", String(hidden));
+    });
+    hiding.classList.add("trail-3");
+    return [
+      make("div", "trail-row",
+        typed(["opacity"], {
+          name: "Opacity", step: 1, low: 0, high: 100,
+          read: (css) => `${round(Number(css.opacity) * 100)}%`,
+          write: (value) => (number(value) ? { opacity: String(within(Number.parseFloat(value) / 100)) } : null),
+        }),
+        hiding,
+      ),
+      // SVG shapes have no corners to round.
+      only((each) => !drawnInSvg(each), fourWay(corners, { name: "Corner radius", icon: "corner", corners: true, low: 0 })),
+    ];
+  }, { add: false });
+
+  /*
+   * Fills, the top one first. A rectangle's bottom fill is its background color and the
+   * ones over it are background layers of one color each; a polygon's or star's is its
+   * SVG fill. A hidden fill is its color at no opacity, and shows again as it was.
+   */
+  const fillList = make("div", "fields");
+  fillList.style.padding = "0";
+  const fillWas = new Map(); // `${layer} ${fill}`: its opacity before it was hidden
+  const NO_COLOR = "rgba(0, 0, 0, 0)";
+  function readFills() {
+    if (drawnInSvg(data)) return data.css.fill && data.css.fill !== "none" ? [data.css.fill] : [];
+    const base = data.css["background-color"];
+    const image = data.css["background-image"];
+    const layers = image && image !== "none" ? split(image, ",").map((layer) => {
+      const inside = /^linear-gradient\((.*)\)$/.exec(layer)?.[1];
+      const stops = inside ? split(inside, ",") : [];
+      return stops.length === 2 && stops[0] === stops[1] ? stops[0] : null;
+    }) : [];
+    // A real image or gradient isn't a fill here: it's kept as it is, under one fill.
+    if (layers.some((each) => each === null)) return base && base !== NO_COLOR ? [base] : [];
+    return [...layers, ...(base && base !== NO_COLOR ? [base] : [])];
+  }
+  const keepsImage = () => !drawnInSvg(data) && data.css["background-image"] !== "none" && readFills().length <= 1 && split(data.css["background-image"], ",").some((layer) => !/^linear-gradient\(/.test(layer));
+  function writeFills(list) {
+    if (drawnInSvg(data)) return send({ fill: list[0] ?? null });
+    const base = list.at(-1) ?? null;
+    const layers = list.slice(0, -1);
+    if (keepsImage()) return send({ "background-color": base });
+    const image = layers.length ? layers.map((color) => `linear-gradient(${color}, ${color})`).join(", ") : null;
+    // The layers over the bottom fill only when there are some, or were.
+    send({ "background-color": base, ...(image || data.css["background-image"] !== "none" ? { "background-image": image } : {}) });
+  }
+  let fillControls = [];
+  let fillCount = -1;
+  function drawFills() {
+    if (!isShape(data)) return;
+    const count = readFills().length;
+    if (count === fillCount) return;
+    fillCount = count;
+    for (const each of fillControls) controls.splice(controls.indexOf(each), 1);
+    const before = controls.length;
+    fillList.replaceChildren(
+      ...Array.from({ length: count }, (_, at) => {
+        const change = (color) => {
+          const list = readFills();
+          list[at] = color;
+          writeFills(list);
+        };
+        const field = colorField(() => readFills()[at] ?? "transparent", (color) => change(color));
+        const eye = button("eye", "Hide fill", svg("eye"));
+        eye.addEventListener("click", () => {
+          const parts = [...rgba(readFills()[at] ?? "transparent")];
+          const key = `${data.id} ${at}`;
+          if (parts[3] > 0) {
+            fillWas.set(key, parts[3]);
+            parts[3] = 0;
+          } else parts[3] = fillWas.get(key) ?? 1;
+          change(colorOf(parts));
+        });
+        const remove = button("remove", "Remove fill", svg("minus"));
+        remove.addEventListener("click", () => writeFills(readFills().filter((_each, other) => other !== at)));
+        controls.push({
+          props: [], element: null,
+          update: () => {
+            const hidden = rgba(readFills()[at] ?? "transparent")[3] === 0;
+            eye.replaceChildren(svg(hidden ? "eyeOff" : "eye"));
+            eye.title = hidden ? "Show fill" : "Hide fill";
+            eye.setAttribute("aria-label", eye.title);
+          },
+        });
+        // The eye under the header's +, the − under its chevron (properties.css, one grid).
+        eye.classList.add("trail-2");
+        remove.classList.add("trail-3");
+        return make("div", "fill-row trail-row", control(["background-color", "background-image", "fill"], field, () => field.show()), eye, remove);
+      }),
+    );
+    fillControls = controls.slice(before);
+    for (const each of fillControls) each.update();
+  }
+  shapeSection("Fill", () => [fillList], {
+    when: ({ drawn }) => drawn !== "line",
+    addTitle: "Add fill",
+    add: () => {
+      const list = readFills();
+      // A polygon or star has one fill.
+      if (drawnInSvg(data) && list.length) return;
+      writeFills(["#D9D9D9", ...list]);
+    },
+  });
+
+  /* A shape's stroke: a border on a rectangle or an ellipse, the SVG stroke on the others. */
+  const strokedIn = (layer) =>
+    drawnInSvg(layer)
+      ? Boolean(layer.css.stroke) && layer.css.stroke !== "none"
+      : layer.css["border-top-style"] !== "none" && Number.parseFloat(layer.css["border-top-width"]) > 0;
+  const stroked = () => strokedIn(data);
+  const strokeColor = colorField(
+    () => (drawnInSvg(data) ? data.css.stroke : data.css["border-top-color"]),
+    (color) => send(drawnInSvg(data) ? { stroke: color } : { "border-color": color }),
+  );
+  const strokeRemove = button("remove trail-3", "Remove stroke", svg("minus"));
+  strokeRemove.addEventListener("click", () =>
+    send(drawnInSvg(data) ? { stroke: null, "stroke-width": null } : { "border-style": null, "border-width": null, "border-color": null }),
+  );
+  const strokeSection = shapeSection("Stroke", () => [
+    only(() => stroked(), make("div", "fill-row trail-row", control(["border-top-color", "stroke"], strokeColor, () => strokeColor.show()), strokeRemove)),
+    only(() => stroked(), typed(["border-top-width", "stroke-width"], {
+      name: "Width", pre: "strokeWidth", title: "Stroke width", step: 1, low: 0, clears: false,
+      read: (css) => tidy(drawnInSvg(data) ? css["stroke-width"] : css["border-top-width"]),
+      write: (text) => {
+        const value = Number.parseFloat(text);
+        if (!Number.isFinite(value) || value < 0) return null;
+        return drawnInSvg(data) ? { "stroke-width": `${value}px` } : { "border-style": "solid", "border-width": `${value}px` };
+      },
+    })),
+  ], {
+    open: false,
+    addTitle: "Add stroke",
+    add: () => {
+      if (stroked()) return;
+      strokeSection.open = true;
+      send(drawnInSvg(data) ? { stroke: "#000000", "stroke-width": "1px" } : { "border-style": "solid", "border-width": "1px", "border-color": "#000000" });
+    },
+  });
+  // A shadow, to start with; + adds a soft one.
+  const SOFT_SHADOW = "0px 4px 12px 0px rgba(0, 0, 0, 0.25)";
+  const shadowed = (layer) => Boolean(layer.css["box-shadow"]) && layer.css["box-shadow"] !== "none";
+  const effectsSection = shapeSection("Effects", () => [only(shadowed, text("box-shadow", { name: "Shadow", hint: SOFT_SHADOW }))], {
+    open: false,
+    addTitle: "Add a shadow",
+    add: () => {
+      effectsSection.open = true;
+      if (!shadowed(data)) send({ "box-shadow": SOFT_SHADOW });
+    },
+  });
+  // Not in sketches yet: a header only.
+  shapeSection("Export", () => [], { open: false, add: null, addTitle: "Export isn't in sketches yet" });
+
+  /*
+   * A shape's sections with something in them start open: for several layers, when any of them
+   * has it. One folded or opened by hand stays that way until the selection changes.
+   */
+  const FILLED = {
+    "Shape fill": (layer) =>
+      drawnInSvg(layer)
+        ? Boolean(layer.css.fill) && layer.css.fill !== "none"
+        : (Boolean(layer.css["background-color"]) && layer.css["background-color"] !== NO_COLOR) ||
+          (Boolean(layer.css["background-image"]) && layer.css["background-image"] !== "none"),
+    "Shape stroke": strokedIn,
+    "Shape effects": shadowed,
+    "Shape export": () => false,
+  };
+  let selectionKey = "";
+  let present = {};
+  const foldedBy = new Map(); // a section's key: { selection, open }, as the person left it
+  for (const each of sections)
+    if (each.title in FILLED)
+      each.element.querySelector("summary").addEventListener("click", () => foldedBy.set(each.title, { selection: selectionKey, open: !each.element.open }));
 
   /* Every color in the selection. Changing one changes it wherever it's used. */
   const palette = make("div", "fields");
@@ -1426,16 +1951,16 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     );
     if (!data.colors.length) palette.append(make("p", "empty", "No colors."));
   }
-  section("Selection colors", always, () => [palette]);
+  section("Selection colors", onPage, () => [palette]);
 
-  section("Motion", always, () => [
+  section("Motion", onPage, () => [
     text("transition-property", { name: "Transition" }),
     line(text("transition-duration", { name: "Duration" }), text("transition-delay", { name: "Delay" })),
     text("transition-timing-function", { name: "Easing" }),
     text("animation-name", { name: "Animation" }),
     line(text("animation-duration", { name: "Duration" }), text("animation-iteration-count", { name: "Times" })),
   ], false);
-  section("Interaction", always, () => [
+  section("Interaction", onPage, () => [
     line(
       pick("cursor", ["auto", "default", "pointer", "text", "move", "grab", "grabbing", "crosshair", "not-allowed", "wait", "help", "zoom-in", "zoom-out", "none"], { name: "Pointer" }),
       pick("pointer-events", ["auto", "none"], { name: "Pointer events" }),
@@ -1489,7 +2014,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     }
     if (added) sift();
   }
-  const all = section("All CSS", always, () => [make("div", "field", filter), every], false);
+  const all = section("All CSS", onPage, () => [make("div", "field", filter), every], false);
   all.addEventListener("toggle", () => want());
 
   /* The canvas's shortcuts stay out of a field that's being typed in. */
@@ -1505,10 +2030,10 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
   let order = "";
   /** Puts the sections in this kind of element's order. */
   function arrange(next) {
-    const kind = next.words ? "words" : "box";
+    const kind = isShape(next) ? "shape" : next.words ? "words" : "box";
     if (kind === order) return;
     order = kind;
-    const titles = [...new Set([...ORDERS[kind], ...ORDERS.last])];
+    const titles = kind === "shape" ? ORDERS.shape : [...new Set([...ORDERS[kind], ...ORDERS.last])];
     const named = new Map(sections.map((each) => [each.title, each]));
     $("sections").replaceChildren(...titles.flatMap((title) => named.get(title)?.element ?? []));
     named.get("Fill").name.textContent = next.words ? "Background" : "Fill";
@@ -1516,6 +2041,10 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     $("sections").scrollTop = 0;
   }
   function show(next) {
+    // What's in each of a shape's sections, for any of the layers, before they're merged.
+    const layers = next ? [next, ...(next.others ?? [])] : [];
+    selectionKey = layers.map((each) => each.id).join(" ");
+    present = Object.fromEntries(Object.entries(FILLED).map(([key, has]) => [key, layers.some((each) => isShape(each) && has(each))]));
     // Several layers (a sketch's board): what they share, "Mixed" where they differ.
     if (next?.others?.length) next = window.mergeProperties([next, ...next.others]);
     const other = next?.id !== data?.id || next?.count !== data?.count;
@@ -1532,6 +2061,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       closePicker();
       recoloring = null;
       shadowCount = -1;
+      fillCount = -1;
     }
     data = next;
     arrange(next);
@@ -1546,6 +2076,7 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     $("fonts").replaceChildren(...data.fonts.map((font) => Object.assign(make("option"), { value: font })));
     updateNamed();
     drawShadows();
+    drawFills();
     drawEvery();
     for (const each of [...controls]) {
       each.update();
@@ -1554,8 +2085,14 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
       if (each.element && each.props.length) showMixed(each.element, each.props.some((prop) => data.mixed?.includes(prop)));
     }
     drawPalette();
+    // A shape has its own sections; everything else, the others.
+    const shaped = isShape(data);
     for (const each of sections) {
-      each.element.hidden = !each.when(data);
+      if (shaped && each.title in FILLED) {
+        const chosen = foldedBy.get(each.title);
+        each.element.open = chosen?.selection === selectionKey ? chosen.open : present[each.title];
+      }
+      each.element.hidden = !(each.when(data) && Boolean(each.shape) === shaped);
       each.element.classList.toggle("changed", each.props.some((prop) => data.changed.includes(prop)));
     }
   }
@@ -1571,7 +2108,12 @@ window.createProperties = ({ ask, dragged, panel, picker, light }) => {
     details.open = true;
     return { element: details, show: () => field.show(true) };
   }
-  return { show, want, closePicker, colorSection };
+  /** Opens a section by its title (the frame a Frame selection made shows its Layout). */
+  function openSection(title) {
+    const found = sections.find((each) => each.title === title);
+    if (found) found.element.open = true;
+  }
+  return { show, want, closePicker, colorSection, eyedrop, openSection };
 };
 
 /* Writes what's changed in the inspector into the CSS it comes from. */

@@ -4,7 +4,13 @@ import { createPortal } from "react-dom";
 import { apiErrorOf, backend } from "../api";
 import type { PreviewBounds, PreviewView } from "../api/backend";
 import { windowLabelOf } from "../lib/panelWindows";
-import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "../lib/previewCanvas";
+import {
+  canvasAddress,
+  canvasCursor,
+  canvasLook,
+  canvasPage,
+  resumedPage,
+} from "../lib/previewCanvas";
 import { FADE_MS, fadingEdges, overlapsAny, rgbOf } from "../lib/previewBounds";
 import { readStored, writeStored } from "../lib/storage";
 import {
@@ -786,7 +792,9 @@ function PreviewBrowser({
     return saved === "" ? null : saved;
   });
   const [manual, setManual] = useState(Boolean(remembered));
-  const initial = remembered ?? url;
+  // The page last shown on this server, so the tab opens where it was left.
+  const lastKey = `${storageKey}.last`;
+  const initial = remembered ?? resumedPage(readStored(lastKey), url);
   const [source, setSource] = useState(url);
   const frame = useRef<HTMLIFrameElement>(null);
   const [address, setAddress] = useState(initial);
@@ -797,6 +805,9 @@ function PreviewBrowser({
   const [look, setLook] = useState(() => readStored(lookKey) ?? "");
   // `look` is how it opens; the canvas takes it from there.
   const [page, setPage] = useState({ src: initial, load: 0, look });
+  useEffect(() => {
+    if (current) writeStored(lastKey, current);
+  }, [lastKey, current]);
   const [refused, setRefused] = useState(false);
   const [device, setDevice] = useState<PreviewDevice>("desktop");
   const view = backend.previewView;
@@ -819,14 +830,16 @@ function PreviewBrowser({
       setCurrent("");
       setAddress("");
       writeStored(storageKey, "");
+      writeStored(lastKey, "");
     }
   }
   if (!stopped && url && url !== source) {
     setSource(url);
     if (!manual) {
-      setAddress(url);
-      setCurrent(url);
-      setPage({ src: url, load: page.load + 1, look });
+      const next = resumedPage(readStored(lastKey), url);
+      setAddress(next);
+      setCurrent(next);
+      setPage({ src: next, load: page.load + 1, look });
     }
   }
   // A running preview's own address opens by itself, once per address, unless

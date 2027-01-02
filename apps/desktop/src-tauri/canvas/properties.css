@@ -219,3 +219,107 @@ details[open] .fields > .control > .field.tall:only-child { height: 76px; }
 }
 #unwritten[hidden] { display: none; }
 #properties .mixed input::placeholder, #properties .mixed textarea::placeholder { color: var(--quiet); font-style: italic; opacity: 1; }
+
+/* A sketch's shape (properties.js shapeSection): a + in a section's header, and rows of fills. */
+#properties summary .add { display: grid; place-items: center; width: 22px; height: 22px; min-height: 0; padding: 0; margin-right: 4px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--quiet); }
+#properties summary .add:hover:not(:disabled) { color: var(--text); background: var(--field); }
+#properties summary .add:disabled { opacity: 0.4; }
+#properties summary .add svg { width: 12px; height: 12px; transform: none; }
+.fill-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px; align-items: center; }
+#properties .fill-row > button, #properties .control > .eye, #properties .control > .lock {
+  display: grid; place-items: center; width: 26px; height: 27px; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--quiet); }
+#properties .fill-row > button:hover, #properties .control > .eye:hover, #properties .control > .lock:hover { color: var(--text); background: var(--field); }
+#properties .control > .lock[aria-pressed="true"], #properties .control > .eye[aria-pressed="true"] { color: var(--text); background: var(--field-hover); }
+#properties .fill-row svg, #properties .control > .eye svg, #properties .control > .lock svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.line:has(> .control > .lock) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.line:has(> .control > .eye) { grid-template-columns: minmax(0, 1fr) auto; }
+
+/* The color picker's eyedropper: left of the hue and opacity sliders, between them. */
+#picker .picker-slides { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: center; }
+#picker .picker-bars { display: grid; gap: 10px; }
+#picker .dropper { display: grid; place-items: center; width: 28px; height: 28px; min-height: 0; padding: 0; border: 0; border-radius: 7px;
+  background: var(--field); color: var(--text); }
+#picker .dropper:hover { background: var(--field-hover); }
+#picker .dropper svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linejoin: round; }
+#picker .dropper-failed { margin: 0; font-size: 12px; color: #d33; white-space: pre-wrap; }
+
+/* A sketch's header actions (Convert to component, Frame selection): part of the header, under
+   the layer's type and name, as full-width secondary buttons in the fields' own look. */
+#properties header:has(+ #sketch-actions:not([hidden]):not(:empty)) { border-bottom: 0; padding-bottom: 10px; }
+#properties #sketch-actions:not([hidden]):not(:empty) { padding: 0 16px 12px; border-bottom: 1px solid var(--rule); }
+#properties #sketch-actions .buttons { display: grid; gap: 6px; }
+/* A whole section among them (the board's Canvas, with nothing selected) spans the panel, as
+   the sections below do, not inset again by the actions' own padding. */
+#properties #sketch-actions > details { margin: 0 -16px; }
+#properties #sketch-actions > details + p { margin-top: 4px; }
+#properties .header-action {
+  display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 28px; min-height: 28px; padding: 0 10px;
+  border: 1px solid transparent; border-radius: 6px; background: var(--field); color: var(--text);
+  font: 500 12px/1 system-ui, sans-serif; white-space: nowrap; cursor: default;
+  transition: background-color 120ms, border-color 120ms;
+}
+#properties .header-action:hover:not(:disabled) { background: var(--field-hover); border-color: color-mix(in srgb, var(--text) 16%, transparent); }
+#properties .header-action:focus-visible { outline: 2px solid var(--on); outline-offset: 1px; }
+/* Off or busy: the same size and place, only fainter. */
+#properties .header-action:disabled { opacity: 0.45; }
+#properties .header-action svg { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; color: var(--quiet); }
+
+/* W and H on a sketch's layer: the way it's sized as a word at the end of the field, opening its menu. */
+#properties .size-field .mode {
+  flex: none; min-height: 0; height: 100%; padding: 0 8px 0 4px; border: 0; border-radius: 0 6px 6px 0; background: transparent;
+  color: var(--quiet); font: 12px/1 system-ui, sans-serif; cursor: default;
+}
+#properties .size-field .mode:hover, #properties .size-field .mode[aria-expanded="true"] { color: var(--text); background: var(--field-hover); }
+#properties .size-field .mode:focus-visible { outline: 2px solid var(--on); outline-offset: -2px; }
+.size-menu {
+  position: fixed; z-index: 20; min-width: 200px; padding: 6px; border-radius: 10px;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); box-shadow: 0 8px 28px rgb(0 0 0 / 0.22);
+  font: 13px/1.4 system-ui, sans-serif;
+}
+.size-menu[hidden] { display: none; }
+.size-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 0; height: 28px; padding: 0 10px 0 6px; border: 0; border-radius: 6px;
+  background: transparent; color: inherit; font: inherit; text-align: left; cursor: default; }
+.size-menu button:hover, .size-menu button:focus-visible { background: var(--field-hover); outline: none; }
+.size-menu .tick { display: grid; width: 12px; }
+.size-menu .tick-mark { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; visibility: hidden; }
+.size-menu [aria-checked="true"] .tick-mark { visibility: visible; }
+.size-menu svg.icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; color: var(--quiet); }
+/* Height's menu: the width icons turned a quarter clockwise, so min's bar is on top and max's below. */
+.size-menu.upright svg.icon { transform: rotate(90deg); }
+.size-menu hr { margin: 5px -6px; border: 0; border-top: 1px solid var(--line); }
+
+/*
+ * One grid for the whole inspector: the fields, then two columns of trailing icons, the same
+ * for every row and every section header. A row with icons is a subgrid of it (trail-row), its
+ * last icon in the last column (trail-3) and a second one in the column before (trail-2): so a
+ * fill's eye sits under its section's +, and its − under the chevron. Fields end where the icon
+ * columns begin, and every icon is centered on its row's field.
+ */
+#properties { --icon: 26px; --track-gap: 4px; --tracks: minmax(0, 1fr) var(--icon) var(--icon); }
+.fields { grid-template-columns: var(--tracks); column-gap: var(--track-gap); padding: 0 12px 16px 16px; }
+.fields .fields { padding: 0; }
+/* A field takes the icon columns its row leaves empty: all three with no icon. */
+.fields > * { grid-column: 1 / -1; min-width: 0; }
+.fields > :is(.fields, .trail-row), .fields > .control:has(> .sides) { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; column-gap: var(--track-gap); }
+.trail-row { align-items: end; }
+/* One icon, in the last column: the field and the column before it. Two: the field's own track. */
+.trail-row > :not(.trail-2, .trail-3) { grid-column: 1 / 3; min-width: 0; }
+.trail-row:has(> .trail-2) > :not(.trail-2, .trail-3) { grid-column: 1; }
+.trail-2 { grid-column: 2; justify-self: center; align-self: end; }
+.trail-3 { grid-column: 3; justify-self: center; align-self: end; }
+.trail-row > .control:is(.trail-2, .trail-3) { display: grid; place-items: center; }
+/* The four-value fields (padding, corner radius): the expand button in the last column. */
+.fields > .control:has(> .sides) > .name { grid-column: 1 / -1; }
+.fields .control > .sides { grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: var(--track-gap); }
+.fields .control > .sides > :not(.split) { grid-column: 1 / 3; }
+#properties .fields .control > .sides > .split { grid-column: 3; justify-self: center; width: var(--icon); height: 27px; }
+/* Section headers: the title, then the same two icon columns (+, then the chevron). */
+#properties summary { display: grid; grid-template-columns: var(--tracks); column-gap: var(--track-gap); padding: 0 12px 0 16px; }
+#properties summary > span { grid-column: 1; grid-row: 1; min-width: 0; }
+#properties summary > em { grid-column: 1; grid-row: 1; justify-self: end; }
+#properties summary > .add { grid-column: 2; grid-row: 1; justify-self: center; margin: 0; }
+#properties summary > svg { grid-column: 3; grid-row: 1; justify-self: center; }
+/* Where the size's word is only …: a small button, the same place. */
+#properties .size-field .mode.more { padding: 0 6px; }
+#properties .size-field .mode.more svg { width: 14px; height: 14px; fill: currentColor; stroke: none; }

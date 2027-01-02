@@ -458,7 +458,7 @@ it("always shows the page on the canvas", async () => {
     expect(host.querySelector("input")?.value).toBe(`${origin}/team`);
     expect(view.open).toHaveBeenCalledTimes(opened);
 
-    // Coming back, it looks the way it was left.
+    // Coming back, it opens on the page it was left on, looking the way it was left.
     act(() => {
       root.render(null);
     });
@@ -470,7 +470,7 @@ it("always shows the page on the canvas", async () => {
     });
     await settle();
     expect(view.open).toHaveBeenCalledTimes(opened + 1);
-    expect(location).toBe(canvasAddress(4821, `${origin}/`, look, stream.stream.id));
+    expect(location).toBe(canvasAddress(4821, `${origin}/team`, look, stream.stream.id));
   } finally {
     act(() => {
       root.unmount();

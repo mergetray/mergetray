@@ -257,6 +257,117 @@ fn moving_nests_in_free_and_auto_layout_frames_and_out_to_the_board() {
 }
 
 #[test]
+fn layers_are_restacked_by_index_on_the_board_and_in_a_frame() {
+    let d = drawn();
+    let _made = d
+        .edit(vec![
+            frame("A", 0, 0),
+            frame("B", 300, 0),
+            frame("C", 600, 0),
+        ])
+        .unwrap();
+    let order = |d: &Drawn| -> Vec<String> {
+        d.board()["drafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|placed| placed["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(order(&d), ["n1", "n2", "n3"]);
+
+    // The bottom one to the top: an index among the others, its place as given.
+    let _made = d
+        .edit(vec![DraftOp::Move {
+            node: "n1".to_owned(),
+            parent: None,
+            index: Some(2),
+            x: 5,
+            y: 6,
+        }])
+        .unwrap();
+    assert_eq!(order(&d), ["n2", "n3", "n1"]);
+    assert_eq!(
+        d.board()["drafts"][2],
+        serde_json::json!({ "id": "n1", "x": 5, "y": 6 })
+    );
+
+    // Past the end is the top; no index only places it.
+    let _made = d
+        .edit(vec![DraftOp::Move {
+            node: "n2".to_owned(),
+            parent: None,
+            index: Some(9),
+            x: 300,
+            y: 0,
+        }])
+        .unwrap();
+    assert_eq!(order(&d), ["n3", "n1", "n2"]);
+    let _made = d
+        .edit(vec![DraftOp::Move {
+            node: "n3".to_owned(),
+            parent: None,
+            index: None,
+            x: 650,
+            y: 0,
+        }])
+        .unwrap();
+    assert_eq!(order(&d), ["n3", "n1", "n2"]);
+
+    // A layer leaving a frame lands at its index on the board.
+    let _made = d.edit(vec![text("n1", "Title", 10, 10, "Hey")]).unwrap();
+    let _made = d
+        .edit(vec![DraftOp::Move {
+            node: "n4".to_owned(),
+            parent: None,
+            index: Some(0),
+            x: 10,
+            y: 10,
+        }])
+        .unwrap();
+    assert_eq!(order(&d), ["n4", "n3", "n1", "n2"]);
+
+    // Inside a free frame: its back layer brought to the front, keeping its place.
+    let _made = d
+        .edit(vec![
+            text("n1", "Back", 10, 10, "A"),
+            text("n1", "Front", 20, 20, "B"),
+        ])
+        .unwrap();
+    let kids = |d: &Drawn| -> Vec<String> {
+        let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
+        board
+            .drafts
+            .iter()
+            .find(|draft| draft.root.id == "n1")
+            .unwrap()
+            .root
+            .children
+            .iter()
+            .map(|child| child.id.clone())
+            .collect()
+    };
+    assert_eq!(kids(&d), ["n5", "n6"]);
+    let _made = d
+        .edit(vec![DraftOp::Move {
+            node: "n5".to_owned(),
+            parent: Some("n1".to_owned()),
+            index: Some(1),
+            x: 10,
+            y: 10,
+        }])
+        .unwrap();
+    assert_eq!(kids(&d), ["n6", "n5"]);
+    assert!(
+        d.read("n1").contains(
+            r#"className="absolute left-[10px] top-[10px] text-[16px]" data-mt-node="n5""#
+        ),
+        "{}",
+        d.read("n1")
+    );
+}
+
+#[test]
 fn frame_selection_is_one_gesture() {
     let d = drawn();
     let _made = d
@@ -1653,4 +1764,295 @@ fn every_pasted_element_gets_an_id_of_its_own() {
         "{written}"
     );
     assert!(!written.contains("\"n3\""), "{written}");
+}
+
+fn shape(kind: DraftKind, name: &str, x: i32, classes: &[&str]) -> DraftOp {
+    DraftOp::CreateDraft {
+        kind,
+        name: name.to_owned(),
+        x,
+        y: 0,
+        classes: classes.iter().map(|class| (*class).to_owned()).collect(),
+        text: None,
+    }
+}
+
+#[test]
+fn lines_polygons_and_stars_are_svg_layers_with_nothing_inside_to_pick() {
+    let d = drawn();
+    let created = d
+        .edit(vec![
+            shape(
+                DraftKind::Polygon,
+                "Polygon 1",
+                0,
+                &["w-[100px]", "h-[100px]", "[fill:#d9d9d9]"],
+            ),
+            shape(
+                DraftKind::Star,
+                "Star 1",
+                200,
+                &["w-[100px]", "h-[100px]", "[fill:#d9d9d9]"],
+            ),
+            shape(
+                DraftKind::Line,
+                "Line 1",
+                400,
+                &[
+                    "w-[100px]",
+                    "h-[0px]",
+                    "[stroke:#000000]",
+                    "[stroke-width:2px]",
+                ],
+            ),
+        ])
+        .unwrap();
+    assert_eq!(created, ["n1", "n2", "n3"]);
+    assert_eq!(
+        d.read("n1"),
+        draft(
+            r#"<svg className="w-[100px] h-[100px] [fill:#d9d9d9]" data-mt-node="n1" data-mt-name="Polygon 1" data-mt-kind="polygon" viewBox="0 0 100 100" preserveAspectRatio="none" overflow="visible"><polygon points="50,0 100,100 0,100" vectorEffect="non-scaling-stroke" /></svg>"#
+        )
+    );
+    assert!(
+        d.read("n2").contains(r#"data-mt-kind="star""#),
+        "{}",
+        d.read("n2")
+    );
+    assert!(
+        d.read("n2").contains("<polygon points=\"50,0 61.23,38.2"),
+        "{}",
+        d.read("n2")
+    );
+    assert!(
+        d.read("n3")
+            .contains(r#"<line x1="0%" y1="0%" x2="100%" y2="100%" />"#),
+        "{}",
+        d.read("n3")
+    );
+
+    // One layer each: what draws the shape isn't a layer, and never gets an id.
+    let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
+    let kinds: Vec<_> = board
+        .drafts
+        .iter()
+        .map(|draft| {
+            (
+                draft.root.kind,
+                draft.root.tag.clone(),
+                draft.root.children.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (DraftKind::Polygon, "svg".to_owned(), 0),
+            (DraftKind::Star, "svg".to_owned(), 0),
+            (DraftKind::Line, "svg".to_owned(), 0),
+        ]
+    );
+    assert_eq!(board.unstamped, 0);
+
+    // A copy pastes as a star of its own.
+    let source = d.read("n2");
+    let markup = source
+        .get(source.find("<svg").unwrap()..source.find("</svg>").unwrap() + 6)
+        .unwrap();
+    let pasted = d
+        .edit(vec![DraftOp::Paste {
+            parent: None,
+            index: None,
+            x: 0,
+            y: 300,
+            source: markup.to_owned(),
+        }])
+        .unwrap();
+    let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
+    let copy = board
+        .drafts
+        .iter()
+        .find(|draft| draft.root.id == pasted[0])
+        .unwrap();
+    assert_eq!(
+        (copy.root.kind, copy.root.children.len()),
+        (DraftKind::Star, 0)
+    );
+}
+
+fn rect_in(parent: &str, name: &str) -> DraftOp {
+    DraftOp::Insert {
+        parent: parent.to_owned(),
+        index: None,
+        kind: DraftKind::Rect,
+        name: name.to_owned(),
+        classes: vec![
+            "w-[100px]".to_owned(),
+            "h-[100px]".to_owned(),
+            "bg-[#d9d9d9]".to_owned(),
+        ],
+        text: None,
+        x: None,
+        y: None,
+    }
+}
+
+/// The ids of a layer's children, and its classes, as the board reads them.
+fn layer(d: &Drawn, id: &str) -> (Vec<String>, Vec<String>) {
+    fn find<'a>(node: &'a DraftNode, id: &str) -> Option<&'a DraftNode> {
+        if node.id == id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find(child, id))
+    }
+    let board = d.h.core.sketch_board(d.stream, d.sketch).unwrap();
+    let node = board
+        .drafts
+        .iter()
+        .find_map(|draft| find(&draft.root, id))
+        .unwrap()
+        .clone();
+    (
+        node.children.iter().map(|child| child.id.clone()).collect(),
+        node.classes.unwrap_or_default(),
+    )
+}
+
+const FLEX: [&str; 7] = [
+    "flex",
+    "gap-x-[48px]",
+    "gap-y-[20px]",
+    "justify-center",
+    "items-center",
+    "p-[48px]",
+    "bg-[#ffffff]",
+];
+const COPIED: [&str; 5] = [
+    "flex",
+    "gap-x-[48px]",
+    "gap-y-[20px]",
+    "justify-center",
+    "items-center",
+];
+
+fn classes(list: &[&str]) -> Vec<String> {
+    list.iter().map(|class| (*class).to_owned()).collect()
+}
+
+fn into(node: &str, parent: &str, index: Option<u32>) -> DraftOp {
+    DraftOp::Move {
+        node: node.to_owned(),
+        parent: Some(parent.to_owned()),
+        index,
+        x: 0,
+        y: 0,
+    }
+}
+
+/// Frame 1, a Flex row with three rectangles (n2, n3, n4), and its source before anything else.
+fn flex_three(d: &Drawn) -> String {
+    let _made = d
+        .edit(vec![DraftOp::CreateDraft {
+            kind: DraftKind::Frame,
+            name: "Frame 1".to_owned(),
+            x: 0,
+            y: 0,
+            classes: classes(&FLEX),
+            text: None,
+        }])
+        .unwrap();
+    let _made = d
+        .edit(vec![
+            rect_in("n1", "A"),
+            rect_in("n1", "B"),
+            rect_in("n1", "C"),
+        ])
+        .unwrap();
+    d.read("n1")
+}
+
+/// What the canvas sends for Frame selection on all three (board.js frameInFlex).
+fn frame_all(d: &Drawn) -> Vec<String> {
+    d.edit(vec![
+        DraftOp::Insert {
+            parent: "n1".to_owned(),
+            index: Some(0),
+            kind: DraftKind::Frame,
+            name: "Frame 2".to_owned(),
+            classes: classes(&COPIED),
+            text: None,
+            x: Some(0),
+            y: Some(0),
+        },
+        into("n2", "$0", None),
+        into("n3", "$0", None),
+        into("n4", "$0", None),
+    ])
+    .unwrap()
+}
+
+fn undo(d: &Drawn, redo: bool) {
+    let _done =
+        d.h.dispatch(Action::UndoDraft {
+            stream_id: d.stream,
+            sketch_id: d.sketch,
+            redo,
+        })
+        .unwrap();
+}
+
+#[test]
+fn framing_in_a_flex_frame_copies_its_arrangement_as_one_gesture() {
+    let d = drawn();
+    let before = flex_three(&d);
+    assert_eq!(frame_all(&d), ["n5"]);
+    // Frame 1 holds the new frame, with the arrangement as its own classes and nothing else:
+    // no position, padding or fill. The three are in it, in order, as they were.
+    assert_eq!(layer(&d, "n1").0, ["n5"]);
+    let (inside, own) = layer(&d, "n5");
+    assert_eq!(inside, ["n2", "n3", "n4"]);
+    assert_eq!(own, COPIED);
+    assert_eq!(
+        layer(&d, "n2").1,
+        ["w-[100px]", "h-[100px]", "bg-[#d9d9d9]"]
+    );
+    // One gesture: one undo takes it all back.
+    undo(&d, false);
+    assert_eq!(d.read("n1"), before);
+    undo(&d, true);
+    // A snapshot, not a link: Frame 1's gap changing later leaves the new frame's alone.
+    let _made = d
+        .edit(vec![DraftOp::SetClasses {
+            node: "n1".to_owned(),
+            add: classes(&["gap-x-[8px]"]),
+            remove: classes(&["gap-x-[48px]"]),
+        }])
+        .unwrap();
+    assert!(layer(&d, "n5").1.contains(&"gap-x-[48px]".to_owned()));
+}
+
+#[test]
+fn remove_frame_puts_its_layers_back_in_its_slot_as_one_gesture() {
+    let d = drawn();
+    let _before = flex_three(&d);
+    let _made = frame_all(&d);
+    // Remove frame (board.js unframeOps): the three back in its slot, in order, and it's gone.
+    let _made = d
+        .edit(vec![
+            into("n2", "n1", Some(0)),
+            into("n3", "n1", Some(1)),
+            into("n4", "n1", Some(2)),
+            DraftOp::Delete {
+                node: "n5".to_owned(),
+            },
+        ])
+        .unwrap();
+    assert_eq!(layer(&d, "n1").0, ["n2", "n3", "n4"]);
+    assert_eq!(
+        layer(&d, "n3").1,
+        ["w-[100px]", "h-[100px]", "bg-[#d9d9d9]"]
+    );
+    // Also one gesture.
+    undo(&d, false);
+    assert_eq!(layer(&d, "n1").0, ["n5"]);
 }

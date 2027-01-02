@@ -106,6 +106,60 @@ describe("the layers on a sketch's board", () => {
     expect(board.drawnBox({ x: 50, y: 50 }, { x: 52, y: 51 }, "ellipse")).toEqual({ x: 50, y: 50, w: 100, h: 100 });
   });
 
+  it("selects one level deeper each click, the same level beside a selection, and the deepest with ⌘", () => {
+    // Frame 4 holds a pill frame, which holds a circle and a square; a loose rect beside Frame 4.
+    const items = [
+      { id: "f4", parent: null },
+      { id: "pill", parent: "f4" },
+      { id: "circle", parent: "pill" },
+      { id: "square", parent: "pill" },
+      { id: "loose", parent: null },
+    ];
+    // Clicking the circle: Frame 4, then the pill, then the circle, then it stays.
+    expect(board.clickTarget(items, "circle", [])).toBe("f4");
+    expect(board.clickTarget(items, "circle", ["f4"])).toBe("pill");
+    expect(board.clickTarget(items, "circle", ["pill"])).toBe("circle");
+    expect(board.clickTarget(items, "circle", ["circle"])).toBe("circle");
+    // With the square selected, the circle beside it is at its level.
+    expect(board.clickTarget(items, "circle", ["square"])).toBe("circle");
+    // Something elsewhere selected: back to the top.
+    expect(board.clickTarget(items, "circle", ["loose"])).toBe("f4");
+    // ⌘: straight to it. Nothing under the pointer: nothing.
+    expect(board.clickTarget(items, "circle", [], true)).toBe("circle");
+    expect(board.clickTarget(items, null, ["f4"])).toBe(null);
+    // A frame and a layer in it both selected, clicking the frame: the frame, never past the end.
+    expect(board.clickTarget(items, "pill", ["pill", "circle"])).toBe("pill");
+  });
+
+  it("keeps the selection for a right-click on it, inside it, or on the frame it's all in, not on another layer", () => {
+    const items = [
+      { id: "f4", parent: null },
+      { id: "pill", parent: "f4" },
+      { id: "circle", parent: "pill" },
+      { id: "square", parent: "pill" },
+      { id: "loose", parent: null },
+    ];
+    expect(board.keepsSelection(items, null, ["circle", "square"])).toBe(true);
+    expect(board.keepsSelection(items, "circle", ["circle", "square"])).toBe(true);
+    expect(board.keepsSelection(items, "circle", ["pill"])).toBe(true);
+    // The frame both sit in, at any depth.
+    expect(board.keepsSelection(items, "pill", ["circle", "square"])).toBe(true);
+    expect(board.keepsSelection(items, "f4", ["circle", "square"])).toBe(true);
+    // A frame only one of them is in, or an unrelated layer in front: that's what's clicked.
+    expect(board.keepsSelection(items, "f4", ["circle", "loose"])).toBe(false);
+    expect(board.keepsSelection(items, "loose", ["f4"])).toBe(false);
+  });
+
+  it("draws a square with Shift, the longer side winning, toward the pointer; a line snaps to 45°", () => {
+    expect(board.drawnBox({ x: 50, y: 50 }, { x: 150, y: 80 }, "rect", true)).toEqual({ x: 50, y: 50, w: 100, h: 100 });
+    expect(board.drawnBox({ x: 50, y: 50 }, { x: 20, y: -30 }, "ellipse", true)).toEqual({ x: -30, y: -30, w: 80, h: 80 });
+    expect(board.drawnBox({ x: 50, y: 50 }, { x: 52, y: 51 }, "frame", true)).toEqual({ x: 50, y: 50, w: 240, h: 160 });
+    // A line: flat, upright, or at 45° (rising when it goes up to the right).
+    expect(board.drawnBox({ x: 10, y: 50 }, { x: 110, y: 70 }, "line", true)).toEqual({ x: 10, y: 50, w: 100, h: 0, rising: false });
+    expect(board.drawnBox({ x: 10, y: 50 }, { x: 20, y: 150 }, "line", true)).toEqual({ x: 10, y: 50, w: 0, h: 100, rising: false });
+    expect(board.drawnBox({ x: 10, y: 100 }, { x: 110, y: 30 }, "line", true)).toEqual({ x: 10, y: 0, w: 100, h: 100, rising: true });
+  });
+
   it("converts between the screen and the board", () => {
     const view = { x: 100, y: 50, zoom: 2 };
     expect(board.toBoard(view, { x: 120, y: 70 })).toEqual({ x: 10, y: 10 });
@@ -262,11 +316,12 @@ describe("copy, paste and duplicate on a board", () => {
     expect(plan([copied("n6"), copied("n7"), copied("n8")], ["n3"]).map((op) => op.index)).toEqual([2, 3, 4]);
   });
 
-  it("pastes next to the original otherwise: offset in a free frame or on the board, right after it in auto layout", () => {
+  it("pastes next to the original otherwise, just in front of it: offset in a free frame or on the board, right after it in auto layout", () => {
+    // n1 holds n2 then n3: in front of n2 is index 1. The board holds n1 then n6: in front of n6, 2.
     expect(plan([copied("n2", { offset: { x: 16, y: 12 } })], ["n2"])).toEqual([
-      { type: "paste", parent: "n1", index: null, x: 32, y: 28, source: '<p data-mt-node="n2">x</p>' },
+      { type: "paste", parent: "n1", index: 1, x: 32, y: 28, source: '<p data-mt-node="n2">x</p>' },
     ]);
-    expect(plan([copied("n6")], [])).toEqual([{ type: "paste", parent: null, index: null, x: 416, y: 16, source: '<p data-mt-node="n6">x</p>' }]);
+    expect(plan([copied("n6")], [])).toEqual([{ type: "paste", parent: null, index: 2, x: 416, y: 16, source: '<p data-mt-node="n6">x</p>' }]);
     // Two from the same row: each right after its own original.
     expect(plan([copied("n4"), copied("n5")], ["n4", "n5"]).map((op) => [op.parent, op.index])).toEqual([
       ["n3", 1],
@@ -421,6 +476,26 @@ describe("selecting several layers", () => {
   });
 });
 
+describe("resizing from a handle", () => {
+  const from = { x: 100, y: 100, w: 200, h: 100 };
+  it("moves only the sides dragged, never below a pixel", () => {
+    expect(board.resizedBox(from, "se", 20, 10)).toEqual({ x: 100, y: 100, w: 220, h: 110 });
+    expect(board.resizedBox(from, "nw", 20, 10)).toEqual({ x: 120, y: 110, w: 180, h: 90 });
+    expect(board.resizedBox(from, "e", 20, 50)).toEqual({ x: 100, y: 100, w: 220, h: 100 });
+    expect(board.resizedBox(from, "w", 500, 0)).toEqual({ x: 299, y: 100, w: 1, h: 100 });
+  });
+  it("keeps the shape with Shift, from a corner, following the side pulled furthest", () => {
+    expect(board.resizedBox(from, "se", 100, 10, true)).toEqual({ x: 100, y: 100, w: 300, h: 150 });
+    expect(board.resizedBox(from, "se", 10, 100, true)).toEqual({ x: 100, y: 100, w: 400, h: 200 });
+    // The opposite corner stays put.
+    expect(board.resizedBox(from, "nw", -100, 0, true)).toEqual({ x: 0, y: 50, w: 300, h: 150 });
+  });
+  it("keeps the shape with Shift from a side, growing the other way about its middle", () => {
+    expect(board.resizedBox(from, "e", 200, 0, true)).toEqual({ x: 100, y: 50, w: 400, h: 200 });
+    expect(board.resizedBox(from, "s", 0, -50, true)).toEqual({ x: 150, y: 100, w: 100, h: 50 });
+  });
+});
+
 describe("a frame leaving auto layout", () => {
   it("places each of its layers where it is now, inside the frame's border", () => {
     const frameBox = { x: 100, y: 100, w: 300, h: 200, inner: { x: 104, y: 104, w: 292, h: 192 } };
@@ -448,5 +523,372 @@ describe("a layer shown before the dev server renders it", () => {
       "border-style": "solid",
       "border-color": "#333333",
     });
+  });
+});
+
+describe("dropping a row in Layers", () => {
+  // Rows list the front of the stack first, as the helper sends them: n6 over
+  // n1, and in n1, n3 over n2; in the row frame n3, n5 over n4.
+  it("brings a layer forward when it's dragged up the list, and back when dragged down, on the board", () => {
+    // n1 is at the back (first in code): above n6 is in front of it, last in code.
+    expect(board.layerDrop(items, "n1", "n6", "above")).toEqual({ parent: null, index: 1 });
+    expect(board.layerDrop(items, "n6", "n1", "below")).toEqual({ parent: null, index: 0 });
+    // Already where it'd go: nothing to write.
+    expect(board.layerDrop(items, "n6", "n1", "above")).toBe(null);
+  });
+
+  it("does the same inside a frame, counting its layers without the one moving", () => {
+    expect(board.layerDrop(items, "n4", "n5", "above")).toEqual({ parent: "n3", index: 1 });
+    expect(board.layerDrop(items, "n5", "n4", "below")).toEqual({ parent: "n3", index: 0 });
+    expect(board.layerDrop(items, "n2", "n3", "above")).toEqual({ parent: "n1", index: 1 });
+    expect(board.layerDrop(items, "n4", "n5", "below")).toBe(null);
+  });
+
+  it("goes above or below a row among its neighbours, or into a frame at the top", () => {
+    expect(board.layerDrop(items, "n6", "n2", "above")).toEqual({ parent: "n1", index: 1 });
+    expect(board.layerDrop(items, "n6", "n2", "below")).toEqual({ parent: "n1", index: 0 });
+    expect(board.layerDrop(items, "n6", "n3", "into")).toEqual({ parent: "n3", index: 2 });
+    expect(board.layerDrop(items, "n2", "n1", "above")).toEqual({ parent: null, index: 1 });
+  });
+
+  it("goes into an open frame from just below its row, and beside a closed one", () => {
+    expect(board.layerDrop(items, "n6", "n1", "below", { open: true })).toEqual({ parent: "n1", index: 2 });
+    expect(board.layerDrop(items, "n6", "n1", "below")).toEqual({ parent: null, index: 0 });
+  });
+
+  it("steps out of a frame below its bottom layer, pulled left, to just in front of that frame", () => {
+    // Out of n1 onto the board: in front of n1 (above it in Layers), not behind it.
+    expect(board.layerDrop(items, "n4", "n2", "below", { out: 1 })).toEqual({ parent: null, index: 1 });
+    // Not the bottom one: it stays in the frame.
+    expect(board.layerDrop(items, "n4", "n3", "below", { out: 1 })).toEqual({ parent: "n1", index: 1 });
+  });
+
+  it("steps the bottom layer out of its frame over its own row, pulled left", () => {
+    expect(board.layerDrop(items, "n2", "n2", "below", { out: 1 })).toEqual({ parent: null, index: 1 });
+    // Not pulled left, or not the bottom one: nothing changes.
+    expect(board.layerDrop(items, "n2", "n2", "below")).toBe(null);
+    expect(board.layerDrop(items, "n3", "n3", "below", { out: 1 })).toBe(null);
+  });
+
+  it("refuses a frame going inside itself, and a drop that changes nothing", () => {
+    expect(board.layerDrop(items, "n1", "n3", "into")).toBe(null);
+    expect(board.layerDrop(items, "n3", "n3", "above")).toBe(null);
+    expect(board.layerDrop(items, "n6", "n2", "into")).toBe(null);
+    expect(board.layerDrop(items, "n2", "n3", "below")).toBe(null);
+  });
+});
+
+describe("the size under a selection", () => {
+  it("reads as whole pixels, width by height", () => {
+    expect(board.sizeLabel({ w: 81, h: 81 })).toBe("81 × 81");
+    expect(board.sizeLabel({ w: 80.6, h: 120.4 })).toBe("81 × 120");
+    expect(board.sizeLabel({ w: 0, h: 22 })).toBe("0 × 22");
+  });
+});
+
+describe("bringing layers forward and sending them back", () => {
+  // n1 holds n2 then n3 (n3 in front); the board holds n1 then n6 (n6 in front).
+  it("moves each one place among the layers beside it, and nothing already at the end", () => {
+    expect(board.restack(items, ["n2"], "forward")).toEqual([{ node: "n2", parent: "n1", index: 1 }]);
+    expect(board.restack(items, ["n2"], "backward")).toEqual([]);
+    expect(board.restack(items, ["n6"], "backward")).toEqual([{ node: "n6", parent: null, index: 0 }]);
+    expect(board.restack(items, ["n4"], "forward")).toEqual([{ node: "n4", parent: "n3", index: 1 }]);
+  });
+  it("moves several together, the front one first, so none jumps another", () => {
+    expect(board.restack(items, ["n4", "n5"], "forward")).toEqual([]);
+    expect(board.restack(items, ["n1", "n2"], "forward")).toEqual([
+      { node: "n1", parent: null, index: 1 },
+      { node: "n2", parent: "n1", index: 1 },
+    ]);
+  });
+});
+
+describe("framing a selection inside a frame", () => {
+  it("makes the new frame in that frame, at the index and offset given", () => {
+    const ops = board.frameSelection([{ id: "n4", box: boxes.n4 }, { id: "n5", box: boxes.n5 }], "Frame 9", { parent: "n3", index: 2, at: { x: 0, y: 0 } });
+    expect(ops[0]).toEqual({ type: "insert", parent: "n3", index: 2, kind: "frame", name: "Frame 9", classes: ["w-[88px]", "h-[40px]"], text: null, x: 0, y: 0 });
+    expect(ops.slice(1)).toEqual([
+      { type: "move", node: "n4", parent: "$0", index: null, x: 0, y: 0 },
+      { type: "move", node: "n5", parent: "$0", index: null, x: 48, y: 0 },
+    ]);
+  });
+});
+
+describe("lines, polygons and stars", () => {
+  it("draws a line corner to corner of what's dragged, flipped when it rises, and flat with a click", () => {
+    expect(board.drawnBox({ x: 10, y: 50 }, { x: 110, y: 10 }, "line")).toEqual({ x: 10, y: 10, w: 100, h: 40, rising: true });
+    expect(board.drawnBox({ x: 10, y: 10 }, { x: 110, y: 12 }, "line")).toEqual({ x: 10, y: 10, w: 100, h: 2, rising: false });
+    expect(board.drawnBox({ x: 10, y: 10 }, { x: 12, y: 12 }, "line")).toEqual({ x: 10, y: 10, w: 100, h: 0, rising: false });
+    expect(board.newClasses("line", { w: 100, h: 0 })).toEqual(["w-[100px]", "h-[0px]", "[stroke:#000000]", "[stroke-width:2px]"]);
+    expect(board.newClasses("line", { w: 100, h: 40, rising: true })).toContain("[scale:1_-1]");
+  });
+  it("fills polygons and stars, which the inspector reads back as their fill", () => {
+    expect(board.newClasses("polygon", { w: 100, h: 100 })).toEqual(["w-[100px]", "h-[100px]", "[fill:#d9d9d9]"]);
+    expect(board.newClasses("star", { w: 80, h: 60 })).toEqual(["w-[80px]", "h-[60px]", "[fill:#d9d9d9]"]);
+    expect(board.propOf("[fill:#d9d9d9]")).toBe("fill");
+    expect(board.cssOps(["[fill:#d9d9d9]"], { fill: "#ff0000" })).toMatchObject({ add: ["[fill:#ff0000]"], remove: ["[fill:#d9d9d9]"] });
+  });
+  it("shows each with its own icon in Layers", () => {
+    expect(["line", "polygon", "star"].map((kind) => board.layerIcon({ kind }))).toEqual(["line", "polygon", "star"]);
+  });
+});
+
+describe("a shape's inspector, written as classes", () => {
+  it("writes rotation, a fill's opacity and one corner's radius as the draft's classes", () => {
+    expect(board.cssOps(["w-[100px]"], { rotate: "45deg" })).toMatchObject({ add: ["[rotate:45deg]"], remove: [] });
+    expect(board.cssOps(["bg-[#d9d9d9]"], { "background-color": "rgba(217, 217, 217, 0.5)" })).toMatchObject({ add: ["bg-[rgba(217,217,217,0.5)]"], remove: ["bg-[#d9d9d9]"] });
+    expect(board.cssOps(["rounded-[4px]"], { "border-top-left-radius": "8px" })).toMatchObject({ add: ["rounded-tl-[8px]"], remove: [] });
+    expect(board.cssOps(["[fill:#d9d9d9]"], { fill: "rgba(217, 217, 217, 0.25)" })).toMatchObject({ add: ["[fill:rgba(217,217,217,0.25)]"] });
+  });
+});
+
+describe("dragging rows in Layers", () => {
+  // The rows as Layers lists them, front first: n6; n1 (open) holding n3 (open, holding n5 then n4) then n2.
+  // `at` is each row's place in the list, `indent` where its name starts (px).
+  const rows = [
+    ["n6", 0, 0], ["n1", 1, 0, true], ["n3", 2, 1, true], ["n5", 3, 2], ["n4", 4, 2], ["n2", 5, 1],
+  ].map(([node, at, depth, open = false]) => ({ node, at, depth, open, indent: 20 + depth * 14 }));
+  const drag = (moving, gap, y, x = 200) =>
+    board.rowDropAt({ rows, items, moving, dragged: board.within(items, moving), gap, y, x, step: 14 });
+
+  it("lands below or above the row under the pointer, the gap showing where and how deep", () => {
+    // n6 picked up: its gap is at the top, and the others draw one place down from where they'd close up.
+    const below = drag(["n6"], { at: 0, depth: 0 }, 3.6);
+    expect(below).toMatchObject({ parent: "n3", index: 1, target: "n5", zone: "below", gap: { at: 3, depth: 2 } });
+    expect(below.ops).toEqual([{ node: "n6", parent: "n3", index: 1 }]);
+    const above = drag(["n6"], { at: 0, depth: 0 }, 5.2);
+    expect(above).toMatchObject({ parent: "n1", index: 1, target: "n2", zone: "above", gap: { at: 4, depth: 1 } });
+  });
+
+  it("goes into a frame from the middle of its row, the gap at the top of what's in it", () => {
+    // n2 picked up from n1's bottom: over the middle of n1's row, it goes in at the top, just under n1.
+    expect(drag(["n2"], { at: 4, depth: 1 }, 1.5)).toMatchObject({ parent: "n1", index: 1, target: "n1", zone: "into", gap: { at: 2, depth: 1 } });
+  });
+
+  it("changes depth over its own gap as the pointer goes left, and stays put otherwise", () => {
+    // n6 under n4, the bottom of n3: over the gap nothing changes...
+    expect(drag(["n6"], { at: 4, depth: 2 }, 4.5)).toBe("same");
+    // ...until pulled left past n4's indent: out of n3, just in front of it in n1 (the gap right above n3's row).
+    expect(drag(["n6"], { at: 4, depth: 2 }, 4.5, 40)).toMatchObject({ parent: "n1", index: 2, gap: { at: 1, depth: 1 } });
+  });
+
+  it("slides each row to close up behind the dragged ones and open the gap", () => {
+    // n3 (with n5 and n4) picked up, its gap right after n1: n2 closes up by two rows.
+    expect(board.rowOffsets(rows, board.within(items, ["n3"]), 2)).toEqual({ n6: 0, n1: 0, n2: -2 });
+    // The gap moved to the top: n6 and n1 go down one; n2 still closes up behind the three.
+    expect(board.rowOffsets(rows, board.within(items, ["n3"]), 0)).toEqual({ n6: 1, n1: 1, n2: -2 });
+  });
+
+  it("drags several layers as one stack, keeping their order, with a move for each", () => {
+    // n2 (in n1) and n6 (on the board) dropped below n4: both into n3, at its back, n2 behind n6.
+    const drop = board.layerDropMany(items, ["n6", "n2"], "n4", "below");
+    expect(drop).toMatchObject({ parent: "n3", index: 0, moving: ["n2", "n6"] });
+    expect(drop.ops).toEqual([
+      { node: "n2", parent: "n3", index: 0 },
+      { node: "n6", parent: "n3", index: 1 },
+    ]);
+    // Dropped where they already are together: nothing.
+    expect(board.layerDropMany(items, ["n4", "n5"], "n3", "into")).toBe(null);
+    // Into one of themselves: no.
+    expect(board.layerDropMany(items, ["n1", "n6"], "n3", "into")).toBe(null);
+  });
+});
+
+describe("a layer taken out of its frame", () => {
+  // n4 is in n3, which is in n1, on the board beside n6.
+  it("goes just in front of the frame it came out of, at the level it goes to", () => {
+    // One level up: into n1, in front of n3 (n1 holds n2 then n3, so after n3).
+    expect(board.aboveFrame(items, "n4", "n1")).toBe(2);
+    // Two levels up: onto the board, in front of n1 (the board holds n1 then n6).
+    expect(board.aboveFrame(items, "n4", null)).toBe(1);
+    // Not a frame it's in, or where it already is: nothing to say.
+    expect(board.aboveFrame(items, "n4", "n3")).toBe(null);
+    expect(board.aboveFrame(items, "n6", null)).toBe(null);
+    expect(board.aboveFrame(items, "n2", "n3")).toBe(null);
+  });
+});
+
+describe("a stroke edited on layers where one has none", () => {
+  const plain = { kind: "rect", classes: ["w-[100px]", "h-[100px]", "bg-[#d9d9d9]"] };
+  const thick = { kind: "rect", classes: ["w-[100px]", "h-[100px]", "border-solid", "border-[21px]", "border-[#3b82f6]"] };
+  const thin = { kind: "rect", classes: ["border-solid", "border-[4px]", "border-[#3b82f6]"] };
+
+  it("gives the one without a stroke the rest of one: the selection's width and a solid line", () => {
+    expect(board.strokeFill(plain, { "border-color": "#ff0000" }, [plain, thick, thick])).toEqual({ "border-style": "solid", "border-width": "21px" });
+    // Widths that differ: 1px.
+    expect(board.strokeFill(plain, { "border-color": "#ff0000" }, [plain, thick, thin])).toEqual({ "border-style": "solid", "border-width": "1px" });
+  });
+
+  it("makes it black and opaque when the color isn't what was edited", () => {
+    expect(board.strokeFill(plain, { "border-style": "solid", "border-width": "5px" }, [plain, thick])).toEqual({ "border-color": "#000000" });
+  });
+
+  it("leaves a layer that has a stroke, and edits that aren't the stroke, alone", () => {
+    expect(board.strokeFill(thick, { "border-color": "#ff0000" }, [plain, thick])).toEqual({});
+    expect(board.strokeFill(plain, { opacity: "0.5" }, [plain, thick])).toEqual({});
+  });
+
+  it("does the same for an SVG shape's stroke", () => {
+    const star = { kind: "star", classes: ["[fill:#d9d9d9]"] };
+    const stroked = { kind: "star", classes: ["[fill:#d9d9d9]", "[stroke:#000000]", "[stroke-width:3px]"] };
+    expect(board.strokeFill(star, { stroke: "#ff0000" }, [star, stroked])).toEqual({ "stroke-width": "3px" });
+    expect(board.strokeFill(star, { "stroke-width": "2px" }, [star])).toEqual({ stroke: "#000000" });
+  });
+});
+
+describe("framing layers in a Flex frame", () => {
+  // The case from a real board: Frame 1, a Flex row (gap 48 across, 20 down, centered, padding 48,
+  // a white fill, hugging) holding three rectangles.
+  const FLEX = ["flex", "gap-x-[48px]", "gap-y-[20px]", "justify-center", "items-center", "p-[48px]", "bg-[#ffffff]", "rounded-[12px]", "opacity-[0.9]"];
+  const rectangle = (id, more = []) => ({ id, name: id, kind: "rect", classes: ["w-[100px]", "h-[100px]", "bg-[#d9d9d9]", ...more], children: [] });
+  const boardWith = (frameClasses, kids) => board.flatten([{ id: "f", x: 0, y: 0, root: { id: "f", name: "Frame 1", kind: "frame", classes: frameClasses, children: kids } }], {});
+  const three = boardWith(FLEX, [rectangle("a"), rectangle("b"), rectangle("c")]);
+  const frameOf = (items) => items.find((item) => item.id === "f");
+  const pick = (items, ids) => ids.map((id) => items.find((item) => item.id === id));
+
+  it("wraps them in a Flex frame with the frame's arrangement copied, not its looks, in the first one's slot", () => {
+    expect(board.frameInFlex({ parent: frameOf(three), chosen: pick(three, ["c", "a", "b"]), name: "Frame 2" })).toEqual([
+      // Direction, both gaps, justify and align: copied as its own classes. No padding, fill, radius,
+      // opacity or size: it hugs the three exactly.
+      { type: "insert", parent: "f", index: 0, kind: "frame", name: "Frame 2", classes: ["flex", "gap-x-[48px]", "gap-y-[20px]", "justify-center", "items-center"], text: null, x: 0, y: 0 },
+      { type: "move", node: "a", parent: "$0", index: null, x: 0, y: 0 },
+      { type: "move", node: "b", parent: "$0", index: null, x: 0, y: 0 },
+      { type: "move", node: "c", parent: "$0", index: null, x: 0, y: 0 },
+    ]);
+  });
+
+  it("takes the first one's slot for two of three, and gathers ones that weren't together in order", () => {
+    const two = board.frameInFlex({ parent: frameOf(three), chosen: pick(three, ["c", "b"]), name: "Frame 2" });
+    expect(two[0]).toMatchObject({ parent: "f", index: 1 });
+    expect(two.slice(1).map((op) => op.node)).toEqual(["b", "c"]);
+    const apart = board.frameInFlex({ parent: frameOf(three), chosen: pick(three, ["c", "a"]), name: "Frame 2" });
+    expect(apart[0]).toMatchObject({ index: 0 });
+    expect(apart.slice(1).map((op) => op.node)).toEqual(["a", "c"]);
+  });
+
+  it("fills along the frame's direction when what it wraps fills, the layers staying Fill inside it", () => {
+    const filling = boardWith(["flex", "gap-[8px]", "items-center"], [rectangle("a", ["grow"]), rectangle("b", ["grow"]), rectangle("c")]);
+    const ops = board.frameInFlex({ parent: frameOf(filling), chosen: pick(filling, ["a", "b"]), name: "Frame 2" });
+    // Fill along the row, with the two shares of the room they had.
+    expect(ops[0].classes).toEqual(["flex", "gap-[8px]", "items-center", "grow-[2]"]);
+    // The layers keep their own classes: nothing but the moves touches them.
+    expect(ops.slice(1).every((op) => op.type === "move")).toBe(true);
+  });
+
+  it("grows as much as what it wraps did, when a layer beside it grows too", () => {
+    const all = boardWith(["flex", "gap-[8px]", "items-center"], [rectangle("a", ["grow"]), rectangle("b", ["grow"]), rectangle("c", ["grow"])]);
+    // Two of three shares of the room: grow 2, so the one left beside it keeps its one share.
+    expect(board.frameInFlex({ parent: frameOf(all), chosen: pick(all, ["a", "b"]), name: "F" })[0].classes).toEqual(["flex", "gap-[8px]", "items-center", "grow-[2]"]);
+  });
+
+  it("keeps a spread-out row where it is: the gap it had between them is the new frame's", () => {
+    // Spread across 600px with justify-between: 130px between each. Framing two of them as a
+    // hugging frame would pack them together; with that 130px as its gap, nothing moves.
+    const spread = boardWith(["flex", "justify-between", "items-center", "p-[20px]", "w-[600px]"], [rectangle("a"), rectangle("b"), rectangle("c")]);
+    const boxes = { a: { x: 20, y: 20, w: 100, h: 100 }, b: { x: 250, y: 20, w: 100, h: 100 }, c: { x: 480, y: 20, w: 100, h: 100 } };
+    expect(board.frameInFlex({ parent: frameOf(spread), chosen: pick(spread, ["b", "c"]), name: "F", boxes })[0].classes).toEqual(["flex", "justify-between", "items-center", "gap-x-[130px]"]);
+    // A gap for both ways keeps its cross part.
+    const both = boardWith(["flex", "justify-evenly", "gap-[20px]"], [rectangle("a"), rectangle("b")]);
+    expect(board.frameInFlex({ parent: frameOf(both), chosen: pick(both, ["a", "b"]), name: "F", boxes: { a: { x: 0, y: 0, w: 100, h: 100 }, b: { x: 164, y: 0, w: 100, h: 100 } } })[0].classes).toEqual([
+      "flex", "justify-evenly", "gap-y-[20px]", "gap-x-[64px]", "h-fit",
+    ]);
+  });
+
+  it("hugs across a frame that stretches its layers, unless they stretch too", () => {
+    const stretching = boardWith(["flex", "flex-col", "gap-[8px]"], [rectangle("a"), { ...rectangle("b"), classes: ["h-[100px]"] }]);
+    // Fixed widths, in a column that stretches across: it hugs across, as they did.
+    expect(board.frameInFlex({ parent: frameOf(stretching), chosen: pick(stretching, ["a"]), name: "F" })[0].classes).toEqual(["flex", "flex-col", "gap-[8px]", "w-fit"]);
+    // One that stretched across (no width of its own): the frame stretches too.
+    expect(board.frameInFlex({ parent: frameOf(stretching), chosen: pick(stretching, ["b"]), name: "F" })[0].classes).toEqual(["flex", "flex-col", "gap-[8px]", "self-stretch"]);
+  });
+});
+
+describe("removing a frame", () => {
+  const rectangle = (id, more = []) => ({ id, name: id, kind: "rect", classes: ["w-[100px]", "h-[100px]", ...more], children: [] });
+  const frameIn = (parentClasses, innerClasses) =>
+    board.flatten(
+      [
+        {
+          id: "f", x: 0, y: 0,
+          root: { id: "f", name: "Frame 1", kind: "frame", classes: parentClasses, children: [rectangle("x"), { id: "g", name: "Frame 2", kind: "frame", classes: innerClasses, children: [rectangle("a"), rectangle("b")] }, rectangle("y")] },
+        },
+        { id: "z", x: 600, y: 0, root: rectangle("z") },
+      ],
+      {},
+    );
+  const boxes = { f: { x: 0, y: 0, w: 500, h: 300, inner: { x: 10, y: 10, w: 480, h: 280 } }, g: { x: 110, y: 10, w: 250, h: 100 }, a: { x: 110, y: 10, w: 100, h: 100 }, b: { x: 260, y: 10, w: 100, h: 100 } };
+
+  it("puts its layers back in its slot, in order, in a Flex frame, to reflow", () => {
+    const items = frameIn(["flex", "gap-[48px]"], ["flex", "gap-[48px]"]);
+    expect(board.unframeOps({ items, boxes, frame: "g", flex: true })).toEqual([
+      { type: "move", node: "a", parent: "f", index: 1, x: 0, y: 0 },
+      { type: "move", node: "b", parent: "f", index: 2, x: 0, y: 0 },
+      { type: "delete", node: "g" },
+    ]);
+  });
+
+  it("keeps their places on screen in a free frame, and on the board", () => {
+    const items = frameIn(["relative"], ["flex"]);
+    expect(board.unframeOps({ items, boxes, frame: "g", flex: false }).slice(0, 2)).toEqual([
+      { type: "move", node: "a", parent: "f", index: 1, x: 100, y: 0 },
+      { type: "move", node: "b", parent: "f", index: 2, x: 250, y: 0 },
+    ]);
+    // Frame 1 itself, on the board: its layers go on the board where they are, in its place in the stack.
+    const top = board.unframeOps({ items, boxes: { ...boxes, x: { x: 10, y: 10, w: 100, h: 100 }, y: { x: 380, y: 10, w: 100, h: 100 } }, frame: "f", flex: false });
+    expect(top.map((op) => [op.node, op.parent ?? null, op.index ?? null])).toEqual([["x", null, 0], ["g", null, 1], ["y", null, 2], ["f", null, null]]);
+    expect(top[0]).toMatchObject({ x: 10, y: 10 });
+  });
+});
+
+describe("pasting onto the same thing that was copied", () => {
+  // A Flex column (c) of two Flex rows, r1 and r2, each holding two rectangles.
+  const rect = (id, fill = "#d9d9d9") => ({ id, name: id, kind: "rect", classes: ["w-[100px]", "h-[100px]", `bg-[${fill}]`], children: [] });
+  const row = (id, a, b) => ({ id, name: id, kind: "frame", classes: ["flex", "gap-[8px]"], children: [rect(a), rect(b)] });
+  const column = (rows) => [{ id: "c", x: 0, y: 0, root: { id: "c", name: "Frame 1", kind: "frame", classes: ["flex", "flex-col", "gap-[20px]"], children: rows } }];
+  const at = (rows) => board.flatten(column(rows), {});
+  const copyOf = (items, node) => ({ node, sketch: "s1", jsx: "<div />", box: null, offset: null, shape: board.treeShape(items, node) });
+  const plan = (items, layers, selected, more = {}) => board.pastePlan({ layers, selected, items, boxes: {}, sketchId: "s1", center: { x: 0, y: 0 }, ...more });
+
+  it("stacks a copy beside the frame copied, then beside each copy in turn, never inside one", () => {
+    let items = at([row("r1", "a", "b"), row("r2", "d", "e")]);
+    const clipboard = [copyOf(items, "r1")];
+    // ⌘V with r1 selected: right after it in the column.
+    expect(plan(items, clipboard, ["r1"])[0]).toMatchObject({ parent: "c", index: 1 });
+    // The copy (p1) is selected now, and looks just like r1: the next goes after it, not in it.
+    items = at([row("r1", "a", "b"), row("p1", "f", "g"), row("r2", "d", "e")]);
+    expect(plan(items, clipboard, ["p1"])[0]).toMatchObject({ parent: "c", index: 2 });
+    items = at([row("r1", "a", "b"), row("p1", "f", "g"), row("p2", "h", "i"), row("r2", "d", "e")]);
+    expect(plan(items, clipboard, ["p2"])[0]).toMatchObject({ parent: "c", index: 3 });
+  });
+
+  it("counts a layer just like the one copied as the same thing, and one that differs as another", () => {
+    const items = at([row("r1", "a", "b"), row("r2", "d", "e"), { ...row("r3", "x", "y"), children: [rect("x", "#ff0000"), rect("y")] }]);
+    const clipboard = [copyOf(items, "r1")];
+    // r2 is like r1 (only ids and names differ): beside it.
+    expect(plan(items, clipboard, ["r2"])[0]).toMatchObject({ parent: "c", index: 2 });
+    // r3 has a red rectangle: another frame, so the paste goes in it.
+    expect(plan(items, clipboard, ["r3"])[0]).toMatchObject({ parent: "r3", index: 2 });
+  });
+
+  it("still pastes a rectangle into a different frame selected, and into any frame with Paste into", () => {
+    const items = at([row("r1", "a", "b"), row("r2", "d", "e")]);
+    expect(plan(items, [copyOf(items, "a")], ["r2"])[0]).toMatchObject({ parent: "r2", index: 2 });
+    // Paste into: inside the frame selected, even the one copied.
+    expect(plan(items, [copyOf(items, "r1")], ["r1"], { into: true })[0]).toMatchObject({ parent: "r1", index: 2 });
+  });
+
+  it("stacks copies in a free frame, where each carries its place as classes", () => {
+    const placed = (x, y) => ["absolute", `left-[${x}px]`, `top-[${y}px]`];
+    const free = (children) => board.flatten([{ id: "f", x: 0, y: 0, root: { id: "f", name: "Frame 1", kind: "frame", classes: ["relative", "w-[400px]", "h-[400px]"], children } }], {});
+    const placedRect = (id, x, y) => ({ ...rect(id), classes: [...placed(x, y), ...rect(id).classes] });
+    const placedFrame = (id, x, y) => ({ id, name: id, kind: "frame", classes: [...placed(x, y), "relative", "w-[120px]", "h-[120px]"], children: [placedRect(`${id}-in`, 10, 10)] });
+    for (const [label, make] of [["rectangle", placedRect], ["frame", placedFrame]]) {
+      let items = free([make("o", 20, 20)]);
+      const clipboard = [copyOf(items, "o")];
+      expect(plan(items, clipboard, ["o"], { boxes: { f: { x: 0, y: 0 }, o: { x: 20, y: 20 } } })[0], label).toMatchObject({ parent: "f", index: 1, x: 36, y: 36 });
+      // The first copy (p1), nudged, is selected: the next goes in front of it, a step further on, not inside.
+      items = free([make("o", 20, 20), make("p1", 36, 36)]);
+      expect(plan(items, clipboard, ["p1"], { boxes: { f: { x: 0, y: 0 }, o: { x: 20, y: 20 }, p1: { x: 36, y: 36 } } })[0], label).toMatchObject({ parent: "f", index: 2, x: 52, y: 52 });
+    }
   });
 });

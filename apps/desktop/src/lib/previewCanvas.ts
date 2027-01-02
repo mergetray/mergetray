@@ -49,6 +49,17 @@ export function canvasLook(address: string, port: number): string | null {
   return look?.toString() ?? null;
 }
 
+/**
+ * The page to open on `url`'s server: the one last shown there (`last`), so
+ * the Design tab opens where it was left, or the server's own address.
+ */
+export function resumedPage(last: string | null, url: string): string {
+  const page = parsed(last ?? "");
+  const server = parsed(url);
+  if (!page || !server || (page.protocol !== "http:" && page.protocol !== "https:")) return url;
+  return page.origin === server.origin ? page.href : url;
+}
+
 /** The Inspect tool's arrow, the same as in `src-tauri/canvas/canvas.html`. */
 const INSPECT_CURSOR = `-webkit-image-set(url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24' stroke-linejoin='round'%3E%3Cpath d='M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z' fill='%23fff' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z' fill='%23fff' stroke='%23111' stroke-width='1.8'/%3E%3C/svg%3E") 2x) 4 4, default`;
 

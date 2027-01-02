@@ -214,6 +214,19 @@ impl Folder {
         self.board.drafts.iter_mut().find(|placed| placed.id == key)
     }
 
+    /// Moves a draft to `index` among the others on the board (the first
+    /// paints at the bottom); past the end is the top.
+    fn restack(&mut self, key: &str, index: u32) {
+        let Some(from) = self.board.drafts.iter().position(|placed| placed.id == key) else {
+            return;
+        };
+        let placed = self.board.drafts.remove(from);
+        let at = usize::try_from(index)
+            .unwrap_or(usize::MAX)
+            .min(self.board.drafts.len());
+        self.board.drafts.insert(at, placed);
+    }
+
     fn remove_draft(&mut self, key: &str) {
         let _removed = self.sources.remove(key);
         self.board.drafts.retain(|placed| placed.id != key);
@@ -225,7 +238,18 @@ fn first_unstamped(element: &Element) -> Option<&Element> {
     if !element.name.is_empty() && element.text_attr("data-mt-node").is_none() {
         return Some(element);
     }
+    if is_drawn_shape(element) {
+        return None;
+    }
     element.elements().find_map(first_unstamped)
+}
+
+/// A line, polygon or star: the SVG inside draws it and isn't a layer.
+fn is_drawn_shape(element: &Element) -> bool {
+    element
+        .text_attr("data-mt-kind")
+        .and_then(DraftKind::parse)
+        .is_some_and(DraftKind::is_shape)
 }
 
 /// Writes `id` as an element's `data-mt-node`, in place of the one it has.
@@ -283,6 +307,7 @@ fn node_of(source: &str, element: &Element) -> DraftNode {
     let kind = kind_of(element);
     let component = (kind == DraftKind::Instance).then(|| element.name.clone());
     let has_elements = element.elements().next().is_some();
+    let shape = kind.is_shape();
     DraftNode {
         id: element
             .text_attr("data-mt-node")
@@ -295,16 +320,20 @@ fn node_of(source: &str, element: &Element) -> DraftNode {
         kind,
         tag: element.name.clone(),
         classes: plain_classes(element).ok(),
-        text: if has_elements {
+        text: if has_elements || shape {
             None
         } else {
             element.text(source)
         },
         component,
-        children: element
-            .elements()
-            .map(|child| node_of(source, child))
-            .collect(),
+        children: if shape {
+            Vec::new()
+        } else {
+            element
+                .elements()
+                .map(|child| node_of(source, child))
+                .collect()
+        },
     }
 }
 
@@ -755,13 +784,38 @@ fn element_text(
     classes: &[String],
     text: Option<&str>,
 ) -> String {
-    let tag = if kind == DraftKind::Text { "p" } else { "div" };
+    let tag = match kind {
+        DraftKind::Text => "p",
+        DraftKind::Line | DraftKind::Polygon | DraftKind::Star => "svg",
+        DraftKind::Frame | DraftKind::Rect | DraftKind::Ellipse | DraftKind::Instance => "div",
+    };
     let attrs = format!(
         "className=\"{}\" data-mt-node=\"{id}\" data-mt-name=\"{}\" data-mt-kind=\"{}\"",
         classes.join(" "),
         jsx::attr_text(name),
         kind.as_str()
     );
+    // Shapes are SVG, stretched to their box; a stroke stays its width however it's stretched.
+    // A line runs corner to corner in percentages, so it isn't stretched at all.
+    let shape = match kind {
+        DraftKind::Line => Some(("", r#"<line x1="0%" y1="0%" x2="100%" y2="100%" />"#)),
+        DraftKind::Polygon => Some((
+            r#" viewBox="0 0 100 100" preserveAspectRatio="none""#,
+            r#"<polygon points="50,0 100,100 0,100" vectorEffect="non-scaling-stroke" />"#,
+        )),
+        DraftKind::Star => Some((
+            r#" viewBox="0 0 100 100" preserveAspectRatio="none""#,
+            r#"<polygon points="50,0 61.23,38.2 97.55,38.2 68.17,61.8 79.39,100 50,76.4 20.61,100 31.83,61.8 2.45,38.2 38.77,38.2" vectorEffect="non-scaling-stroke" />"#,
+        )),
+        DraftKind::Frame
+        | DraftKind::Rect
+        | DraftKind::Ellipse
+        | DraftKind::Text
+        | DraftKind::Instance => None,
+    };
+    if let Some((view, inside)) = shape {
+        return format!(r#"<{tag} {attrs}{view} overflow="visible">{inside}</{tag}>"#);
+    }
     if kind == DraftKind::Text {
         let words = text.filter(|words| !words.is_empty()).unwrap_or("Text");
         format!("<{tag} {attrs}>{}</{tag}>", jsx::text_children(words))
@@ -1104,10 +1158,13 @@ fn move_node(
         }
         let _holder = container(folder, parent)?;
     } else if let Some(root_key) = &root_of {
-        // Already on the board: only its place changes.
+        // Already on the board: its place changes, and with an index, where it stacks.
         if let Some(placed) = folder.placed_mut(root_key) {
             placed.x = x;
             placed.y = y;
+        }
+        if let Some(index) = index {
+            folder.restack(root_key, index);
         }
         return Ok(());
     }
@@ -1258,6 +1315,9 @@ fn put_text(
             x,
             y,
         });
+        if let Some(index) = index {
+            folder.restack(node, index);
+        }
     }
     Ok(())
 }
@@ -1497,6 +1557,9 @@ fn every_element<'a>(element: &'a Element, into: &mut Vec<&'a Element>) {
 
 fn count_unstamped(element: &Element) -> u32 {
     let own = u32::from(!element.name.is_empty() && element.text_attr("data-mt-node").is_none());
+    if is_drawn_shape(element) {
+        return own;
+    }
     element
         .elements()
         .map(count_unstamped)
