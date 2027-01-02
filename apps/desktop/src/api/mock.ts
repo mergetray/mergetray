@@ -10498,6 +10498,9 @@ export const mockBackend: Backend = {
   windowUnderPointer: () => Promise.resolve({ window: "main", x: -1, y: -1 }),
   // The browser preview's windows close with \`window.close()\`.
   closePanelWindow: () => Promise.resolve(),
+  // The browser preview draws no title bar on its windows.
+  startPanelWindowDrag: () => Promise.resolve(),
+  togglePanelWindowZoom: () => Promise.resolve(),
   // The browser's own \`screenX\` and \`screenY\` are right here.
   panelWindowPlace: () => Promise.resolve(null),
   onPanelWindowMoved: () =>

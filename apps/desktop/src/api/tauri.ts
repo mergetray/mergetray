@@ -200,6 +200,8 @@ export const tauriBackend: Backend = {
   clipboardFilePaths: () => call("clipboard_file_paths"),
   windowUnderPointer: () => call("window_under_pointer"),
   closePanelWindow: (label) => call("close_panel_window", { label }),
+  startPanelWindowDrag: (label) => call("start_panel_window_drag", { label }),
+  togglePanelWindowZoom: (label) => call("toggle_panel_window_zoom", { label }),
   panelWindowPlace: (label) => call("panel_window_place", { label }),
   async onPanelWindowMoved(listener) {
     return listen<PanelWindowMoved>(PANEL_WINDOW_MOVED, ({ payload }) => {
