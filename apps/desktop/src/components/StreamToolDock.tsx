@@ -692,13 +692,16 @@ const DRAG_REGION = "data-tauri-drag-region";
  * handlers, React's included, run first. The title bar has no drag region,
  * and moves its window with `moveWindowFromTitleBar`.
  */
-function ignoreDragRegions(doc: Document) {
+export function ignoreDragRegions(doc: Document) {
+  // The page's own `Element`: its nodes aren't the main window's (`lib/realms.ts`).
+  const view = doc.defaultView;
+  if (view === null) return;
   const ignore = (event: MouseEvent) => {
     if (event.button !== 0) return;
     const region = event
       .composedPath()
-      .find((target) => target instanceof Element && target.hasAttribute(DRAG_REGION));
-    if (region instanceof Element && region.getAttribute(DRAG_REGION) !== "false")
+      .find((target) => target instanceof view.Element && target.hasAttribute(DRAG_REGION));
+    if (region instanceof view.Element && region.getAttribute(DRAG_REGION) !== "false")
       event.stopPropagation();
   };
   doc.body.addEventListener("mousedown", ignore);

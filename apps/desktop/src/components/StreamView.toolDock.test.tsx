@@ -12,6 +12,7 @@ import { currentToolsMenu, mockBackend, selectToolMenuItem } from "../api/mock";
 import type { AlphaFeature } from "../bindings/AlphaFeature";
 import type { ReadSource } from "../bindings/ReadSource";
 import { requestCodeFile, takeCodeFile } from "../lib/codeFocus";
+import { isNode } from "../lib/realms";
 import { rememberTab } from "../lib/streamTabs";
 import {
   defaultToolLayout,
@@ -20,7 +21,12 @@ import {
   rememberedToolLayout,
   TOOL_LAYOUT_KEY,
 } from "../lib/toolLayouts";
-import { applyBuiltInToolLayout, closePanelWindows, watchDockTabOverflow } from "./StreamToolDock";
+import {
+  applyBuiltInToolLayout,
+  closePanelWindows,
+  ignoreDragRegions,
+  watchDockTabOverflow,
+} from "./StreamToolDock";
 import { StreamView } from "./StreamView";
 
 beforeEach(() => {
@@ -2016,6 +2022,54 @@ it("demotes right-pane primary actions when a visible approval card already owns
   } finally {
     stream.close();
   }
+});
+
+/** A document from any window, where `instanceof Document` is false. */
+function isDocument(value: unknown): value is Document {
+  return isNode(value) && value.nodeType === Node.DOCUMENT_NODE;
+}
+
+it("keeps drag regions in an undocked window's own realm from acting", () => {
+  const other = new Window();
+  const docValue: unknown = other.document;
+  if (!isDocument(docValue)) throw new Error("Expected Document");
+  const doc = docValue;
+  // Stands in for Tauri's drag.js, which listens on the document.
+  const reached: string[] = [];
+  const listen = (event: Event) => {
+    const target: unknown = event.target;
+    if (target instanceof other.Element) reached.push(`${event.type} ${target.id}`);
+  };
+  doc.addEventListener("mousedown", listen);
+  doc.addEventListener("mouseup", listen);
+  const header = other.document.createElement("header");
+  header.setAttribute("data-tauri-drag-region", "deep");
+  header.innerHTML = `<span id="deep"></span><div data-tauri-drag-region="false"><span id="opted-out"></span></div>`;
+  const plain = other.document.createElement("span");
+  plain.id = "plain";
+  other.document.body.append(header, plain);
+
+  // The undocked window's Element is distinct from the main window's.
+  vi.stubGlobal("Element", function MainWindowElement() {
+    return undefined;
+  });
+  try {
+    expect(header instanceof globalThis.Element).toBe(false);
+    ignoreDragRegions(doc);
+    for (const id of ["deep", "opted-out", "plain"])
+      for (const type of ["mousedown", "mouseup"])
+        other.document
+          .getElementById(id)
+          ?.dispatchEvent(new other.MouseEvent(type, { bubbles: true, button: 0 }));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(reached).toEqual([
+    "mousedown opted-out",
+    "mouseup opted-out",
+    "mousedown plain",
+    "mouseup plain",
+  ]);
 });
 
 it("resyncs clipped dock tabs on scroll events from an undocked window's realm", () => {
