@@ -185,8 +185,13 @@ it("moves a fresh stream to a connected remote computer and switches to it", asy
           },
         });
       }
-      if (deviceId === undefined && action.type === "edit_stream" && action.intent !== null) {
-        sourceIntent = action.intent.trim();
+      if (deviceId === undefined && action.type === "edit_context") {
+        sourceIntent = action.markdown.trim();
+        return Promise.resolve({
+          type: "context_changed",
+          stream: { ...detail.summary.stream, intent: sourceIntent },
+          revision: action.baseRevision + 1,
+        });
       }
       if (action.type === "discard_stream") {
         if (sourceIntent.trim() !== "") {
@@ -243,10 +248,11 @@ it("moves a fresh stream to a connected remote computer and switches to it", asy
     expect(dispatches[1]).toEqual({
       deviceId: undefined,
       action: {
-        type: "edit_stream",
+        type: "edit_context",
         streamId: detail.summary.stream.id,
-        title: null,
-        intent: "",
+        baseRevision: detail.context.revision,
+        markdown: "",
+        reason: "Moved to another computer",
       },
     });
     expect(dispatches[2]).toEqual({

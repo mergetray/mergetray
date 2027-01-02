@@ -40,6 +40,10 @@ context: ContextState,
  */
 contextThreads: Array<ContextThread>, 
 /**
+ * Whether this stream has stored context images or uploaded files on disk.
+ */
+hasStoredFiles: boolean, 
+/**
  * What the person has done about comments on the linked issues.
  */
 commentStates: Array<CommentState>, 

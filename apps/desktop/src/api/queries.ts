@@ -69,7 +69,7 @@ import {
   mergeWovenRepositories,
   remoteDeviceIdOf,
 } from "../lib/devices";
-import type { MachineRepositories } from "../lib/newStreamTarget";
+import { canChangeMachine, type MachineRepositories } from "../lib/newStreamTarget";
 import { markNew, takeNew } from "../lib/newStream";
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
@@ -2106,7 +2106,9 @@ export interface MoveStreamToMachineRequest {
 
 /**
  * Moves a fresh, pre-work stream to another connected computer by creating the
- * replacement stream on the target host and discarding the old one.
+ * replacement stream on the target host and removing the old one. Uses
+ * revision-checked `edit_context` when clearing source context so concurrent
+ * edits are never overwritten, and rolls back partial progress on failure.
  */
 export function useMoveStreamToMachine() {
   const client = useQueryClient();
@@ -2123,13 +2125,107 @@ export function useMoveStreamToMachine() {
         done: `Moved to ${targetMachineName}`,
         streamId: detail.summary.stream.id,
       });
+      const readSource = () =>
+        sourceDeviceId === undefined
+          ? backend.streamDetail(detail.summary.stream.id)
+          : backend.streamDetail(detail.summary.stream.id, sourceDeviceId);
+      let createdId: StreamId | null = null;
+      let targetHasIntent = false;
+      let targetHasNote = false;
+      let targetHasPin = false;
+      let sourceIntent = "";
+      let sourceNoteText: string | null = null;
+      let clearedIntent = false;
+      let clearedRevision = 0;
+      let clearedNote = false;
+      let clearedPin = false;
+
+      const discardReplacement = async () => {
+        if (createdId === null) return;
+        const replacementId = createdId;
+        try {
+          if (targetHasIntent) {
+            await executeQuietAction(
+              client,
+              { type: "edit_stream", streamId: replacementId, title: null, intent: "" },
+              targetDeviceId,
+            );
+          }
+          if (targetHasNote) {
+            await executeQuietAction(
+              client,
+              { type: "set_note", streamId: replacementId, text: "" },
+              targetDeviceId,
+            );
+          }
+          if (targetHasPin) {
+            await executeQuietAction(
+              client,
+              { type: "set_stream_pinned", streamId: replacementId, pinned: false },
+              targetDeviceId,
+            );
+          }
+          await executeQuietAction(
+            client,
+            { type: "discard_stream", streamId: replacementId },
+            targetDeviceId,
+          );
+        } catch {
+          // Best-effort cleanup; surface the original move error.
+        }
+      };
+
+      const restoreSource = async (): Promise<boolean> => {
+        if (!clearedIntent && !clearedNote && !clearedPin) return true;
+        try {
+          if (clearedIntent) {
+            try {
+              await executeQuietAction(
+                client,
+                {
+                  type: "edit_context",
+                  streamId: detail.summary.stream.id,
+                  baseRevision: clearedRevision,
+                  markdown: sourceIntent,
+                  reason: "Restored after failed computer switch",
+                },
+                sourceDeviceId,
+              );
+            } catch (restoreError: unknown) {
+              // If a concurrent edit already superseded the cleared revision, keep that newer edit.
+              if (apiErrorOf(restoreError).kind !== "conflict") throw restoreError;
+            }
+          }
+          if (clearedNote && sourceNoteText !== null) {
+            await executeQuietAction(
+              client,
+              { type: "set_note", streamId: detail.summary.stream.id, text: sourceNoteText },
+              sourceDeviceId,
+            );
+          }
+          if (clearedPin) {
+            await executeQuietAction(
+              client,
+              { type: "set_stream_pinned", streamId: detail.summary.stream.id, pinned: true },
+              sourceDeviceId,
+            );
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       try {
         if (beforeMove !== undefined) await beforeMove();
-        const fresh =
-          sourceDeviceId === undefined
-            ? await backend.streamDetail(detail.summary.stream.id)
-            : await backend.streamDetail(detail.summary.stream.id, sourceDeviceId);
+        const fresh = await readSource();
+        if (!canChangeMachine(fresh)) {
+          throw new Error("This stream can no longer switch computers.");
+        }
         const { stream } = fresh.summary;
+        sourceIntent = stream.intent;
+        sourceNoteText = stream.note?.text ?? null;
+        clearedRevision = fresh.context.revision;
         const title =
           targetRepositoryId === null && stream.title.trim() === ""
             ? "Untitled stream"
@@ -2152,6 +2248,8 @@ export function useMoveStreamToMachine() {
           throw new Error("Could not create stream on the target computer.");
         }
         const newId = created.stream.id;
+        createdId = newId;
+        targetHasIntent = stream.intent.trim() !== "";
         if (stream.workType !== null) {
           await executeQuietAction(
             client,
@@ -2165,6 +2263,7 @@ export function useMoveStreamToMachine() {
             { type: "set_note", streamId: newId, text: stream.note.text },
             targetDeviceId,
           );
+          targetHasNote = true;
         }
         if (stream.pinnedAt !== null) {
           await executeQuietAction(
@@ -2172,16 +2271,26 @@ export function useMoveStreamToMachine() {
             { type: "set_stream_pinned", streamId: newId, pinned: true },
             targetDeviceId,
           );
+          targetHasPin = true;
         }
-        // Carry untouched-stream auto-discard over to the replacement before removing the old one.
-        if (takeNew(stream.id)) markNew(newId);
         // `discard_stream` rejects while intent, note, or pin is set; clear the copied fields first.
+        // Use revision-checked `edit_context` so concurrent edits made during target creation are never erased.
         if (stream.intent.trim() !== "") {
-          await executeQuietAction(
+          const cleared = await executeQuietAction(
             client,
-            { type: "edit_stream", streamId: stream.id, title: null, intent: "" },
+            {
+              type: "edit_context",
+              streamId: stream.id,
+              baseRevision: fresh.context.revision,
+              markdown: "",
+              reason: "Moved to another computer",
+            },
             sourceDeviceId,
           );
+          clearedIntent = true;
+          if (cleared.type === "context_changed") {
+            clearedRevision = cleared.revision;
+          }
         }
         if (stream.note !== null) {
           await executeQuietAction(
@@ -2189,6 +2298,7 @@ export function useMoveStreamToMachine() {
             { type: "set_note", streamId: stream.id, text: "" },
             sourceDeviceId,
           );
+          clearedNote = true;
         }
         if (stream.pinnedAt !== null) {
           await executeQuietAction(
@@ -2196,6 +2306,7 @@ export function useMoveStreamToMachine() {
             { type: "set_stream_pinned", streamId: stream.id, pinned: false },
             sourceDeviceId,
           );
+          clearedPin = true;
         }
         try {
           await executeQuietAction(
@@ -2204,18 +2315,34 @@ export function useMoveStreamToMachine() {
             sourceDeviceId,
           );
         } catch (error: unknown) {
-          // If hidden backend records (e.g. workflow_conditions or a workflow targeting the stream)
-          // still prevent discard, archive the old stream instead of leaving a duplicate active one.
           if (apiErrorOf(error).kind !== "invalid") throw error;
+          // Confirm no concurrent edit landed on the source before falling back to archive.
+          const after = await readSource();
+          const editedConcurrently =
+            after.context.revision !== clearedRevision ||
+            after.summary.stream.intent.trim() !== "" ||
+            after.summary.stream.note !== null ||
+            after.summary.stream.pinnedAt !== null;
+          if (editedConcurrently) {
+            throw new Error("This stream changed while moving. Try again.", { cause: error });
+          }
+          // Hidden backend records (e.g. workflow_conditions or a workflow targeting the stream)
+          // prevent discard; archive the old stream instead of leaving a duplicate active one.
           await executeQuietAction(
             client,
             { type: "set_attention", streamId: stream.id, change: { state: "done" } },
             sourceDeviceId,
           );
         }
+        // Carry untouched-stream auto-discard over to the replacement once the source is removed.
+        if (takeNew(stream.id)) markNew(newId);
         actionFeedback.finish(feedback, null);
         return newId;
       } catch (error: unknown) {
+        // Restore source first; only remove the replacement once source is confirmed intact
+        // so we never discard the only complete copy if source became unreachable mid-cleanup.
+        const sourceIntact = await restoreSource();
+        if (sourceIntact) await discardReplacement();
         actionFeedback.finish(feedback, error);
         throw error;
       }

@@ -172,7 +172,7 @@ export function defaultRepositoryForMachine(
  * Whether a stream can still switch computers before work starts: top-level,
  * still in planning, with no worktree, pull request, sessions, terminals,
  * sub-streams, linked issues, context comments/proposals, workflow run, or
- * uploaded context images.
+ * stored context images / uploaded files.
  */
 export function canChangeMachine(detail: StreamDetail): boolean {
   return (
@@ -188,8 +188,6 @@ export function canChangeMachine(detail: StreamDetail): boolean {
     detail.contextThreads.length === 0 &&
     detail.context.proposals.length === 0 &&
     detail.attachedWorkflow.run === null &&
-    !detail.actions.some(
-      (action) => action.kind === "add_context_image" || action.kind === "upload_context_image",
-    )
+    !detail.hasStoredFiles
   );
 }

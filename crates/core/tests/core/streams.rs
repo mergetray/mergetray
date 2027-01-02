@@ -1158,3 +1158,53 @@ fn local_upload_readers_validate_paths_symlinks_types_and_limits() {
         mergetray_core::context_images::read_local_file_upload(huge.to_str().unwrap()).is_err()
     );
 }
+
+#[test]
+fn stream_detail_reports_stored_context_images_and_uploaded_files_beyond_action_limit() {
+    use base64::Engine as _;
+
+    let h = harness();
+    let image_stream = h.create("Image stream", None, None);
+    let file_stream = h.create("File stream", None, None);
+
+    assert!(!h.core.stream_detail(image_stream).unwrap().has_stored_files);
+    assert!(!h.core.stream_detail(file_stream).unwrap().has_stored_files);
+
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"fake-png");
+    let _outcome = h
+        .dispatch(Action::UploadContextImage {
+            stream_id: image_stream,
+            file_name: "shot.png".to_owned(),
+            data_base64: png_b64,
+        })
+        .unwrap();
+
+    // Record more than ACTIVITY_LIMIT (200) later actions so the upload drops out of detail.actions.
+    for index in 0..205 {
+        let _outcome = h
+            .dispatch(Action::EditStream {
+                stream_id: image_stream,
+                title: Some(format!("Image stream {index}")),
+                intent: None,
+            })
+            .unwrap();
+    }
+    let image_detail = h.core.stream_detail(image_stream).unwrap();
+    assert!(
+        !image_detail
+            .actions
+            .iter()
+            .any(|action| action.kind == "upload_context_image")
+    );
+    assert!(image_detail.has_stored_files);
+
+    let txt_b64 = base64::engine::general_purpose::STANDARD.encode(b"notes");
+    let _outcome = h
+        .dispatch(Action::UploadStreamFile {
+            stream_id: file_stream,
+            file_name: "notes.txt".to_owned(),
+            data_base64: txt_b64,
+        })
+        .unwrap();
+    assert!(h.core.stream_detail(file_stream).unwrap().has_stored_files);
+}

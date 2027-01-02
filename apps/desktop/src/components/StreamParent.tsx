@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+
 import { apiErrorOf } from "../api";
 import {
   useConnectedMachineRepositories,
@@ -35,10 +37,12 @@ export function StreamParent({
   detail,
   onSelectStream,
   beforeMoveMachine,
+  onMovingChange,
 }: {
   detail: StreamDetail;
   onSelectStream: (id: StreamId) => void;
   beforeMoveMachine?: () => Promise<void>;
+  onMovingChange?: (moving: boolean) => void;
 }) {
   const { stream } = detail.summary;
   const deviceId = useStreamDeviceContext();
@@ -52,6 +56,12 @@ export function StreamParent({
     detail.repository === null ? "No repository" : repositoryLabel(detail.repository.repository);
   const dispatch = useDispatch();
   const moveMachine = useMoveStreamToMachine();
+  useEffect(() => {
+    onMovingChange?.(moveMachine.isPending);
+    return () => {
+      onMovingChange?.(false);
+    };
+  }, [moveMachine.isPending, onMovingChange]);
   const machines = connectedMachines.data ?? [];
   const offlineHost = offlineDeviceName(detail.summary, localDeviceId, remoteConnections);
   const canSwitchMachine = canChangeMachine(detail) && offlineHost === null && machines.length > 1;

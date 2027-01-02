@@ -8,6 +8,8 @@ import {
   QueryObserver,
 } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
+import type { Action } from "../bindings/Action";
+import type { DeviceId } from "../bindings/DeviceId";
 import type { ModelOption } from "../bindings/ModelOption";
 import type { PullRequest } from "../bindings/PullRequest";
 import type { RemoteHostConnectionStatus } from "../bindings/RemoteHostConnectionStatus";
@@ -1892,9 +1894,13 @@ it("moves a fresh stream to another computer, preserving fields and new-stream s
     contextThreads: [],
     environment: null,
     pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
   };
   streamDetail.mockResolvedValueOnce(sourceDetail);
   let sourceIntent = sourceDetail.summary.stream.intent;
+  let sourceRevision = sourceDetail.context.revision;
   let sourceNote: { text: string; writtenAt: number } | null = sourceDetail.summary.stream.note;
   let sourcePinnedAt: number | null = sourceDetail.summary.stream.pinnedAt;
   dispatch.mockImplementation((action, deviceId) => {
@@ -1913,8 +1919,25 @@ it("moves a fresh stream to another computer, preserving fields and new-stream s
       });
     }
     if (deviceId === undefined) {
-      if (action.type === "edit_stream" && action.intent !== null) {
-        sourceIntent = action.intent.trim();
+      if (action.type === "edit_context") {
+        if (action.baseRevision !== sourceRevision) {
+          return Promise.reject(
+            new BackendError({
+              kind: "conflict",
+              message: "The context changed.",
+              detail: null,
+              existingStreamId: null,
+              existingRepositoryId: null,
+            }),
+          );
+        }
+        sourceIntent = action.markdown.trim();
+        sourceRevision += 1;
+        return Promise.resolve({
+          type: "context_changed",
+          stream: { ...sourceDetail.summary.stream, intent: sourceIntent },
+          revision: sourceRevision,
+        });
       }
       if (action.type === "set_note") {
         sourceNote =
@@ -2002,10 +2025,11 @@ it("moves a fresh stream to another computer, preserving fields and new-stream s
     "dev-studio",
   );
   expect(dispatch).toHaveBeenNthCalledWith(5, {
-    type: "edit_stream",
+    type: "edit_context",
     streamId: "s-local-draft",
-    title: null,
-    intent: "",
+    baseRevision: sourceDetail.context.revision,
+    markdown: "",
+    reason: "Moved to another computer",
   });
   expect(dispatch).toHaveBeenNthCalledWith(6, {
     type: "set_note",
@@ -2044,8 +2068,18 @@ it("archives the source stream if discard_stream still rejects due to remaining 
         parentId: null,
       },
     },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
   };
-  streamDetail.mockResolvedValueOnce(sourceDetail);
+  streamDetail.mockResolvedValue(sourceDetail);
   dispatch.mockImplementation((action) => {
     if (action.type === "create_stream") {
       return Promise.resolve({
@@ -2125,6 +2159,16 @@ it("keeps the source stream intact if creating on the target computer fails", as
         parentId: null,
       },
     },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
   };
   streamDetail.mockResolvedValueOnce(sourceDetail);
   dispatch.mockRejectedValueOnce(new Error("Mac Studio is offline"));
@@ -2149,5 +2193,399 @@ it("keeps the source stream intact if creating on the target computer fails", as
   ).rejects.toThrow("Mac Studio is offline");
 
   expect(dispatch).toHaveBeenCalledTimes(1);
+  client.clear();
+});
+
+it("aborts and rolls back the replacement if the source context changed during the move", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-concurrent-edit",
+        title: "Edited mid-move",
+        intent: "Original intent A",
+        workType: null,
+        note: null,
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+    context: { revision: 2, proposals: [] },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+
+  const calls: { action: Action; deviceId: DeviceId | undefined }[] = [];
+  dispatch.mockImplementation((action, deviceId) => {
+    calls.push({ action, deviceId });
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...sourceDetail.summary.stream,
+          id: "s-target-rollback",
+          intent: action.intent,
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    if (deviceId === undefined && action.type === "edit_context") {
+      // Simulate concurrent edit B bumping revision from 2 to 3.
+      return Promise.reject(
+        new BackendError({
+          kind: "conflict",
+          message: "Context changed while editing.",
+          detail: null,
+          existingStreamId: null,
+          existingRepositoryId: null,
+        }),
+      );
+    }
+    if (action.type === "discard_stream") {
+      return Promise.resolve({ type: "stream_discarded", streamId: action.streamId });
+    }
+    return Promise.resolve({ type: "stream_edited", stream: sourceDetail.summary.stream });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  await expect(
+    act(async () => {
+      await move?.({
+        detail: sourceDetail,
+        sourceDeviceId: undefined,
+        targetDeviceId: "dev-studio",
+        targetRepositoryId: null,
+        targetMachineName: "Mac Studio",
+      });
+    }),
+  ).rejects.toThrow("Context changed while editing.");
+
+  // Source was never discarded or archived, and replacement was cleared and discarded on target.
+  expect(
+    calls.some(
+      (c) =>
+        c.deviceId === undefined &&
+        (c.action.type === "discard_stream" || c.action.type === "set_attention"),
+    ),
+  ).toBe(false);
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "edit_stream", streamId: "s-target-rollback", title: null, intent: "" },
+  });
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "discard_stream", streamId: "s-target-rollback" },
+  });
+  client.clear();
+});
+
+it("cleans up a partially copied replacement if copying note to target fails", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-partial-target",
+        title: "Partial target",
+        intent: "Keep intact",
+        workType: null,
+        note: { text: "Copy me", writtenAt: 10 },
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+    context: { revision: 1, proposals: [] },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+
+  const calls: { action: Action; deviceId: DeviceId | undefined }[] = [];
+  dispatch.mockImplementation((action, deviceId) => {
+    calls.push({ action, deviceId });
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...sourceDetail.summary.stream,
+          id: "s-half-target",
+          intent: action.intent,
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    if (deviceId === "dev-studio" && action.type === "set_note" && action.text !== "") {
+      return Promise.reject(new Error("target note failed"));
+    }
+    if (action.type === "discard_stream") {
+      return Promise.resolve({ type: "stream_discarded", streamId: action.streamId });
+    }
+    return Promise.resolve({ type: "stream_edited", stream: sourceDetail.summary.stream });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  await expect(
+    act(async () => {
+      await move?.({
+        detail: sourceDetail,
+        sourceDeviceId: undefined,
+        targetDeviceId: "dev-studio",
+        targetRepositoryId: null,
+        targetMachineName: "Mac Studio",
+      });
+    }),
+  ).rejects.toThrow("target note failed");
+
+  expect(calls.some((c) => c.deviceId === undefined)).toBe(false);
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "edit_stream", streamId: "s-half-target", title: null, intent: "" },
+  });
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "discard_stream", streamId: "s-half-target" },
+  });
+  client.clear();
+});
+
+it("restores source intent and removes the replacement if source cleanup fails midway", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-partial-source",
+        title: "Partial source cleanup",
+        intent: "Original context",
+        workType: null,
+        note: { text: "Important note", writtenAt: 10 },
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+    context: { revision: 3, proposals: [] },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+
+  const calls: { action: Action; deviceId: DeviceId | undefined }[] = [];
+  dispatch.mockImplementation((action, deviceId) => {
+    calls.push({ action, deviceId });
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...sourceDetail.summary.stream,
+          id: "s-target-cleanup",
+          intent: action.intent,
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    if (deviceId === undefined && action.type === "edit_context") {
+      return Promise.resolve({
+        type: "context_changed",
+        stream: { ...sourceDetail.summary.stream, intent: action.markdown },
+        revision: action.baseRevision + 1,
+      });
+    }
+    if (deviceId === undefined && action.type === "set_note" && action.text === "") {
+      return Promise.reject(new Error("source note clear failed"));
+    }
+    if (action.type === "discard_stream") {
+      return Promise.resolve({ type: "stream_discarded", streamId: action.streamId });
+    }
+    return Promise.resolve({
+      type: "stream_edited",
+      stream: {
+        ...sourceDetail.summary.stream,
+        id: "streamId" in action ? action.streamId : sourceDetail.summary.stream.id,
+      },
+    });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  await expect(
+    act(async () => {
+      await move?.({
+        detail: sourceDetail,
+        sourceDeviceId: undefined,
+        targetDeviceId: "dev-studio",
+        targetRepositoryId: null,
+        targetMachineName: "Mac Studio",
+      });
+    }),
+  ).rejects.toThrow("source note clear failed");
+
+  // Source intent was restored at the cleared revision (4), and target replacement was discarded.
+  expect(calls).toContainEqual({
+    deviceId: undefined,
+    action: {
+      type: "edit_context",
+      streamId: "s-partial-source",
+      baseRevision: 4,
+      markdown: "Original context",
+      reason: "Restored after failed computer switch",
+    },
+  });
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "discard_stream", streamId: "s-target-cleanup" },
+  });
+  client.clear();
+});
+
+it("refuses to archive an empty source when a concurrent edit arrives before discard", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const emptySource = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-empty-race",
+        title: "Empty at snapshot",
+        intent: "",
+        workType: null,
+        note: null,
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+    context: { revision: 0, proposals: [] },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+    streamWorkflow: { ...baseDetail.streamWorkflow, instance: null },
+    attachedWorkflow: { ...baseDetail.attachedWorkflow, run: null },
+    hasStoredFiles: false,
+  };
+  const editedSource = {
+    ...emptySource,
+    summary: {
+      ...emptySource.summary,
+      stream: { ...emptySource.summary.stream, intent: "Typed B during move" },
+    },
+    context: { revision: 1, proposals: [] },
+  };
+  streamDetail.mockResolvedValueOnce(emptySource).mockResolvedValueOnce(editedSource);
+
+  const calls: { action: Action; deviceId: DeviceId | undefined }[] = [];
+  dispatch.mockImplementation((action, deviceId) => {
+    calls.push({ action, deviceId });
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: { ...emptySource.summary.stream, id: "s-race-target", deviceId: "dev-studio" },
+      });
+    }
+    if (deviceId === undefined && action.type === "discard_stream") {
+      return Promise.reject(
+        new BackendError({
+          kind: "invalid",
+          message: "This stream has work in it. Archive it instead.",
+          detail: null,
+          existingStreamId: null,
+          existingRepositoryId: null,
+        }),
+      );
+    }
+    if (action.type === "discard_stream") {
+      return Promise.resolve({ type: "stream_discarded", streamId: action.streamId });
+    }
+    return Promise.resolve({ type: "stream_edited", stream: emptySource.summary.stream });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  await expect(
+    act(async () => {
+      await move?.({
+        detail: emptySource,
+        sourceDeviceId: undefined,
+        targetDeviceId: "dev-studio",
+        targetRepositoryId: null,
+        targetMachineName: "Mac Studio",
+      });
+    }),
+  ).rejects.toThrow("changed while moving");
+
+  expect(calls.some((c) => c.action.type === "set_attention")).toBe(false);
+  expect(calls).toContainEqual({
+    deviceId: "dev-studio",
+    action: { type: "discard_stream", streamId: "s-race-target" },
+  });
   client.clear();
 });

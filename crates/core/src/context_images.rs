@@ -940,6 +940,13 @@ impl Core {
         )
     }
 
+    /// Whether the stream has any stored context images or uploaded stream files on disk.
+    /// Fails closed on unexpected I/O errors so callers don't treat unreadable storage as empty.
+    pub(crate) fn stream_has_stored_files(&self, stream_id: StreamId) -> bool {
+        dir_has_entries(&self.context_images_dir(stream_id))
+            || dir_has_entries(&self.stream_files_dir(stream_id))
+    }
+
     /// Remove a stream's uploaded stream-files folder without following symlinks,
     /// returning an error if the entry exists and cannot be removed.
     pub(crate) fn try_remove_stream_files_dir(&self, stream_id: StreamId) -> Result<(), CoreError> {
@@ -966,6 +973,14 @@ impl Core {
             &self.stream_files_dir(stream_id),
             "stream-files",
         );
+    }
+}
+
+fn dir_has_entries(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 

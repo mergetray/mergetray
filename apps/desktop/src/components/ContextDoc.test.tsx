@@ -568,3 +568,102 @@ it("puts the title back on Escape, even once clearing it has saved", async () =>
     doc.close();
   }
 });
+
+it("refuses to move the stream to another computer when a context edit failed to save", async () => {
+  Reflect.deleteProperty(view, "IntersectionObserver");
+  for (const method of ["showPopover", "hidePopover"]) {
+    Object.defineProperty(HTMLElement.prototype, method, {
+      configurable: true,
+      value: () => undefined,
+    });
+  }
+  const base = await baseDetail();
+  const movable: StreamDetail = {
+    ...withDoc(base, { intent: "", revision: 0, proposals: [] }),
+    summary: {
+      ...base.summary,
+      stream: {
+        ...base.summary.stream,
+        id: "stream-unsaved-move",
+        parentId: null,
+        intent: "",
+      },
+    },
+    streamWorkflow: { ...base.streamWorkflow, instance: null },
+    attachedWorkflow: { ...base.attachedWorkflow, run: null },
+    environment: null,
+    pullRequest: null,
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    hasStoredFiles: false,
+  };
+  vi.spyOn(backend, "remoteConnections").mockResolvedValue([
+    {
+      deviceId: "dev-studio",
+      name: "Mac Studio",
+      address: "100.64.0.2:47323",
+      tailscaleNodeId: null,
+      state: { state: "connected", address: "100.64.0.2:47323" },
+      hasCachedStreams: false,
+      lastConnectedAt: 0,
+    },
+  ]);
+  vi.spyOn(backend, "listRepositories").mockResolvedValue([]);
+  const doc = mount(movable);
+  dispatch.mockImplementation((action) => {
+    if (action.type === "edit_context") return Promise.reject(new Error("disk full"));
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: { ...movable.summary.stream, id: "should-not-exist" },
+      });
+    }
+    return Promise.resolve({ type: "stream_edited", stream: movable.summary.stream });
+  });
+  try {
+    scroll(() => true);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Paste into the block editor and blur to flush a save that fails.
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "Unsaved important notes");
+    await act(async () => {
+      const ed = doc.editor();
+      ed.focus();
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "a", metaKey: true }));
+      ed.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData }));
+      ed.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      ed.blur();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(dispatch.mock.calls.map(([a]) => a.type)).toContain("edit_context");
+
+    const trigger = doc.host.querySelector<HTMLButtonElement>(
+      'button[aria-haspopup="menu"][title="Change computer"]',
+    );
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger?.click();
+      await Promise.resolve();
+    });
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(options.map((el) => el.textContent)).toEqual(["This Mac", "Mac Studio"]);
+    const studioOption = options.find((item) => item.textContent === "Mac Studio");
+    expect(studioOption).toBeDefined();
+    await act(async () => {
+      studioOption?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // The failed context save was retried and blocked the move without creating a replacement stream.
+    expect(dispatch.mock.calls.some(([action]) => action.type === "edit_context")).toBe(true);
+    expect(dispatch.mock.calls.some(([action]) => action.type === "create_stream")).toBe(false);
+    expect(doc.host.textContent).toContain("disk full");
+  } finally {
+    doc.close();
+  }
+});

@@ -245,29 +245,13 @@ describe("newStreamTarget", () => {
       }),
     ).toBe(false);
 
-    // Context image uploads stay on the machine that stored the file.
+    // Stored context images or uploaded stream files stay on the machine that stored them,
+    // even when older upload actions have aged out of detail.actions.
     expect(
       canChangeMachine({
         ...fresh,
-        actions: [
-          {
-            id: "act-1",
-            actor: "human",
-            actorSessionId: null,
-            actorTriggerId: null,
-            actorSourceId: null,
-            actorDeviceId: null,
-            kind: "upload_context_image",
-            arguments: null,
-            status: "succeeded",
-            outcome: null,
-            error: null,
-            streamId: fresh.summary.stream.id,
-            repositoryId: null,
-            startedAt: 1,
-            finishedAt: 2,
-          },
-        ],
+        actions: [],
+        hasStoredFiles: true,
       }),
     ).toBe(false);
 
