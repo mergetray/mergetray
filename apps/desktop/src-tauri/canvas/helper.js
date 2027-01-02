@@ -424,17 +424,22 @@
   // On a sketch's board: layers are the elements MergeTray drew (data-mt-node),
   // whatever holds them; an instance's insides are its component's.
   const shut = new WeakSet();
-  const BOARD_KINDS = { frame: "frame", rect: "shape", ellipse: "shape", text: "text", instance: "component" };
-  const BOARD_LABELS = { frame: "Frame", rect: "Rectangle", ellipse: "Ellipse", text: "Text" };
+  const BOARD_KINDS = { frame: "frame", rect: "shape", ellipse: "shape", line: "shape", polygon: "shape", star: "shape", text: "text", instance: "component" };
+  const BOARD_LABELS = { frame: "Frame", rect: "Rectangle", ellipse: "Ellipse", line: "Line", polygon: "Polygon", star: "Star", text: "Text" };
+  // What's inside these is theirs: a component's markup, or the SVG that draws a shape.
+  const WHOLE = new Set(["instance", "line", "polygon", "star"]);
   const autoLayout = (element) => {
     const style = getComputedStyle(element);
     if (!/flex$/.test(style.display)) return null;
     return style.flexDirection.startsWith("column") ? "column" : "row";
   };
   const layersIn = (element) => {
-    if (element.dataset?.mtKind === "instance") return [];
+    if (WHOLE.has(element.dataset?.mtKind)) return [];
     return [...element.children].flatMap((child) => (child.dataset?.mtNode ? [child] : layersIn(child)));
   };
+  // A board's layers as a design tool lists them: the one in front (last in
+  // the page, painted on top) first, in every frame too.
+  const frontFirst = (element) => layersIn(element).reverse();
   const ids = new WeakMap();
   const elements = new Map(); // by id, for the rows last sent
   let lastId = 0;
@@ -509,7 +514,7 @@
         const id = idOf(element);
         elements.set(id, element);
         if (element.shadowRoot) watchTree(element.shadowRoot);
-        const children = boarding ? layersIn(element) : inside(element);
+        const children = boarding ? frontFirst(element) : inside(element);
         // A sketch's layers start open; Layers closes them.
         const open = children.length > 0 && (boarding ? !shut.has(element) : opened.has(element));
         const name = boarding ? (element.dataset.mtName ?? element.localName) : element.localName;
@@ -531,7 +536,7 @@
       // does: the rest is only what holds it.
       const top = document.querySelector("[data-mergetray-layers]") ?? document.body;
       // A board's rows are its drafts' layers, without the board that holds them.
-      if (boarding) for (const each of layersIn(top)) add(each, 0, 0);
+      if (boarding) for (const each of frontFirst(top)) add(each, 0, 0);
       else add(top, 0, 0);
     }
     const now = JSON.stringify(rows);
@@ -964,7 +969,9 @@
   let step = null;
   /** Changes a value where `at` says, or where it goes now. */
   const change = (element, name, value, typed = false, at = undefined) => {
-    const home = at === undefined ? ruled(element, name) : at;
+    // On a board each layer's change is its own (its classes are written), never a rule shared
+    // with other layers: kept per rule, the next layer's "before" would be this one's "after".
+    const home = boarding ? null : at === undefined ? ruled(element, name) : at;
     const names = step?.get(element) ?? new Map();
     step?.set(element, names);
     if (!names.has(name)) names.set(name, { before: askedAt(element, name, home), home });
@@ -1179,6 +1186,9 @@
   const layerOf = (node) => document.querySelector(`[data-mt-node="${CSS.escape(node)}"]`);
   const alsoElements = () => alsoSelected.map(layerOf).filter(Boolean);
   let inBoardSelect = false; // a selection the canvas made, with its others
+  // A layer to select once the board renders it: one the canvas asked for, or the selected one
+  // while a move renders it again (follow).
+  let waitingSelect = null;
   function tellProperties() {
     readAt = performance.now();
     let properties = marks.selected ? describe(marks.selected) : null;
@@ -1243,11 +1253,18 @@
   const follow = () => {
     // A draft's element can be made again when it renders: it's the same layer.
     if (boarding && marks.selected && !marks.selected.isConnected && marks.selected.dataset.mtNode) {
-      const again = document.querySelector(`[data-mt-node="${CSS.escape(marks.selected.dataset.mtNode)}"]`);
+      const node = marks.selected.dataset.mtNode;
+      const again = document.querySelector(`[data-mt-node="${CSS.escape(node)}"]`);
       if (again) {
         marks.selected = again;
         tellTree();
         tellProperties();
+      } else {
+        // Moved to another draft, its old element gone before its new one renders: it's still
+        // the one selected, with the others. Selected again when it comes (report), not let go.
+        waitingSelect = { node, nodes: [node, ...alsoSelected] };
+        marks.selected = null;
+        said.selected = "null";
       }
     }
     for (const mark of ["over", "selected"]) {
@@ -1335,6 +1352,10 @@
     } else if (data.type === "want") {
       wanted = { props: data.props, every: data.every };
       tellProperties();
+    } else if (data.type === "tree") {
+      // Asked again (a board the canvas has just started showing): said even if it's the same.
+      saidTree = "";
+      tellTree();
     } else if (data.type === "style" && meant(data.id)) {
       lookAgain();
       inOneStep(data.edit, () => {
@@ -1442,7 +1463,10 @@
   here();
   if (boarding) {
     board();
-    tellTree();
+    // A board's Layers is its whole tree, with nothing selected: once there's a body to read
+    // (this runs before there is one), and again as the board renders (report).
+    if (document.body) tellTree();
+    else document.addEventListener("DOMContentLoaded", () => tellTree(), { once: true });
   }
   // A sketch's board, in the canvas's board frame: it says where each drawn
   // layer is, and shows a gesture's preview (a layer moved, resized or hidden
@@ -1462,6 +1486,8 @@
 
     const MARGIN = 400;
     const previews = new Map(); // element: its preview's translate
+    const previewStyles = new Map(); // element: the styles a preview put on it (board-preview `style`)
+    let held = null; // the layer whose text the canvas is editing over it (board-hold)
     let settling = 0; // until the dev server's render of the last write lands
     // Motion for a gesture's preview: out-eased for what slides, a touch of
     // overshoot for a lift settling. None for anyone who asks for less.
@@ -1475,6 +1501,8 @@
       // had it, and an eased change back would show the old place for a moment.
       element.style.setProperty("transition", "none");
       for (const name of PREVIEWED) element.style.removeProperty(name);
+      for (const name of previewStyles.get(element) ?? []) element.style.removeProperty(name);
+      previewStyles.delete(element);
       if (!element.getAttribute("style")) element.removeAttribute("style");
       previews.delete(element);
     };
@@ -1487,6 +1515,12 @@
       for (const element of [...previews.keys()]) clear(element);
       clearTimeout(settling);
       settling = 0;
+      // A text being typed in the canvas's editor stays hidden under it.
+      const typed = held ? find(held) : null;
+      if (typed) {
+        typed.style.setProperty("visibility", "hidden");
+        previews.set(typed, [0, 0]);
+      }
       // What the inspector put on the page is in the draft's classes now.
       if (!changed.size) return;
       for (const [element, before] of changed)
@@ -1519,6 +1553,66 @@
       );
     };
 
+    /*
+     * The fonts the board's texts use, for the canvas's text editor. It's drawn in the canvas's
+     * own document, which doesn't have the app's fonts (next/font's, say), so it would type in
+     * a default sans serif. The files are this page's to fetch; the canvas adds them as FontFaces.
+     */
+    const fontsShared = new Set();
+    const familyNames = (list) =>
+      list
+        .split(",")
+        .map((name) => name.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean);
+    const fontFaceRules = () => {
+      const rules = [];
+      const walk = (list) => {
+        for (const rule of list) {
+          if (rule.type === CSSRule.FONT_FACE_RULE) rules.push(rule);
+          else if (rule.cssRules) walk(rule.cssRules);
+        }
+      };
+      for (const sheet of document.styleSheets) {
+        try {
+          walk(sheet.cssRules);
+        } catch {
+          // Another origin's sheet: its rules can't be read.
+        }
+      }
+      return rules;
+    };
+    async function shareFonts(families) {
+      const faces = [];
+      for (const rule of fontFaceRules()) {
+        const read = (name) => rule.style.getPropertyValue(name).trim();
+        const family = familyNames(read("font-family"))[0];
+        if (!family || !families.has(family)) continue;
+        const src = read("src");
+        const descriptors = Object.fromEntries(
+          [["weight", "font-weight"], ["style", "font-style"], ["stretch", "font-stretch"], ["unicodeRange", "unicode-range"]]
+            .map(([key, name]) => [key, read(name)])
+            .filter(([, value]) => value),
+        );
+        const key = JSON.stringify([family, src, descriptors]);
+        if (fontsShared.has(key)) continue;
+        fontsShared.add(key);
+        const url = src.match(/url\(\s*(["']?)([^"')]+)\1\s*\)/)?.[2];
+        // local() only: the canvas's system has the same fonts.
+        if (!url) {
+          faces.push({ family, source: src, descriptors });
+          continue;
+        }
+        try {
+          const answer = await fetch(new URL(url, rule.parentStyleSheet?.href ?? location.href));
+          if (!answer.ok) throw new Error(String(answer.status));
+          faces.push({ family, data: await answer.arrayBuffer(), descriptors });
+        } catch {
+          fontsShared.delete(key);
+        }
+      }
+      if (faces.length) tell({ type: "board-fonts", faces });
+    }
+
     let reporting = 0;
     const report = () => {
       reporting = 0;
@@ -1527,6 +1621,7 @@
       const [ox, oy] = (root.dataset.mtOrigin ?? "0,0").split(",").map(Number);
       const base = root.getBoundingClientRect();
       const nodes = {};
+      const families = new Set();
       let right = 0;
       let bottom = 0;
       for (const element of root.querySelectorAll("[data-mt-node]")) {
@@ -1546,10 +1641,14 @@
           node.gap = Number.parseFloat(column ? style.rowGap : style.columnGap) || 0;
         }
         if (element.dataset.mtKind === "text") {
+          for (const name of familyNames(style.fontFamily)) families.add(name);
           node.font = {
             size: style.fontSize,
             weight: style.fontWeight,
+            style: style.fontStyle,
             family: style.fontFamily,
+            transform: style.textTransform,
+            decoration: style.textDecorationLine,
             lineHeight: style.lineHeight,
             letterSpacing: style.letterSpacing,
             color: style.color,
@@ -1560,6 +1659,8 @@
         nodes[element.dataset.mtNode] = node;
       }
       settleStandIns();
+      tellTreeSoon();
+      if (families.size) shareFonts(families);
       if (waitingSelect && find(waitingSelect.node)) boardSelect(waitingSelect);
       tell({
         type: "board",
@@ -1603,7 +1704,7 @@
     window.addEventListener("message", ({ isTrusted, source, origin, data }) => {
       if (!isTrusted || source !== parent || origin !== canvas || data?.canvas !== true) return;
       if (data.type === "board-preview") {
-        for (const { id, translate, width, height, hidden, ease, lift } of data.layers ?? []) {
+        for (const { id, translate, width, height, hidden, ease, lift, raise, style } of data.layers ?? []) {
           const element = find(id);
           if (!element) continue;
           if (settling) clearAll();
@@ -1614,12 +1715,17 @@
           element.style.setProperty("transition", [glide, lifting].filter(Boolean).join(", ") || "none");
           element.style.setProperty("will-change", "translate, scale");
           element.style.setProperty("translate", translate ? `${translate[0]}px ${translate[1]}px` : "0 0");
+          // Over every other layer only when the canvas says so (passing over others, into a
+          // frame): a layer moved on the board otherwise stays behind those in front of it.
+          if (raise === true && !element.style.getPropertyValue("z-index")) {
+            if (getComputedStyle(element).position === "static") element.style.setProperty("position", "relative");
+            element.style.setProperty("z-index", "2147483000");
+          } else if (raise === false && element.style.getPropertyValue("z-index")) {
+            element.style.removeProperty("z-index");
+            element.style.removeProperty("position");
+          }
           if (lift !== undefined) {
-            // Held: a little bigger and off the page, above what's around it.
-            if (!element.style.getPropertyValue("z-index")) {
-              if (getComputedStyle(element).position === "static") element.style.setProperty("position", "relative");
-              element.style.setProperty("z-index", "2147483000");
-            }
+            // Held: a little bigger and off the page.
             element.style.setProperty("scale", lift && !still ? "1.03" : "1");
             element.style.setProperty("box-shadow", lift ? LIFTED : "0 0 0 rgb(0 0 0 / 0)");
           }
@@ -1629,6 +1735,11 @@
           }
           if (height != null) element.style.setProperty("height", `${height}px`);
           if (hidden != null) element.style.setProperty("visibility", hidden ? "hidden" : "visible");
+          // What the canvas adds to the edit (the rest of a stroke a layer didn't have), shown until the write renders.
+          for (const [name, value] of Object.entries(style ?? {})) {
+            element.style.setProperty(name, value, "important");
+            previewStyles.set(element, new Set([...(previewStyles.get(element) ?? []), name]));
+          }
         }
         watching.takeRecords();
       } else if (data.type === "board-settle") {
@@ -1643,7 +1754,8 @@
         clearAll(data.failed === true);
         watching.takeRecords();
         soon();
-      } else if (data.type === "board-report") soon();
+      } else if (data.type === "board-hold") held = typeof data.node === "string" ? data.node : null;
+      else if (data.type === "board-report") soon();
       // The canvas selected a layer on the board: Layers and the inspector follow.
       else if (data.type === "board-select") boardSelect(data);
       else if (data.type === "board-standin") standIn(data);
@@ -1673,7 +1785,6 @@
         if (!following) follow();
       }
     }
-    let waitingSelect = null;
 
     // Stand-ins: a layer drawn or pasted, shown at once at its place, until
     // the dev server renders the real one under it. They live outside the

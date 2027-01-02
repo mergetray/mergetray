@@ -2,7 +2,11 @@
 // under the pointer, where a dragged layer would nest, Frame selection, and
 // the Tailwind classes the inspector reads and writes. sketches.js draws it.
 (() => {
-  const DEFAULT_SIZE = { frame: [240, 160], rect: [100, 100], ellipse: [100, 100] };
+  const DEFAULT_SIZE = { frame: [240, 160], rect: [100, 100], ellipse: [100, 100], polygon: [100, 100], star: [100, 100], line: [100, 0] };
+  // Drawn as SVG (the core writes what's inside): filled, or a stroke for a line.
+  const SHAPES = new Set(["line", "polygon", "star"]);
+  // The star's points in percent of its box, as the core draws it.
+  const STAR = "50% 0, 61.23% 38.2%, 97.55% 38.2%, 68.17% 61.8%, 79.39% 100%, 50% 76.4%, 20.61% 100%, 31.83% 61.8%, 2.45% 38.2%, 38.77% 38.2%";
   const FILL = { frame: "#ffffff", rect: "#d9d9d9", ellipse: "#d9d9d9" };
   const round = (n) => Math.round(n);
   const px = (n) => `[${round(n)}px]`;
@@ -45,11 +49,58 @@
     return null;
   }
 
+  /**
+   * What a click on `hit` (the layer in front under the pointer, the deepest) selects: one level
+   * deeper each click, as design tools do. Outside the selection, the top-level layer it's in;
+   * inside a selected layer, the next level down; beside a selected layer (a sibling's, or
+   * inside one), the layer at that level. `deep` (⌘) goes straight to `hit`.
+   */
+  function clickTarget(items, hit, selected = [], deep = false) {
+    if (!hit || deep) return hit;
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const chain = [];
+    for (let at = hit; at && !chain.includes(at); at = byId.get(at)?.parent ?? null) chain.unshift(at);
+    let level = 0;
+    for (const id of selected) {
+      const index = chain.indexOf(id);
+      if (index >= 0) {
+        level = Math.max(level, Math.min(index + 1, chain.length - 1));
+        continue;
+      }
+      const parent = byId.get(id)?.parent ?? null;
+      if (parent === null) continue;
+      const at = chain.indexOf(parent);
+      if (at >= 0) level = Math.max(level, at + 1);
+    }
+    return chain[Math.min(level, chain.length - 1)];
+  }
+
   /** Every layer inside these (themselves included). */
   function within(items, ids) {
     const all = new Set(ids);
     for (const item of items) if (item.parent && all.has(item.parent)) all.add(item.id);
     return all;
+  }
+
+  /**
+   * Whether a right-click on `hit` (the deepest layer under the pointer, or null) is a right-click
+   * on the selection: on the empty board or a gap, on a selected layer or something inside one, or
+   * on a frame every selected layer sits in. Any other layer in front is what's right-clicked.
+   */
+  function keepsSelection(items, hit, selected) {
+    if (!hit) return true;
+    if (within(items, selected).has(hit)) return true;
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const inHit = (id) => {
+      const seen = new Set();
+      for (let at = byId.get(id)?.parent ?? null; at && !seen.has(at); at = byId.get(at)?.parent ?? null) {
+        if (at === hit) return true;
+        seen.add(at);
+      }
+      return false;
+    };
+    const present = selected.filter((id) => byId.has(id));
+    return present.length > 0 && present.every(inHit);
   }
 
   /** The deepest frame under `point` that isn't moving, or inside what is. */
@@ -83,18 +134,14 @@
   }
 
   /** One gesture: a new frame at the selection's bounds, and each item moved into it where it is. */
-  function frameSelection(selected, name) {
+  function frameSelection(selected, name, { parent = null, index = null, at = null } = {}) {
     const bounds = selectionBounds(selected.map((item) => item.box));
+    const classes = [`w-${px(bounds.w)}`, `h-${px(bounds.h)}`];
     return [
-      {
-        type: "create_draft",
-        kind: "frame",
-        name,
-        x: bounds.x,
-        y: bounds.y,
-        classes: [`w-${px(bounds.w)}`, `h-${px(bounds.h)}`],
-        text: null,
-      },
+      // Layers in a frame get their new frame there, at `index`, offset `at` in it; others, on the board.
+      parent
+        ? { type: "insert", parent, index, kind: "frame", name, classes, text: null, x: round(at?.x ?? 0), y: round(at?.y ?? 0) }
+        : { type: "create_draft", kind: "frame", name, x: bounds.x, y: bounds.y, classes, text: null },
       ...selected.map((item) => ({
         type: "move",
         node: item.id,
@@ -103,6 +150,79 @@
         x: round(item.box.x - bounds.x),
         y: round(item.box.y - bounds.y),
       })),
+    ];
+  }
+
+  /*
+   * Framing never moves anything. In a Flex frame the new frame is Flex too, arranged as its
+   * parent arranges (a snapshot, written as its own classes): direction, gaps, justify, align,
+   * wrap. Not its looks or its size: no padding, fill, stroke, radius, effects or opacity, and it
+   * hugs what it wraps, or fills on an axis where they fill.
+   */
+  const ARRANGES = (name) =>
+    /^(flex|inline-flex|flex-(row|col)(-reverse)?|flex-(wrap|nowrap|wrap-reverse)|gap(-[xy])?-.+|justify-(start|end|center|between|around|evenly|stretch|normal)|items-.+|content-(start|end|center|between|around|evenly|stretch|normal|baseline))$/.test(name);
+  /** Frame selection in a Flex frame: the ops, the new frame in the first one's slot, the layers in it in order. */
+  function frameInFlex({ parent, chosen, name, boxes = {} }) {
+    const style = readStyle(parent.classes);
+    const direction = style.layout ?? "row";
+    const parentItems = style.align ?? "stretch";
+    let classes = parent.classes.filter(ARRANGES);
+    const order = parent.children;
+    const inOrder = [...chosen].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    // Spread out (between, around, evenly): the room it had between them is the new frame's gap,
+    // so the parent shares out what's left just as before, and nothing moves. (Only for layers
+    // side by side in one line: ones apart, or wrapping, reflow anyway.)
+    const spread = parent.classes.some((each) => /^justify-(between|around|evenly)$/.test(each));
+    const together = inOrder.every((child, at) => at === 0 || order.indexOf(child.id) === order.indexOf(inOrder[at - 1].id) + 1);
+    const wraps = parent.classes.some((each) => each === "flex-wrap" || each === "flex-wrap-reverse");
+    const placed = inOrder.map((child) => boxes[child.id]).filter(Boolean);
+    if (spread && together && !wraps && placed.length > 1 && placed.length === inOrder.length) {
+      const across = direction !== "column";
+      const [first, second] = [...placed].sort((a, b) => (across ? a.x - b.x : a.y - b.y));
+      const room = round(across ? second.x - (first.x + first.w) : second.y - (first.y + first.h));
+      const mainGap = across ? "gap-x-" : "gap-y-";
+      const crossGap = across ? "gap-y-" : "gap-x-";
+      const both = classes.find((each) => /^gap-(?!x-|y-)/.test(each));
+      classes = classes.filter((each) => each !== both && !each.startsWith(mainGap));
+      if (both && !classes.some((each) => each.startsWith(crossGap))) classes.push(both.replace(/^gap-/, crossGap));
+      classes.push(`${mainGap}[${Math.max(0, room)}px]`);
+    }
+    for (const axis of ["width", "height"]) {
+      // Fill where any of them fills (so they keep their room), hug otherwise.
+      const fills = chosen.some((child) => sizeModes(child.classes, direction, parentItems)[axis] === "fill");
+      const made = sizeModeClasses(classes, axis, fills ? "fill" : "hug", direction, parentItems);
+      classes = classes.filter((each) => !made.remove.includes(each)).concat(made.add);
+    }
+    // Along the direction, it grows by as many shares as the layers it wraps did, so a layer
+    // beside it that grows too keeps its share.
+    const weight = inOrder.reduce((sum, child) => {
+      const grows = child.classes.find((each) => each === "grow" || each === "flex-1" || /^grow-\[[\d.]+\]$/.test(each));
+      return sum + (grows ? (Number.parseFloat(/\[([\d.]+)\]/.exec(grows)?.[1] ?? "1") || 0) : 0);
+    }, 0);
+    if (weight > 1 && classes.includes("grow")) classes = classes.map((each) => (each === "grow" ? `grow-[${round(weight)}]` : each));
+    return [
+      { type: "insert", parent: parent.id, index: order.indexOf(inOrder[0].id), kind: "frame", name, classes, text: null, x: 0, y: 0 },
+      ...inOrder.map((child) => ({ type: "move", node: child.id, parent: "$0", index: null, x: 0, y: 0 })),
+    ];
+  }
+  /**
+   * Remove frame: its layers back where it was (its slot, in order) and the frame gone, as one
+   * gesture. In a Flex frame they reflow; in a free one, and on the board, they stay where they are.
+   */
+  function unframeOps({ items, boxes, frame, flex }) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const it = byId(frame);
+    if (!it) return [];
+    const siblings = it.parent ? (byId(it.parent)?.children ?? []) : items.filter((item) => item.depth === 0).map((item) => item.id);
+    const at = siblings.indexOf(frame);
+    const room = it.parent ? (boxes[it.parent]?.inner ?? boxes[it.parent] ?? { x: 0, y: 0 }) : { x: 0, y: 0 };
+    return [
+      ...it.children.map((id, k) => {
+        const box = boxes[id] ?? { x: 0, y: 0 };
+        const place = flex ? { x: 0, y: 0 } : { x: round(box.x - room.x), y: round(box.y - room.y) };
+        return { type: "move", node: id, parent: it.parent, index: at + k, ...place };
+      }),
+      { type: "delete", node: frame },
     ];
   }
 
@@ -131,10 +251,32 @@
 
   const isOutside = (point, frame) => !inside(frame, point);
 
-  /** The box drawn from `start` to `now`, or the kind's default size for a click. */
-  function drawnBox(start, now, kind) {
+  /**
+   * The box drawn from `start` to `now`, or the kind's default size for a click. With `square`
+   * (Shift), it's as wide as it's tall, the longer side winning, growing toward the pointer; a
+   * line snaps to the nearest 45°.
+   */
+  function drawnBox(start, now, kind, square = false) {
+    if (square) {
+      let dx = now.x - start.x;
+      let dy = now.y - start.y;
+      const slant = Math.tan(Math.PI / 8);
+      if (kind === "line" && Math.abs(dy) < Math.abs(dx) * slant) dy = 0;
+      else if (kind === "line" && Math.abs(dx) < Math.abs(dy) * slant) dx = 0;
+      else {
+        const side = Math.max(Math.abs(dx), Math.abs(dy));
+        dx = Math.sign(dx || 1) * side;
+        dy = Math.sign(dy || 1) * side;
+      }
+      now = { x: start.x + dx, y: start.y + dy };
+    }
     const w = Math.abs(now.x - start.x);
     const h = Math.abs(now.y - start.y);
+    if (kind === "line") {
+      // Corner to corner of what's dragged, however flat; flipped when it rises. A click: flat, the default length.
+      if (w < 8 && h < 8) return { x: round(start.x), y: round(start.y), w: DEFAULT_SIZE.line[0], h: 0, rising: false };
+      return { x: round(Math.min(start.x, now.x)), y: round(Math.min(start.y, now.y)), w: round(w), h: round(h), rising: (now.x - start.x) * (now.y - start.y) < 0 };
+    }
     if (w < 8 || h < 8) {
       const [dw, dh] = DEFAULT_SIZE[kind] ?? [100, 100];
       return { x: round(start.x), y: round(start.y), w: dw, h: dh };
@@ -190,11 +332,13 @@
   }
 
   /** The classes a new layer is drawn with. */
-  function newClasses(kind, { w, h }) {
+  function newClasses(kind, { w, h, rising = false }) {
     if (kind === "text") {
       const sized = w ? [`w-${px(w)}`] : [];
       return [...sized, "text-[16px]", "text-[#111111]", w ? "whitespace-pre-wrap" : "whitespace-pre"];
     }
+    if (kind === "line") return [`w-${px(w)}`, `h-${px(h)}`, "[stroke:#000000]", "[stroke-width:2px]", ...(rising ? ["[scale:1_-1]"] : [])];
+    if (SHAPES.has(kind)) return [`w-${px(w)}`, `h-${px(h)}`, "[fill:#d9d9d9]"];
     const classes = [`w-${px(w)}`, `h-${px(h)}`, `bg-[${FILL[kind] ?? "#d9d9d9"}]`];
     if (kind === "ellipse") classes.push("rounded-full");
     return classes;
@@ -261,6 +405,8 @@
     if (prop === "flex-grow") return `grow-${bracketed(value)}`;
     if (prop === "flex-shrink") return `shrink-${bracketed(value)}`;
     if (prop === "box-shadow") return `shadow-${bracketed(value)}`;
+    // An SVG shape's colors, compact as the others are.
+    if (prop === "fill" || prop === "stroke") return `[${prop}:${bracket(compact(value))}]`;
     return `[${prop}:${bracket(value)}]`;
   }
 
@@ -342,6 +488,9 @@
       for (const name of classes) if (propOf(name) === prop && name !== made) drop(name);
       if (made && !classes.includes(made)) add.push(made);
     }
+    // Every corner set apart: the one radius for all of them has nothing left to say.
+    const CORNERS = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
+    if (CORNERS.every((corner) => changes[corner])) for (const name of classes) if (propOf(name) === "border-radius" && !add.includes(name)) drop(name);
     return { add, remove, text, unsupported };
   }
 
@@ -426,19 +575,60 @@
    * a little down and right in a free frame or on the board, right after it
    * in auto layout. A layer from another sketch lands in the middle of the view.
    */
-  function pastePlan({ layers, selected, items, boxes, sketchId, center, duplicate = false, nudge = 16 }) {
+  /**
+   * What a layer is, apart from its ids and names: its kind, classes and text, and what's in it,
+   * the same way down. A copy of a layer is the same thing as the layer it was copied from.
+   * The layer's own place in a free frame (`absolute left-[…] top-[…]`) isn't part of it, so a
+   * nudged copy still matches; what's inside keeps its places.
+   */
+  function treeShape(items, id) {
+    const byId = (each) => items.find((item) => item.id === each) ?? null;
+    const placement = (name) => name === "absolute" || /^!?-?(left|top)-/.test(name);
+    const shape = (each, root = false) => {
+      const item = byId(each);
+      if (!item) return null;
+      const classes = root ? item.classes.filter((name) => !placement(name)) : [...item.classes];
+      return [item.kind, item.component ?? "", classes.sort().join(" "), item.text ?? "", item.children.map((child) => shape(child))];
+    };
+    return JSON.stringify(shape(id, true));
+  }
+
+  /**
+   * Where each copied layer goes: paste ops. A selection of the same thing as what's pasted
+   * (what was copied, a copy of it, or a layer just like it) gets each copy beside it, just in
+   * front, in its parent: so ⌘V, ⌘V, ⌘V stacks copies. Another frame selected gets them inside
+   * it, as `into` (Paste into) always does. With neither, each goes beside its original, or in
+   * the middle of the view when that isn't on this board.
+   */
+  function pastePlan({ layers, selected, items, boxes, sketchId, center, duplicate = false, nudge = 16, into: inside = false }) {
     const byId = (id) => items.find((item) => item.id === id) ?? null;
-    const isOriginal = (id) => layers.some((layer) => layer.sketch === sketchId && layer.node === id);
-    const one = selected.length === 1 ? byId(selected[0]) : null;
-    const into = !duplicate && one?.kind === "frame" && !isOriginal(one.id) ? one : null;
-    // [parent, index] of each paste into auto layout so far, as its index among the
-    // original children: each earlier one at or before a slot moves it on by one.
+    const order = items.map((item) => item.id);
+    const chosen = selected.map(byId).filter(Boolean).sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    const isOriginal = (layer, item) => layer.sketch === sketchId && layer.node === item.id;
+    const alike = (layer, item) => isOriginal(layer, item) || (Boolean(layer.shape) && layer.shape === treeShape(items, item.id));
+    // The selection matched to what's pasted, one for one: each copy goes beside its match.
+    let anchors = null;
+    if (!inside && chosen.length === layers.length) {
+      const left = [...chosen];
+      anchors = layers.map((layer) => {
+        const found = left.find((item) => alike(layer, item));
+        if (found) left.splice(left.indexOf(found), 1);
+        return found ?? null;
+      });
+      if (anchors.some((each) => !each)) anchors = null;
+    }
+    const one = chosen.length === 1 ? chosen[0] : null;
+    const into = !duplicate && one?.kind === "frame" && (inside || !anchors) ? one : null;
+    // [parent, index] of each paste so far, as its index among the original children: each
+    // earlier one at or before a slot moves it on by one.
     const shifted = [];
     const at = (parent, index) => {
-      const moved = index + shifted.filter(([where, earlier]) => where === parent && earlier <= index).length;
-      shifted.push([parent, index]);
+      const key = parent ?? "";
+      const moved = index + shifted.filter(([where, earlier]) => where === key && earlier <= index).length;
+      shifted.push([key, index]);
       return moved;
     };
+    const topLevel = items.filter((item) => item.depth === 0).map((item) => item.id);
     return layers.map((layer, count) => {
       const paste = (parent, index, x, y) => ({ type: "paste", parent, index, x: round(x), y: round(y), source: layer.jsx });
       if (into) {
@@ -446,18 +636,20 @@
         const offset = layer.offset ?? { x: nudge, y: nudge };
         return paste(into.id, null, offset.x, offset.y);
       }
-      const original = layer.sketch === sketchId ? byId(layer.node) : null;
-      if (!original) {
+      const anchor = anchors?.[count] ?? (layer.sketch === sketchId ? byId(layer.node) : null);
+      if (!anchor) {
         const box = layer.box ?? { w: 0, h: 0 };
         return paste(null, null, center.x - box.w / 2 + count * nudge, center.y - box.h / 2 + count * nudge);
       }
-      const parent = original.parent ? byId(original.parent) : null;
-      if (parent && readStyle(parent.classes).layout) return paste(parent.id, at(parent.id, parent.children.indexOf(original.id) + 1), 0, 0);
-      const box = boxes[original.id] ?? layer.box ?? { x: 0, y: 0 };
-      if (!parent) return paste(null, null, box.x + nudge, box.y + nudge);
+      const parent = anchor.parent ? byId(anchor.parent) : null;
+      // Just in front of it: right after it in its parent's list (a Flex frame's next slot).
+      const next = at(parent?.id ?? null, (parent ? parent.children : topLevel).indexOf(anchor.id) + 1);
+      if (parent && readStyle(parent.classes).layout) return paste(parent.id, next, 0, 0);
+      const box = boxes[anchor.id] ?? (anchor.id === layer.node ? layer.box : null) ?? { x: 0, y: 0 };
+      if (!parent) return paste(null, next, box.x + nudge, box.y + nudge);
       const parentBox = boxes[parent.id] ?? { x: 0, y: 0 };
-      const offset = layer.offset ?? { x: box.x - parentBox.x, y: box.y - parentBox.y };
-      return paste(parent.id, null, offset.x + nudge, offset.y + nudge);
+      const offset = (anchor.id === layer.node ? layer.offset : null) ?? { x: box.x - parentBox.x, y: box.y - parentBox.y };
+      return paste(parent.id, next, offset.x + nudge, offset.y + nudge);
     });
   }
 
@@ -478,7 +670,7 @@
   /** The icon a layer gets in Layers: its kind, and for an auto layout frame its direction. */
   function layerIcon({ kind, layout = null }) {
     if (kind === "frame") return layout === "row" ? "frame-row" : layout === "column" ? "frame-column" : "frame";
-    return { rect: "rect", ellipse: "ellipse", text: "text", instance: "component" }[kind] ?? "frame";
+    return { rect: "rect", ellipse: "ellipse", text: "text", instance: "component", line: "line", polygon: "polygon", star: "star" }[kind] ?? "frame";
   }
 
   /* Motion: what slides where while a layer is dragged through an auto layout frame. */
@@ -624,6 +816,75 @@
     const touches = (box) => box && box.x < rect.x + rect.w && box.x + box.w > rect.x && box.y < rect.y + rect.h && box.y + box.h > rect.y;
     return items.filter((item) => item.depth === 0 && touches(item.box)).map((item) => item.id);
   }
+  /**
+   * Bring forward or send backward: each layer one place among the layers
+   * beside it, as `{ node, parent, index }` for a move op (index among the
+   * others, the first at the back). Several go together, the one furthest that
+   * way first; one at the end, or against another selected, stays.
+   */
+  function restack(items, ids, way) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const orders = new Map();
+    const orderOf = (parent) => {
+      const key = parent ?? "";
+      if (!orders.has(key)) orders.set(key, parent ? [...(byId(parent)?.children ?? [])] : items.filter((item) => item.depth === 0).map((item) => item.id));
+      return orders.get(key);
+    };
+    const chosen = ids.map(byId).filter(Boolean);
+    const place = (item) => orderOf(item.parent).indexOf(item.id);
+    chosen.sort((a, b) => (way === "forward" ? place(b) - place(a) : place(a) - place(b)));
+    const ops = [];
+    for (const item of chosen) {
+      const order = orderOf(item.parent);
+      const from = order.indexOf(item.id);
+      const to = way === "forward" ? from + 1 : from - 1;
+      if (to < 0 || to >= order.length || chosen.some((other) => other.id === order[to])) continue;
+      order.splice(from, 1);
+      order.splice(to, 0, item.id);
+      ops.push({ node: item.id, parent: item.parent, index: to });
+    }
+    return ops;
+  }
+
+  /** A layer's stroke, from its classes: its width, or null with none. An SVG shape's is its SVG stroke. */
+  function strokeOf({ kind, classes }) {
+    if (SHAPES.has(kind)) {
+      const color = classes.find((name) => name.startsWith("[stroke:"));
+      if (!color || color === "[stroke:none]") return null;
+      const width = /^\[stroke-width:([\d.]+)px\]$/.exec(classes.find((name) => name.startsWith("[stroke-width:")) ?? "");
+      return { width: width ? Number(width[1]) : 1 };
+    }
+    const width = readStyle(classes).strokeWidth;
+    return width ? { width } : null;
+  }
+  /**
+   * A stroke edited on several layers, for one that has none: the rest of a stroke, as design
+   * tools give it. The selection's width (1px when theirs differ), a solid line, and black for
+   * the color when it isn't what was edited. Nothing for a layer with a stroke, or another edit.
+   */
+  function strokeFill(layer, changes, selection) {
+    const svg = SHAPES.has(layer.kind);
+    const names = Object.keys(changes);
+    const has = (part) =>
+      names.some((name) => (svg ? name === (part === "color" ? "stroke" : `stroke-${part}`) : new RegExp(`^border(-(top|right|bottom|left))?-${part}$`).test(name)));
+    if (!(has("color") || has("width") || (!svg && has("style"))) || strokeOf(layer)) return {};
+    const widths = new Set(selection.map(strokeOf).filter(Boolean).map((each) => each.width));
+    const width = `${widths.size === 1 ? [...widths][0] : 1}px`;
+    const added = {};
+    if (svg) {
+      if (!has("color")) added.stroke = "#000000";
+      if (!has("width")) added["stroke-width"] = width;
+      return added;
+    }
+    if (!has("style")) added["border-style"] = "solid";
+    if (!has("width")) added["border-width"] = width;
+    if (!has("color")) added["border-color"] = "#000000";
+    return added;
+  }
+
+  /** A box's size as the badge under a selection shows it: "81 × 81". */
+  const sizeLabel = ({ w, h }) => `${round(w)} × ${round(h)}`;
+
   /** Each box stretched with the box around them all, from `from` to `to`. */
   function scaleBoxes(list, from, to) {
     const sx = from.w ? to.w / from.w : 1;
@@ -634,6 +895,229 @@
       w: round(box.w * sx),
       h: round(box.h * sy),
     }));
+  }
+
+  /**
+   * Where a layer dropped on a row in Layers goes: `{ parent, index }` for a
+   * move op, or null when it can't go there or wouldn't change. Rows list the
+   * top of the stack first, so "above" a row is after it in code. `zone` is
+   * "above", "below" or "into" (a frame, at the top). `open`: the row's frame
+   * shows its layers under it, so just below it is inside, at the top. `out`:
+   * levels to step out of below a frame's bottom layer (pulled left).
+   */
+  function layerDrop(items, moving, targetId, zone, { open = false, out = 0 } = {}) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const moved = byId(moving);
+    let target = byId(targetId);
+    if (!moved || !target) return null;
+    const siblingsOf = (parent) =>
+      (parent ? (byId(parent)?.children ?? []) : items.filter((item) => item.depth === 0).map((item) => item.id)).filter((id) => id !== moving);
+    // Stepping out of a frame lands just in front of it (above it in Layers).
+    let stepped = false;
+    if (target.id === moving) {
+      // Its own row, pulled left, as its frame's bottom layer: out a level, in front of the frame.
+      if (zone !== "below" || out < 1 || !moved.parent || byId(moved.parent).children[0] !== moving) return null;
+      target = byId(moved.parent);
+      out -= 1;
+      open = false;
+      stepped = true;
+    } else if (within(items, [moving]).has(target.id)) return null;
+    let place;
+    if (zone === "into" || (zone === "below" && open && target.kind === "frame" && siblingsOf(target.id).length)) {
+      if (target.kind !== "frame") return null;
+      place = { parent: target.id, index: siblingsOf(target.id).length };
+    } else {
+      // Below a frame's bottom layer, pulled left: out of the frame, just in front of it.
+      for (let step = out; zone === "below" && step > 0 && target.parent && siblingsOf(target.parent)[0] === target.id; step -= 1) {
+        target = byId(target.parent);
+        stepped = true;
+      }
+      const siblings = siblingsOf(target.parent);
+      place = { parent: target.parent, index: siblings.indexOf(target.id) + (zone === "above" || stepped ? 1 : 0) };
+    }
+    // Where it is now, among the same others: no change.
+    const all = moved.parent ? byId(moved.parent).children : items.filter((item) => item.depth === 0).map((item) => item.id);
+    if (place.parent === moved.parent && place.index === all.indexOf(moving)) return null;
+    return place;
+  }
+
+  /**
+   * Where a layer taken out of its frame for `parent` (a frame it's in, or the board with null)
+   * goes among that parent's layers: just in front of the frame it came out of at that level,
+   * as a move op's index. Null when `parent` isn't one it's leaving for.
+   */
+  function aboveFrame(items, id, parent) {
+    const byId = (each) => items.find((item) => item.id === each) ?? null;
+    const item = byId(id);
+    if (!item?.parent || item.parent === parent) return null;
+    let frame = byId(item.parent);
+    while (frame && frame.parent !== parent) frame = frame.parent ? byId(frame.parent) : null;
+    if (!frame) return null;
+    const siblings = (parent ? (byId(parent)?.children ?? []) : items.filter((each) => each.depth === 0).map((each) => each.id)).filter((each) => each !== id);
+    return siblings.indexOf(frame.id) + 1;
+  }
+
+  /**
+   * Several layers dropped on a row in Layers, as one stack: `{ parent, index, moving, ops }`,
+   * with `moving` in paint order (the back one first) and a move (`{ node, parent, index }`,
+   * each index among the others then) for each, so they land together in that order. Null when
+   * they can't go there or wouldn't change. One layer goes as layerDrop says.
+   */
+  function layerDropMany(items, moving, targetId, zone, options = {}) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const order = items.map((item) => item.id);
+    const chosen = [...new Set(moving)].map(byId).filter(Boolean).sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    if (!chosen.length) return null;
+    const ids = chosen.map((item) => item.id);
+    const topLevel = () => items.filter((item) => item.depth === 0).map((item) => item.id);
+    const childrenOf = (parent) => (parent ? [...(byId(parent)?.children ?? [])] : topLevel());
+    let place;
+    if (chosen.length === 1) place = layerDrop(items, ids[0], targetId, zone, options);
+    else {
+      const target = byId(targetId);
+      if (!target || within(items, ids).has(target.id)) return null;
+      const siblingsOf = (parent) => childrenOf(parent).filter((id) => !ids.includes(id));
+      let at = target;
+      if (zone === "into" || (zone === "below" && options.open && at.kind === "frame" && siblingsOf(at.id).length)) {
+        if (at.kind !== "frame") return null;
+        place = { parent: at.id, index: siblingsOf(at.id).length };
+      } else {
+        let stepped = false;
+        for (let step = options.out ?? 0; zone === "below" && step > 0 && at.parent && siblingsOf(at.parent)[0] === at.id; step -= 1) {
+          at = byId(at.parent);
+          stepped = true;
+        }
+        place = { parent: at.parent, index: siblingsOf(at.parent).indexOf(at.id) + (zone === "above" || stepped ? 1 : 0) };
+      }
+      // Already together there, in this order: nothing.
+      const final = siblingsOf(place.parent);
+      final.splice(place.index, 0, ...ids);
+      if (childrenOf(place.parent).join() === final.join()) return null;
+    }
+    if (!place) return null;
+    // Each in turn, the back one first, just in front of the one before it (or of what's behind the stack).
+    const current = new Map();
+    const listOf = (parent) => {
+      const key = parent ?? "";
+      if (!current.has(key)) current.set(key, childrenOf(parent));
+      return current.get(key);
+    };
+    const behind = childrenOf(place.parent).filter((id) => !ids.includes(id))[place.index - 1] ?? null;
+    const ops = [];
+    let previous = behind;
+    for (const item of chosen) {
+      const from = listOf(item.parent);
+      if (from.includes(item.id)) from.splice(from.indexOf(item.id), 1);
+      const into = listOf(place.parent);
+      const index = previous === null ? 0 : into.indexOf(previous) + 1;
+      into.splice(index, 0, item.id);
+      ops.push({ node: item.id, parent: place.parent, index });
+      previous = item.id;
+    }
+    return { parent: place.parent, index: place.index, moving: ids, ops };
+  }
+
+  /* Dragging rows in Layers. `rows` are the rows on screen, `{ node, at, depth, open, indent }`:
+     `at` a row's place in the list, `indent` where its name starts, in px from the list's left. */
+  const closedUp = (row, draggedAts) => row.at - draggedAts.filter((at) => at < row.at).length;
+  const draggedPlaces = (rows, dragged) => rows.filter((row) => dragged.has(row.node)).map((row) => row.at);
+  /** How many rows each row moves: up behind the dragged ones, and down past the gap at `gap`. */
+  function rowOffsets(rows, dragged, gap) {
+    const ats = draggedPlaces(rows, dragged);
+    const offsets = {};
+    for (const row of rows) {
+      if (dragged.has(row.node)) continue;
+      const place = closedUp(row, ats);
+      offsets[row.node] = place + (place >= gap ? 1 : 0) - row.at;
+    }
+    return offsets;
+  }
+  /** Where a drop's gap goes in the list without the dragged rows, and how deep. */
+  function gapFor(rows, items, dragged, drop) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const ats = draggedPlaces(rows, dragged);
+    const siblings = (drop.parent ? (byId(drop.parent)?.children ?? []) : items.filter((item) => item.depth === 0).map((item) => item.id)).filter(
+      (id) => !drop.moving.includes(id),
+    );
+    // Listed above it: the one in front of where it goes, and everything in that one.
+    const front = siblings[drop.index];
+    let at = null;
+    if (front !== undefined) {
+      const inside = within(items, [front]);
+      const ends = rows.filter((row) => inside.has(row.node) && !dragged.has(row.node)).map((row) => closedUp(row, ats));
+      if (ends.length) at = Math.max(...ends) + 1;
+    } else if (drop.parent) {
+      const row = rows.find((each) => each.node === drop.parent);
+      if (row) at = closedUp(row, ats) + 1;
+    } else at = 0;
+    return at === null ? null : { at, depth: drop.parent ? (byId(drop.parent)?.depth ?? 0) + 1 : 0 };
+  }
+  /**
+   * Where layers dragged in Layers land with the pointer `y` rows down the list and `x` px from
+   * its left, the gap now at `gap`: a drop with its `gap`, "same" over the gap itself with
+   * nothing to change, or null. Over the gap, pulling left steps out of a frame and pulling
+   * right under a frame goes into it.
+   */
+  function rowDropAt({ rows, items, moving, dragged, gap, y, x, step }) {
+    const byId = (id) => items.find((item) => item.id === id) ?? null;
+    const ats = draggedPlaces(rows, dragged);
+    const shown = (row) => {
+      const place = closedUp(row, ats);
+      return place + (gap && place >= gap.at ? 1 : 0);
+    };
+    const slot = Math.floor(y);
+    const land = (target, zone, options) => {
+      const drop = layerDropMany(items, moving, target.node, zone, options);
+      if (!drop) return null;
+      const where = gapFor(rows, items, dragged, drop);
+      return where ? { ...drop, gap: where, target: target.node, zone } : null;
+    };
+    if (gap && slot === gap.at) {
+      const before = rows.find((row) => !dragged.has(row.node) && shown(row) === slot - 1);
+      if (!before) return "same";
+      const item = byId(before.node);
+      let drop = null;
+      if (x >= before.indent + step && item?.kind === "frame") drop = land(before, "into", {});
+      else if (x < before.indent) drop = land(before, "below", { open: before.open, out: 1 + Math.floor((before.indent - x) / step) });
+      if (!drop || (drop.gap.at === gap.at && drop.gap.depth === gap.depth)) return "same";
+      return drop;
+    }
+    const row = rows.find((each) => !dragged.has(each.node) && shown(each) === slot);
+    if (!row) return null;
+    const item = byId(row.node);
+    const down = y - slot;
+    const frame = item?.kind === "frame";
+    const zone = frame ? (down < 0.25 ? "above" : down > 0.75 ? "below" : "into") : down < 0.5 ? "above" : "below";
+    const out = x < row.indent ? 1 + Math.floor((row.indent - x) / step) : 0;
+    return land(row, zone, { open: row.open, out });
+  }
+
+  /**
+   * The box after dragging its `side` handle by `dx`, `dy`, the opposite side
+   * staying put. `keepRatio` (Shift) keeps its shape: from a corner it follows
+   * whichever side was pulled furthest; from a side, the other way grows about
+   * its middle.
+   */
+  function resizedBox(from, side, dx, dy, keepRatio = false) {
+    const box = { ...from };
+    if (side.includes("e")) box.w = Math.max(1, from.w + dx);
+    if (side.includes("w")) box.w = Math.max(1, from.w - dx);
+    if (side.includes("s")) box.h = Math.max(1, from.h + dy);
+    if (side.includes("n")) box.h = Math.max(1, from.h - dy);
+    const across = side.includes("e") || side.includes("w");
+    const down = side.includes("n") || side.includes("s");
+    if (keepRatio && from.w > 0 && from.h > 0) {
+      const sx = box.w / from.w;
+      const sy = box.h / from.h;
+      const scale = !down ? sx : !across ? sy : Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy;
+      box.w = Math.max(1, from.w * scale);
+      box.h = Math.max(1, from.h * scale);
+      if (!across) box.x = from.x + (from.w - box.w) / 2;
+      if (!down) box.y = from.y + (from.h - box.h) / 2;
+    }
+    if (side.includes("w")) box.x = from.x + from.w - box.w;
+    if (side.includes("n")) box.y = from.y + from.h - box.h;
+    return box;
   }
 
   /**
@@ -658,8 +1142,18 @@
    * classes it's drawn with: what they'll do once the page has them. Size and
    * place come from its box.
    */
-  function standInStyle(classes) {
+  function standInStyle(classes, kind = null) {
     const css = {};
+    // A shape's stand-in is a box cut to its outline, until the real SVG renders.
+    if (kind === "polygon" || kind === "star") {
+      const fill = /^\[fill:(.*)\]$/.exec(classes.find((name) => name.startsWith("[fill:")) ?? "")?.[1] ?? "#d9d9d9";
+      return { "background-color": fill, "clip-path": `polygon(${kind === "star" ? STAR : "50% 0, 100% 100%, 0 100%"})` };
+    }
+    if (kind === "line") {
+      const stroke = /^\[stroke:(.*)\]$/.exec(classes.find((name) => name.startsWith("[stroke:")) ?? "")?.[1] ?? "#000000";
+      const rising = classes.includes("[scale:1_-1]");
+      return { "min-height": "2px", background: `linear-gradient(to ${rising ? "bottom" : "top"} right, transparent calc(50% - 1px), ${stroke} 50%, transparent calc(50% + 1px))` };
+    }
     for (const name of classes) {
       const prop = propOf(name);
       const inside = /\[(.*)\]$/.exec(name)?.[1]?.replace(/_/g, " ").replace(/^(length|color):/, "");
@@ -681,7 +1175,9 @@
   globalThis.sketchBoard = {
     flatten,
     hitTest,
+    clickTarget,
     within,
+    keepsSelection,
     nestTarget,
     insertionIndex,
     selectionBounds,
@@ -700,6 +1196,7 @@
     sizeModeClasses,
     syncSizeModes,
     pastePlan,
+    treeShape,
     stableIndex,
     layerIcon,
     outermost,
@@ -711,6 +1208,17 @@
     dotColor,
     marqueeHits,
     scaleBoxes,
+    resizedBox,
+    layerDrop,
+    layerDropMany,
+    frameInFlex,
+    unframeOps,
+    aboveFrame,
+    rowOffsets,
+    rowDropAt,
+    sizeLabel,
+    strokeFill,
+    restack,
     outOfFlow,
     standInStyle,
   };

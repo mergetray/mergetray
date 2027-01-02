@@ -219,7 +219,12 @@
       #bar svg.icon, .menu svg.icon {
         width: 16px; height: 16px; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
       }
-      #tool { display: flex; align-items: center; gap: 5px; }
+      #tool { display: flex; align-items: center; }
+      /* In the page's bar, the tool bar sits as one of its controls. */
+      #bar .toolbar { padding: 2px; border-radius: 9px; box-shadow: none; }
+      #bar .toolbar .tool-main { width: 28px; height: 28px; }
+      #bar .toolbar .tool-more { height: 28px; }
+      #bar .toolbar svg.icon { width: 17px; height: 17px; stroke-width: 1.6; }
       #toolbox { display: grid; place-items: center; padding: 3px 5px; }
       /* A component in dark or light, dark on the left: the part that's on slides, like the devices. */
       .component #scheme { display: flex; }
@@ -232,8 +237,6 @@
       }
       #frame-name[hidden] { display: none; }
       #frame-name svg { width: calc(12px / var(--zoom)); height: calc(12px / var(--zoom)); fill: currentColor; }
-      #bar #tool { background: var(--on); color: #fff; }
-      #tool svg[data-tool]:not(.on) { display: none; }
       .choices { width: 160px; }
       .choices button { align-items: center; justify-content: flex-start; gap: 8px; }
       .choices span { flex: 1; }
@@ -287,6 +290,8 @@
       /* Three sections, each folding the same way: Screens, Design system, Layers. */
       .part { flex: none; display: flex; flex-direction: column; min-height: 0; border-bottom: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
       .part.grow { flex: 1; border-bottom: 0; }
+      /* Design system: at the bottom, under the layers, which scroll above it. */
+      #system { border-bottom: 0; border-top: 1px solid color-mix(in srgb, var(--text) 9%, transparent); }
       .side header .part-toggle {
         flex: 1; display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: auto; height: 26px;
         margin-left: -8px; padding: 0 8px; font-size: 13px; font-weight: 600; color: var(--text); letter-spacing: -0.005em;
@@ -650,6 +655,8 @@
     <script src="/system.js"></script>
     <script src="/tokens.js"></script>
     <script src="/properties.js"></script>
+    <script src="/toolbar.js"></script>
+    <script src="/eyedropper.js"></script>
   </head>
   <body>
     <div id="space">
@@ -670,12 +677,8 @@
     <p id="token-note" role="status" hidden></p>
     <div id="bar" role="toolbar" aria-label="Canvas">
       <span id="grip" title="Drag to move" aria-hidden="true"></span>
-      <button type="button" id="tool" aria-haspopup="menu" aria-expanded="false" aria-controls="tools">
-        <svg class="icon" data-tool="inspect" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z" /></svg>
-        <svg class="icon" data-tool="hand" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>
-        <svg class="icon" data-tool="navigate" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2.5v16.2l3.9-3.7 2.5 5.9 2.7-1.150-2.5-5.850H18z" /></svg>
-        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
-      </button>
+      <!-- The tools (toolbar.js): the same bar a sketch's board uses, with a page's tools. -->
+      <div id="tool"></div>
       <button type="button" id="extent" aria-haspopup="menu" aria-expanded="false" aria-controls="extents">
         <svg class="icon" data-extent="viewport" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="2" /><path d="M3 9.5h18" /></svg>
         <svg class="icon" data-extent="full" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2" /><path d="M6 6h12M9.5 10h5M9.5 13.5h5M9.5 17h3" /></svg>
@@ -727,15 +730,6 @@
         </header>
         <div id="pages"></div>
       </section>
-      <section class="part" id="system" aria-label="Design system">
-        <header>
-          <button type="button" class="part-toggle" id="system-toggle" aria-expanded="false" aria-controls="system-list">
-            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Design system
-          </button>
-        </header>
-        <div id="system-list" hidden></div>
-        <div id="token-list" hidden></div>
-      </section>
       <header>
         <button type="button" class="part-toggle" id="layers-toggle" aria-expanded="true" aria-controls="tree">
           <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Layers
@@ -745,6 +739,16 @@
       </header>
       <p id="no-layers">Select an element to see its layers.</p>
       <div id="tree" role="tree" aria-label="Layers" tabindex="0"><div id="rows"><div id="kin"></div><div id="pill"></div></div></div>
+      <!-- Last, pinned at the bottom under Layers, and folded until opened. -->
+      <section class="part" id="system" aria-label="Design system">
+        <header>
+          <button type="button" class="part-toggle" id="system-toggle" aria-expanded="false" aria-controls="system-list">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2 6.5 5 3.5 8" /></svg>Design system
+          </button>
+        </header>
+        <div id="system-list" hidden></div>
+        <div id="token-list" hidden></div>
+      </section>
       <div class="edge" role="separator" aria-orientation="vertical" aria-label="Layers width" tabindex="0" title="Drag to resize, double-click to reset"></div>
     </aside>
     <aside id="properties" class="side" aria-label="Properties">
@@ -780,23 +784,6 @@
       </button>
     </div>
     <div id="sizes" class="menu choices" role="menu" aria-label="Size" hidden></div>
-    <div id="tools" class="menu choices" role="menu" aria-label="Tool" hidden>
-      <button type="button" role="menuitemradio" data-tool="inspect" title="Point at an element to see it, click to select it. Hold Shift to use the page">
-        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.04 4.69a.5.5 0 0 1 .65-.65l16 6.5a.5.5 0 0 1-.06.95l-6.13 1.58a2 2 0 0 0-1.43 1.43l-1.58 6.13a.5.5 0 0 1-.95.06z" /></svg>
-        <span>Inspect</span> <kbd>V</kbd>
-      </button>
-      <button type="button" role="menuitemradio" data-tool="hand" title="Drag to move around the canvas">
-        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg>
-        <span>Hand</span> <kbd>H</kbd>
-      </button>
-      <button type="button" role="menuitemradio" data-tool="navigate" title="Click, type and scroll in the page">
-        <svg class="tick" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5.5 4 8l4.5-6" /></svg>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2.5v16.2l3.9-3.7 2.5 5.9 2.7-1.150-2.5-5.850H18z" /></svg>
-        <span>Navigate</span> <kbd>N</kbd>
-      </button>
-    </div>
     <div id="prop-choices" class="menu choices" role="menu" hidden></div>
     <div id="zooms" class="menu" role="group" aria-label="Zoom" hidden>
       <input id="amount" aria-label="Zoom amount" autocomplete="off" spellcheck="false" />
@@ -878,7 +865,6 @@
         let library = null;
         let libraryFor = ""; // the site it was read from
         let libraryFailed = false; // the server didn't answer; ask again when the page loads
-        let systemChosen = false; // the person has folded or opened Design system themselves
         // What MergeTray found in the stream's checkout (see sniffRepo): undefined
         // while it looks, null where it couldn't, and for which stream.
         let sniffed;
@@ -933,6 +919,8 @@
           viewport: asked.get("viewport") in SIZES ? asked.get("viewport") : "desktop",
           full: asked.get("full") === "1",
           stream: asked.get("stream") ?? "",
+          // Design system opened: kept in the address, as the app keeps it for the stream.
+          system: asked.get("system") === "1",
         };
         const save = () => {
           const next = new URLSearchParams({ page: state.page, viewport: state.viewport });
@@ -941,6 +929,10 @@
           // The zoom, and the spot on the page in the middle. Fitted needs neither.
           if (!fitted) next.set("at", [view.zoom, ...middle()].map((each) => Number(each.toFixed(4))).join());
           if (state.stream) next.set("stream", state.stream);
+          if (state.system) next.set("system", "1");
+          // The open sketch, which sketches.js keeps here.
+          const sketch = new URLSearchParams(location.hash.slice(1)).get("sketch");
+          if (sketch) next.set("sketch", sketch);
           history.replaceState(null, "", `#${next}`);
         };
 
@@ -950,6 +942,23 @@
         const TOOLS = { inspect: "Inspect (V)", hand: "Hand (H)", navigate: "Navigate (N)" };
         let tool = "navigate";
         let before = "hand"; // what Esc goes back to from navigating
+        // The tool bar (toolbar.js), as a sketch's board has it, with a page's tools in one group.
+        const toolbar = window.createToolbar({
+          label: "Tools",
+          groups: [
+            {
+              name: "Move",
+              tools: [
+                { id: "inspect", name: "Inspect", key: "V" },
+                { id: "navigate", name: "Navigate", key: "N" },
+                { id: "hand", name: "Hand", key: "H" },
+              ],
+            },
+          ],
+          current: () => tool,
+          pick: (next) => pick(next),
+        });
+        $("tool").append(toolbar.element);
         let zooming = false; // while Z is held
         let using = false; // while Shift is held with Inspect: the page has the mouse
         let fitted = true; // until the person moves the canvas themselves
@@ -1063,14 +1072,9 @@
             : "Showing one screen of the page";
           space.classList.toggle("hand", tool === "hand");
           space.classList.toggle("inspect", tool === "inspect");
-          for (const icon of $("tool").querySelectorAll("[data-tool]"))
-            icon.classList.toggle("on", icon.dataset.tool === tool);
-          for (const item of $("tools").children)
-            item.setAttribute("aria-checked", String(item.dataset.tool === tool));
+          toolbar.update();
           for (const item of $("extents").children)
             item.setAttribute("aria-checked", String((item.dataset.extent === "full") === state.full));
-          $("tool").setAttribute("aria-label", TOOLS[tool]);
-          $("tool").title = TOOLS[tool];
         }
         /** The size select: what the device comes in, or only its widths for a whole page. */
         function drawSizes() {
@@ -1506,6 +1510,9 @@
           // A sketch's layers (board.js layerIcon): shapes, and auto layout frames by direction.
           rect: "M3 4.5h10v7H3z",
           ellipse: "M8 3.5c3.040 0 5.500 2.010 5.500 4.500S11.040 12.500 8 12.500 2.500 10.490 2.500 8 4.960 3.500 8 3.500z",
+          line: "M3 13 13 3",
+          polygon: "M8 2.75 13.5 12.75h-11z",
+          star: "m8 2.25 1.75 3.6 3.95.55-2.85 2.8.65 3.95L8 11.3l-3.5 1.85.65-3.95-2.85-2.8 3.95-.55z",
           "frame-row": "M2.500 4.500h11v7h-11zM6.170 4.500v7M9.830 4.500v7",
           "frame-column": "M3.500 2.500h9v11h-9zM3.500 6.170h9M3.500 9.830h9",
         };
@@ -1576,8 +1583,7 @@
             next.set(each.id, row);
             drawn.delete(each.id);
             row.className = `row${each.unseen ? " unseen" : ""}`;
-            // A sketch's layers move by dragging their rows (sketches.js).
-            row.draggable = Boolean(board);
+            // A sketch's layers move by dragging their rows, with the pointer (sketches.js).
             if (each.node) row.dataset.node = each.node;
             row.style.setProperty("--depth", each.depth);
             row.style.transform = `translateY(${index * ROW}px)`;
@@ -1960,7 +1966,7 @@
           } else if (typing(event) || event.shiftKey) return;
           else if (event.key === "0") fit();
           else if (event.key in TOOL_KEYS) {
-            tools.close();
+            toolbar.close();
             pick(TOOL_KEYS[event.key]);
           }
         });
@@ -2341,8 +2347,6 @@
           if (libraryFor !== site) return; // another site since
           library = found;
           libraryFailed = failed;
-          // Nothing described yet: Design system opens, so Find components is in view.
-          if (!systemChosen && !library.length && !failed) $("system-list").hidden = false;
           drawTokenList();
           if (!library.length && !failed) sniffRepo();
           drawSystem();
@@ -3328,9 +3332,12 @@
           fit();
         }
         $("system-toggle").addEventListener("click", () => {
-          systemChosen = true;
-          showSystem($("system-list").hidden);
+          state.system = $("system-list").hidden;
+          showSystem(state.system);
+          save();
         });
+        // Folded unless it was left open.
+        $("system-list").hidden = !state.system;
         $("pages-toggle").addEventListener("click", () => {
           const open = $("pages").hidden;
           $("pages").hidden = !open;
@@ -3411,7 +3418,6 @@
         });
 
         menu($("size"), $("sizes"), (item) => setSize(item.dataset.size));
-        const tools = menu($("tool"), $("tools"), (item) => pick(item.dataset.tool));
         addEventListener("resize", () => {
           if (fills()) draw();
           dock();
@@ -3568,8 +3574,11 @@
         /** The board frame's helper: its layers and the selected one's properties, nothing of the page's. */
         function fromBoard(origin, data) {
           boardOrigin = origin;
-          if (data.type === "ready") inspector.want();
-          else if (data.type === "properties") showProperties(data.properties);
+          // Ready: what the inspector reads, and the board's whole tree for Layers, selected or not.
+          if (data.type === "ready") {
+            inspector.want();
+            toPage({ type: "tree" });
+          } else if (data.type === "properties") showProperties(data.properties);
           else if (data.type === "tree") showTree(data.rows);
           else if (data.type === "mark" && data.mark in marks) {
             const same = marks[data.mark]?.id === data.box?.id && marks[data.mark]?.row === data.box?.row;
@@ -3607,6 +3616,10 @@
           // The inspector's own color control, for a sketch's board (sketches.js).
           colorSection: (...asked) => inspector.colorSection(...asked),
           node: (id) => shown?.find((each) => each.id === Number(id) || String(each.id) === String(id))?.node ?? null,
+          // I on a sketch: a color from the screen for the selected layer, or the open picker (properties.js).
+          eyedrop: () => inspector.eyedrop(),
+          // A section of the inspector open (sketches.js: the Layout of a frame Frame selection made).
+          openSection: (title) => inspector.openSection(title),
         };
         page.addEventListener("load", () => {
           // Also for a page the helper isn't in. Not the empty document the

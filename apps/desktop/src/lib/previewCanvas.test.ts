@@ -1,7 +1,7 @@
 import canvas from "../../src-tauri/canvas/canvas.html?raw";
 import { expect, it } from "vitest";
 
-import { canvasAddress, canvasCursor, canvasLook, canvasPage } from "./previewCanvas";
+import { canvasAddress, canvasCursor, canvasLook, canvasPage, resumedPage } from "./previewCanvas";
 
 it("opens a page on the canvas and reads its address back", () => {
   const page = "http://localhost:5173/team?tab=people&x=1#top";
@@ -38,4 +38,20 @@ it("leaves every other address alone", () => {
 it("shows the same pointer as the canvas, its own Inspect arrow included", () => {
   expect(canvasCursor("zoom-in")).toBe("zoom-in");
   expect(canvas).toContain(`#space.inspect { cursor: ${canvasCursor("inspect")}; }`);
+});
+
+it("opens the page last shown on the same server, and the server's own otherwise", () => {
+  expect(resumedPage("http://localhost:3000/pricing?plan=pro", "http://localhost:3000/")).toBe(
+    "http://localhost:3000/pricing?plan=pro",
+  );
+  // Another server (a new port), or nothing remembered: its own address.
+  expect(resumedPage("http://localhost:3001/pricing", "http://localhost:3000/")).toBe(
+    "http://localhost:3000/",
+  );
+  expect(resumedPage(null, "http://localhost:3000/")).toBe("http://localhost:3000/");
+  expect(resumedPage("", "http://localhost:3000/")).toBe("http://localhost:3000/");
+  expect(resumedPage("javascript:alert(1)", "http://localhost:3000/")).toBe(
+    "http://localhost:3000/",
+  );
+  expect(resumedPage("http://localhost:3000/pricing", "")).toBe("");
 });

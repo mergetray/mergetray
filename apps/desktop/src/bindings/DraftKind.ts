@@ -3,4 +3,4 @@
 /**
  * What a layer in a draft is.
  */
-export type DraftKind = "frame" | "rect" | "ellipse" | "text" | "instance";
+export type DraftKind = "frame" | "rect" | "ellipse" | "text" | "instance" | "line" | "polygon" | "star";

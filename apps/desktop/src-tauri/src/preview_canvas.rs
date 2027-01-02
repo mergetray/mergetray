@@ -39,6 +39,8 @@ const TOKENS: &str = include_str!("../canvas/tokens.js");
 const PROPERTIES: &str = include_str!("../canvas/properties.js");
 const BOARD: &str = include_str!("../canvas/board.js");
 const SKETCHES: &str = include_str!("../canvas/sketches.js");
+const TOOLBAR: &str = include_str!("../canvas/toolbar.js");
+const EYEDROPPER: &str = include_str!("../canvas/eyedropper.js");
 const PROPERTIES_STYLE: &str = include_str!("../canvas/properties.css");
 const HELPER: &str = include_str!("../canvas/helper.js");
 /// Where the helper has the canvas's port.
@@ -85,6 +87,7 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
     let styles = app.clone();
     let detecting = app.clone();
     let sketching = app.clone();
+    let snapshotting = app.clone();
     let started = serve(
         move |cursor| {
             if let Err(error) = app.emit(CURSOR_EVENT, cursor) {
@@ -94,10 +97,63 @@ pub(crate) async fn preview_canvas_port(app: AppHandle) -> Result<u16, ApiError>
         move |asked| write_styles(&styles, asked),
         move |asked| detect_design_system(&detecting, asked),
         move |asked| sketch(&sketching, asked),
+        move || snapshot(&snapshotting),
     )
     .map_err(|error| ApiError::internal(format!("The canvas couldn't start: {error}")))?;
     *port = Some(started);
     Ok(started)
+}
+
+/// The canvas view as it is on screen, as a PNG in base64 at the screen's own pixels, for
+/// the eyedropper's loupe (eyedropper.js) to sample. `screencapture` reads the view's
+/// rectangle: native snapshot APIs need `unsafe`, which this workspace forbids. macOS may ask
+/// for Screen Recording the first time; a refusal comes back as the reason.
+fn snapshot(app: &AppHandle) -> Result<String, ApiError> {
+    use base64::Engine as _;
+    let failed =
+        |error: tauri::Error| ApiError::internal(format!("The canvas couldn't be read: {error}"));
+    let view = app
+        .get_webview(crate::preview_view::LABEL)
+        .ok_or_else(|| ApiError::internal("The canvas isn't open."))?;
+    let window = view.window();
+    let scale = window.scale_factor().map_err(failed)?;
+    let inside = window
+        .inner_position()
+        .map_err(failed)?
+        .to_logical::<f64>(scale);
+    let at = view.position().map_err(failed)?.to_logical::<f64>(scale);
+    let size = view.size().map_err(failed)?.to_logical::<f64>(scale);
+    let file =
+        std::env::temp_dir().join(format!("mergetray-eyedropper-{}.png", std::process::id()));
+    let region = format!(
+        "-R{:.0},{:.0},{:.0},{:.0}",
+        inside.x + at.x,
+        inside.y + at.y,
+        size.width,
+        size.height
+    );
+    let output = mergetray_core::tools::process::Invocation::new(
+        std::path::Path::new("/usr/sbin/screencapture"),
+        "/usr/bin:/bin:/usr/sbin:/sbin",
+    )
+    .args(["-x", "-t", "png", &region])
+    .arg(file.to_string_lossy())
+    .timeout(Duration::from_secs(10))
+    .output()
+    .map_err(|error| ApiError::internal(format!("The screen couldn't be read: {error}")))?;
+    let read = std::fs::read(&file);
+    let _removed = std::fs::remove_file(&file);
+    if !output.success {
+        let said = output.stderr.trim().to_owned();
+        return Err(ApiError::internal(if said.is_empty() {
+            "The screen couldn't be read. MergeTray may need Screen Recording in System Settings → Privacy & Security.".to_owned()
+        } else {
+            format!("The screen couldn't be read: {said}")
+        }));
+    }
+    let bytes =
+        read.map_err(|error| ApiError::internal(format!("The screen couldn't be read: {error}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// The script for every page of the preview view. It acts only in a frame of
@@ -578,13 +634,40 @@ fn serve(
     on_styles: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
     on_detect: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
     on_sketch: impl Fn(&[u8]) -> Result<String, ApiError> + Clone + Send + 'static,
+    on_snapshot: impl Fn() -> Result<String, ApiError> + Clone + Send + 'static,
 ) -> std::io::Result<u16> {
     let passing = Arc::new(Mutex::new(HashMap::new()));
     listen(move |stream, port| {
         answer(
-            stream, port, &passing, &on_cursor, &on_styles, &on_detect, &on_sketch,
+            stream,
+            port,
+            &passing,
+            &Handlers {
+                cursor: &on_cursor,
+                styles: &on_styles,
+                detect: &on_detect,
+                sketch: &on_sketch,
+                snapshot: &on_snapshot,
+            },
         )
     })
+}
+
+/// A handler's answer: what it made, or why it couldn't.
+fn reply(done: Result<String, ApiError>) -> (&'static str, String) {
+    match done {
+        Ok(made) => ("200 OK", made),
+        Err(error) => ("422 Unprocessable Content", error.message),
+    }
+}
+
+/// What the canvas server does for each kind of ask.
+struct Handlers<'a, C, S, D, K, P> {
+    cursor: &'a C,
+    styles: &'a S,
+    detect: &'a D,
+    sketch: &'a K,
+    snapshot: &'a P,
 }
 
 /// The ports passing a page along, by the page's host name and port.
@@ -594,22 +677,28 @@ type Passing = Mutex<HashMap<(String, u16), u16>>;
 fn content_type(path: &str) -> &'static str {
     match path {
         "/edits.js" | "/pages.js" | "/panels.js" | "/system.js" | "/tokens.js"
-        | "/properties.js" | "/board.js" | "/sketches.js" => "text/javascript",
+        | "/properties.js" | "/board.js" | "/sketches.js" | "/toolbar.js" | "/eyedropper.js" => {
+            "text/javascript"
+        }
         "/properties.css" => "text/css",
         _ if path.starts_with("/library?") => "application/json",
         _ => "text/html",
     }
 }
 
-fn answer(
+fn answer<C, S, D, K, P>(
     mut stream: TcpStream,
     canvas: u16,
     passing: &Passing,
-    on_cursor: &impl Fn(&str),
-    on_styles: &impl Fn(&[u8]) -> Result<String, ApiError>,
-    on_detect: &impl Fn(&[u8]) -> Result<String, ApiError>,
-    on_sketch: &impl Fn(&[u8]) -> Result<String, ApiError>,
-) -> std::io::Result<()> {
+    handlers: &Handlers<'_, C, S, D, K, P>,
+) -> std::io::Result<()>
+where
+    C: Fn(&str),
+    S: Fn(&[u8]) -> Result<String, ApiError>,
+    D: Fn(&[u8]) -> Result<String, ApiError>,
+    K: Fn(&[u8]) -> Result<String, ApiError>,
+    P: Fn() -> Result<String, ApiError>,
+{
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut reader = BufReader::new(Read::by_ref(&mut stream));
@@ -635,6 +724,8 @@ fn answer(
     let styles = request.starts_with("POST /styles ") && asked.is_some();
     let detect = request.starts_with("POST /design-system ") && asked.is_some();
     let sketching = request.starts_with("POST /sketches ") && asked.is_some();
+    // The eyedropper's snapshot of the canvas as it is on screen: the canvas's alone to ask for.
+    let snapshotting = request.starts_with("POST /snapshot ") && asked.is_some();
     if styles || detect || sketching {
         let length = head
             .iter()
@@ -644,20 +735,13 @@ fn answer(
         let _read = reader.take(length.min(MAX_STYLES)).read_to_end(&mut sent)?;
     }
     let (status, body) = if styles {
-        match on_styles(&sent) {
-            Ok(edit) => ("200 OK", edit),
-            Err(error) => ("422 Unprocessable Content", error.message),
-        }
+        reply((handlers.styles)(&sent))
     } else if detect {
-        match on_detect(&sent) {
-            Ok(started) => ("200 OK", started),
-            Err(error) => ("422 Unprocessable Content", error.message),
-        }
+        reply((handlers.detect)(&sent))
     } else if sketching {
-        match on_sketch(&sent) {
-            Ok(answer) => ("200 OK", answer),
-            Err(error) => ("422 Unprocessable Content", error.message),
-        }
+        reply((handlers.sketch)(&sent))
+    } else if snapshotting {
+        reply((handlers.snapshot)())
     } else if path == "/" {
         ("200 OK", PAGE.to_owned())
     } else if path == "/edits.js" {
@@ -676,6 +760,10 @@ fn answer(
         ("200 OK", BOARD.to_owned())
     } else if path == "/sketches.js" {
         ("200 OK", SKETCHES.to_owned())
+    } else if path == "/toolbar.js" {
+        ("200 OK", TOOLBAR.to_owned())
+    } else if path == "/eyedropper.js" {
+        ("200 OK", EYEDROPPER.to_owned())
     } else if path == "/properties.css" {
         ("200 OK", PROPERTIES_STYLE.to_owned())
     } else if path.starts_with("/open?") && asked.is_some() {
@@ -697,7 +785,7 @@ fn answer(
     } else if let Some(cursor) = path.strip_prefix("/cursor?").filter(|name| is_cursor(name))
         && asked.is_some()
     {
-        on_cursor(cursor);
+        (handlers.cursor)(cursor);
         ("200 OK", String::new())
     } else {
         ("404 Not Found", String::new())
@@ -1008,6 +1096,10 @@ mod tests {
         Err(ApiError::internal("nothing to write"))
     }
 
+    fn no_snapshot() -> Result<String, ApiError> {
+        Err(ApiError::internal("No snapshot here."))
+    }
+
     fn no_detect(_: &[u8]) -> Result<String, ApiError> {
         Err(ApiError::internal("nothing to detect"))
     }
@@ -1043,7 +1135,7 @@ mod tests {
         assert!(key.len() >= 32, "{key}");
         // Anyone on this Mac can read the canvas page, so it doesn't carry
         // the key: the helper hands it to the canvas in the preview view.
-        let port = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let port = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         let page = get(port, "/");
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
         assert!(!page.contains(&key), "{page}");
@@ -1051,7 +1143,7 @@ mod tests {
 
     #[test]
     fn serves_the_canvas_and_nothing_else() {
-        let port = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let port = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         // An idle connection, as browsers open, doesn't hold up the page.
         let _idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let page = get(port, "/");
@@ -1113,7 +1205,7 @@ mod tests {
 
     #[test]
     fn the_canvas_reads_the_repos_design_system_from_its_dev_server() {
-        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         let library = |page: u16, header: &str| {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
             let request = format!(
@@ -1149,7 +1241,7 @@ mod tests {
     fn a_page_that_allows_framing_is_opened_directly() {
         let page = dev_server("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n");
         let answer = open(
-            serve(|_| (), no_styles, no_detect, no_detect).unwrap(),
+            serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap(),
             page,
             &asked("1"),
         );
@@ -1162,7 +1254,7 @@ mod tests {
         let page = dev_server(
             "HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'\r\n",
         );
-        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         let answer = open(canvas, page, &asked("1"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
         let shown = get(through, "/team?x=1");
@@ -1182,7 +1274,7 @@ mod tests {
     fn a_page_the_canvas_found_refused_is_passed_through_without_asking_it() {
         // A redirect may not carry the rule that the page it leads to does.
         let page = dev_server("HTTP/1.1 302 Found\r\nLocation: /in\r\n");
-        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         assert!(open(canvas, page, &asked("1")).ends_with("\r\n\r\n"));
         let answer = open(canvas, page, &asked("refused"));
         let through: u16 = answer.rsplit("\r\n").next().unwrap().parse().unwrap();
@@ -1192,7 +1284,7 @@ mod tests {
     #[test]
     fn other_sites_cannot_ask_and_a_server_not_listening_yet_can_be_asked_again() {
         let page = dev_server("HTTP/1.1 200 OK\r\nX-Frame-Options: DENY\r\n");
-        let canvas = serve(|_| (), no_styles, no_detect, no_detect).unwrap();
+        let canvas = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
         assert!(open(canvas, page, "").starts_with("HTTP/1.1 404 "));
         // Nor can anything else on this Mac without the key.
         assert!(open(canvas, page, "X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
@@ -1246,6 +1338,7 @@ mod tests {
                 _ => Err(ApiError::internal("The stream has no repository.")),
             },
             no_detect,
+            no_snapshot,
         )
         .unwrap();
         let send = |header: &str, body: &str| {
@@ -1284,6 +1377,7 @@ mod tests {
                 br#"{"ask":"list"}"# => Ok("[]".to_owned()),
                 _ => Err(ApiError::internal("This sketch is another repository's.")),
             },
+            no_snapshot,
         )
         .unwrap();
         let send = |header: &str, body: &str| {
@@ -1315,6 +1409,48 @@ mod tests {
         assert!(matches!(copy.ask, SketchWork::Copy));
         assert_eq!(copy.nodes, ["n1"]);
         assert_eq!(ask.ops.len(), 1);
+    }
+
+    #[test]
+    fn only_the_canvas_can_take_a_snapshot_for_the_eyedropper() {
+        let canvas = serve(
+            |_| (),
+            no_styles,
+            no_detect,
+            no_detect,
+            || Ok("iVBORw0KGgo=".to_owned()),
+        )
+        .unwrap();
+        let send = |header: &str| {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, canvas)).unwrap();
+            let request = format!(
+                "POST /snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n{header}\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _read = stream.read_to_string(&mut answer).unwrap_or_default();
+            answer
+        };
+        // Another site, or anything without the key, gets nothing of the screen.
+        assert!(send("X-Canvas: 1\r\n").starts_with("HTTP/1.1 404 "));
+        assert!(send("").starts_with("HTTP/1.1 404 "));
+        let taken = send(&asked("1"));
+        assert!(taken.starts_with("HTTP/1.1 200 "), "{taken}");
+        assert!(taken.ends_with("iVBORw0KGgo="), "{taken}");
+        let failing = serve(|_| (), no_styles, no_detect, no_detect, no_snapshot).unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, failing)).unwrap();
+        let request = format!(
+            "POST /snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n{}\r\n",
+            asked("1")
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _read = stream.read_to_string(&mut answer).unwrap_or_default();
+        // Why it couldn't, in so many words.
+        assert!(
+            answer.starts_with("HTTP/1.1 422 ") && answer.ends_with("No snapshot here."),
+            "{answer}"
+        );
     }
 
     #[test]
@@ -1357,6 +1493,7 @@ mod tests {
             },
             no_detect,
             no_detect,
+            no_snapshot,
         )
         .unwrap();
         let send = |header: &str, body: &str| {
@@ -1551,6 +1688,7 @@ mod tests {
             no_styles,
             no_detect,
             no_detect,
+            no_snapshot,
         )
         .unwrap();
         let say = |cursor: &str, header: &str| {

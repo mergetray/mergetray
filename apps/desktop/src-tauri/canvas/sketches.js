@@ -13,16 +13,29 @@
   const B = globalThis.sketchBoard;
   const KEY = typeof window.mergetrayCanvasKey === "string" ? window.mergetrayCanvasKey : null;
   const HEADERS = { "X-Canvas": "1", "X-Canvas-Key": KEY ?? "" };
-  const KINDS = { frame: "Frame", rect: "Rectangle", ellipse: "Ellipse", text: "Text", instance: "Instance" };
-  const TOOLS = [
-    ["move", "Move", "V"],
-    ["frame", "Frame", "F"],
-    ["rect", "Rectangle", "R"],
-    ["ellipse", "Ellipse", "O"],
-    ["text", "Text", "T"],
-    ["hand", "Hand", "H"],
+  const KINDS = { frame: "Frame", rect: "Rectangle", ellipse: "Ellipse", text: "Text", instance: "Instance", line: "Line", polygon: "Polygon", star: "Star" };
+  // The tool bar's groups (toolbar.js), as a page's tools are in canvas.html.
+  const NOT_YET = "Not in sketches yet";
+  const TOOL_GROUPS = [
+    { name: "Move", tools: [{ id: "move", name: "Move", key: "V" }, { id: "hand", name: "Hand", key: "H" }] },
+    { name: "Frame", tools: [{ id: "frame", name: "Frame", key: "F" }] },
+    {
+      name: "Shapes",
+      tools: [
+        { id: "rect", name: "Rectangle", key: "R" },
+        { id: "line", name: "Line", key: "L" },
+        // An arrowhead needs an SVG marker with an id a copy would share; an image needs its file kept with the sketch.
+        { id: "arrow", name: "Arrow", key: "⇧L", disabled: NOT_YET },
+        { id: "ellipse", name: "Ellipse", key: "O" },
+        { id: "polygon", name: "Polygon" },
+        { id: "star", name: "Star" },
+        { id: "image", name: "Image/video…", key: "⇧⌘K", disabled: NOT_YET },
+      ],
+    },
+    { name: "Text", tools: [{ id: "text", name: "Text", key: "T" }] },
   ];
-  const KEYS = Object.fromEntries(TOOLS.map(([tool, , key]) => [key.toLowerCase(), tool]));
+  // What the drawing tools make.
+  const DRAWN = new Set(["frame", "rect", "ellipse", "line", "polygon", "star"]);
   const SIDES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
   // The selection's box and handles while a layer is being moved: hidden for
   // now, back once the drop settles. True shows them during the move again.
@@ -53,8 +66,29 @@
     #sketch-actions p { margin: 0; font-size: 12px; color: var(--quiet); }
     #sketch-actions p.error { color: #d33; white-space: pre-wrap; }
     #sketch-actions .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
-    #rows .row.drop-into { box-shadow: inset 0 0 0 1.5px var(--on); border-radius: 6px; }
-    #rows .row.drop-before { box-shadow: inset 0 2px 0 var(--on); }
+    /* Dragging rows in Layers: the others slide (translate, over the canvas's transform), a gap
+       shows where the row lands and how deep, and the row itself follows the pointer, lifted. */
+    #rows.rows-dragging .row { transition: transform 260ms var(--ease), translate 150ms cubic-bezier(0.2, 0.9, 0.25, 1), background-color 120ms, box-shadow 120ms; }
+    #rows.rows-settle .row, #rows.calm .row, #rows.calm .row-gap { transition: none !important; }
+    #rows .row.row-held { opacity: 0; pointer-events: none; }
+    #rows .row.drop-into { box-shadow: inset 0 0 0 1.5px var(--on); border-radius: 6px; background: color-mix(in srgb, var(--on) 12%, transparent); }
+    #rows .row-gap { position: absolute; top: 0; left: calc(8px + var(--gap-indent, 0px)); right: 8px; height: var(--row, 32px); border-radius: 6px; pointer-events: none;
+      background: color-mix(in srgb, var(--on) 9%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--on) 30%, transparent);
+      transition: transform 150ms cubic-bezier(0.2, 0.9, 0.25, 1), left 120ms cubic-bezier(0.3, 1.4, 0.5, 1); }
+    .row-ghost { position: fixed !important; z-index: 30; margin: 0; pointer-events: none; border-radius: 7px; background: var(--panel); color: var(--text);
+      box-shadow: 0 12px 30px rgb(0 0 0 / 0.22), 0 2px 8px rgb(0 0 0 / 0.12); scale: 1.03; rotate: -1.2deg; opacity: 0.97;
+      transition: scale 160ms cubic-bezier(0.34, 1.45, 0.64, 1), rotate 160ms, box-shadow 160ms; }
+    .row-ghost.gliding { transition: translate 190ms cubic-bezier(0.22, 1, 0.36, 1), scale 190ms, rotate 190ms, box-shadow 190ms; scale: 1; rotate: 0deg;
+      box-shadow: 0 0 0 rgb(0 0 0 / 0); }
+    .row-ghost.calm, .row-ghost.calm.gliding { transition: none; scale: 1; rotate: 0deg; }
+    /* Several rows: a stack, with how many. */
+    .row-ghost.stack::after { content: ""; position: absolute; inset: 0; z-index: -1; translate: 4px 4px; border-radius: inherit; background: var(--panel);
+      box-shadow: 0 2px 8px rgb(0 0 0 / 0.14); }
+    .row-ghost .count { position: absolute; right: 8px; top: 7px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--on); color: #fff;
+      font: 600 11px/18px system-ui, sans-serif; text-align: center; }
+    @keyframes row-landed { from { background: color-mix(in srgb, var(--on) 30%, transparent); } to { background: transparent; } }
+    #rows .row.row-landed { animation: row-landed 700ms ease-out; }
+    @media (prefers-reduced-motion: reduce) { #rows .row.row-landed { animation: none; } }
     body.sketching #pages [aria-current="true"] { background: transparent; }
 
     #board { position: fixed; inset: 0; overflow: hidden; touch-action: none; outline: none; cursor: default;
@@ -103,15 +137,16 @@
     /* The kind's icon, as Layers draws it (canvas.html .side svg). */
     #board-marks .label svg { width: 14px; height: 14px; margin-right: 4px; vertical-align: -3px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
     #board-marks .label.chip { padding: 1px 6px; border-radius: 4px; background: var(--on); color: #fff; pointer-events: none; }
+    /* The selection's size, centered under its box: the same size at any zoom. */
+    #board-marks .size { padding: 1px 5px; border-radius: 4px; background: var(--on); color: #fff; font: 500 11px/16px system-ui, sans-serif;
+      white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
     #board-marks .tip { padding: 2px 7px; border-radius: 4px; background: var(--panel); color: var(--text); border: 1px solid var(--line); font-size: 11px; white-space: nowrap; }
     #board-marks .editor { pointer-events: auto; outline: none; white-space: pre; cursor: text; -webkit-user-select: text; user-select: text; transform-origin: 0 0; }
     #board-note { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); max-width: 420px; padding: 14px 18px; border-radius: 10px;
       background: var(--panel); border: 1px solid var(--line); color: var(--text); font-size: 13px; line-height: 1.45; text-align: center; }
-    #board-tools { position: fixed; z-index: 3; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; gap: 2px; padding: 5px;
-      background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 16px rgb(0 0 0 / 0.15); }
-    #board-tools button { min-height: 0; height: 28px; padding: 0 10px; font-size: 12px; border-color: transparent; }
-    #board-tools button[aria-pressed="true"] { background: color-mix(in srgb, var(--on) 16%, transparent); }
-    #board-tools kbd { margin-left: 4px; font: inherit; color: var(--quiet); }
+    /* The tool bar itself is toolbar.js's: one dark bar of tool groups. */
+    #board-tools { position: fixed; z-index: 3; left: 50%; bottom: 16px; transform: translateX(-50%); }
+    #board-tools[hidden] { display: none; }
     #sketch-convert .error { color: #d33; font-size: 12px; margin: 0 16px 10px; white-space: pre-wrap; }
     #sketch-convert { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: rgb(0 0 0 / 0.3); }
     #sketch-convert .dialog { width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 40px); overflow: auto; display: grid; gap: 12px; padding: 18px;
@@ -127,6 +162,20 @@
   /* State */
   const params = () => new URLSearchParams(location.hash.slice(1));
   const streamId = () => params().get("stream") ?? "";
+  // The sketch open when the Design tab was left: the app keeps the canvas's
+  // address for each stream, so it opens again. Read now, before the canvas's
+  // own script rewrites the address.
+  let resume = params().get("sketch");
+  let ownHash = null; // the address sayOpen last wrote, until a hashchange comes
+  /** Says in the address which sketch is open, or that none is. */
+  function sayOpen(id) {
+    const next = params();
+    if ((next.get("sketch") ?? null) === id) return;
+    if (id) next.set("sketch", id);
+    else next.delete("sketch");
+    history.replaceState(history.state, "", `#${next}`);
+    ownHash = location.hash;
+  }
   let sketches = [];
   let listFailed = "";
   let openId = null; // the sketch on the board
@@ -145,6 +194,7 @@
   let hovered = null;
   let editing = null; // { id, element, before, fresh }
   let gesture = null; // what the pointer is doing, for paint()
+  let drawShift = null; // while drawing: told of Shift going down or up, from the board's key handling
   let pending = []; // layers drawn, until the page shows them: { id, box, kind }
   let error = "";
   const view = { x: 0, y: 0, zoom: 1, placed: false };
@@ -197,13 +247,9 @@
   const boardEl = el("div", { id: "board", tabIndex: -1 }, world, marks);
   boardEl.hidden = true;
   const note = el("div", { id: "board-note", hidden: true });
-  const toolbar = el("div", { id: "board-tools", role: "toolbar", hidden: true });
-  toolbar.setAttribute("aria-label", "Sketch tools");
-  for (const [name, label, key] of TOOLS) {
-    const button = el("button", { type: "button", className: "button", title: `${label} (${key})` }, label, el("kbd", { textContent: key }));
-    button.dataset.tool = name;
-    toolbar.append(button);
-  }
+  const toolbar = el("div", { id: "board-tools", hidden: true });
+  const tools = window.createToolbar({ label: "Sketch tools", groups: TOOL_GROUPS, current: () => tool, pick: (next) => setTool(next) });
+  toolbar.append(tools.element);
   // What only a sketch has, at the top of the normal properties panel: its
   // actions, and what a draft can't take. The fields below are the inspector's own.
   const actions = el("section", { id: "sketch-actions", hidden: true });
@@ -226,6 +272,7 @@
   const intoChip = mark("label chip");
   const insertBar = mark("bar");
   const tip = mark("tip");
+  const sizeBadge = mark("size");
   const selectionBoxes = Array.from({ length: MOST_SELECTED }, () => mark("box"));
   const handles = SIDES.map((side) => {
     const handle = mark("handle");
@@ -316,6 +363,16 @@
       const y = side.includes("n") ? handleBox.y : side.includes("s") ? handleBox.y + handleBox.h : handleBox.y + handleBox.h / 2;
       put(handle, { x, y }, { size: false });
     });
+    // The size under the selection: it follows a move (the box itself is hidden then) and a resize.
+    const sized = editing ? null : (handleBox ?? ((moving || gesture?.drawing) && selected.length ? unionOf(selected) : null));
+    if (sized) {
+      const text = B.sizeLabel(sized);
+      if (sizeBadge.textContent !== text) sizeBadge.textContent = text;
+      const at = B.toScreen(view, { x: sized.x + sized.w / 2, y: sized.y + sized.h });
+      sizeBadge.hidden = false;
+      // Centered on the box's middle, a little under its bottom edge.
+      sizeBadge.style.transform = `translate(${Math.round(at.x)}px, ${Math.round(at.y + 6)}px) translateX(-50%)`;
+    } else sizeBadge.hidden = true;
     const into = gesture?.into ? liveBox(gesture.into) : null;
     put(intoBox, into);
     if (into) {
@@ -417,6 +474,11 @@
     // asked for, on the layers selected then, is written (canvas.html checks it).
     if (data.type === "step") return takeStep(window.mergetrayCanvas?.checkStep?.(data.edit, data.changes ?? []) ?? []);
     if (data.type === "board-selected") {
+      // Text being typed is the selection: the page, which hasn't caught up (a new text not
+      // rendered yet, or hidden under the editor), doesn't end the typing.
+      if (editing) return;
+      // A move from Layers rendering: the page's "nothing selected" meanwhile isn't a choice.
+      if (keeping && !data.node && performance.now() < keeping.until) return;
       // A layer we selected that the page hasn't rendered yet stays selected.
       if (!data.node && selected.length && pendingOf(selected[0])) return;
       if ((data.node ?? null) !== (selected[0] ?? null)) select(data.node ?? null, false, { fromBoard: true });
@@ -426,6 +488,7 @@
       hovered = data.box?.node ?? null;
       return paintSoon();
     }
+    if (data.type === "board-fonts") return addPageFonts(data.faces);
     if (data.type !== "board") return;
     if (data.missing) {
       pageState = "missing";
@@ -449,7 +512,16 @@
     // The page has rendered: a slot move's boxes are the real ones again.
     slotting = false;
     items = B.flatten(board?.drafts ?? [], boxes);
+    // The layers kept through a move in Layers have rendered where they went: selected there again.
+    if (keeping?.written && keeping.ids.every((id) => boxes[id])) {
+      const { ids } = keeping;
+      keeping = null;
+      selected = ids;
+      toPage({ type: "board-select", node: ids[0], nodes: ids });
+      drawActions();
+    }
     if (editing?.waiting && boxes[editing.id]) startEditing(editing.id, editing.selectAll, editing.fresh);
+    else if (editor && editing && boxes[editing.id]) styleEditor(fonts[editing.id] ?? {}, boxes[editing.id]);
     paintSoon();
   });
   const toPage = (message) => frame.contentWindow?.postMessage({ canvas: true, ...message }, pageUrl ? new URL(pageUrl).origin : "*");
@@ -626,6 +698,10 @@
       listFailed = caught instanceof Error ? caught.message : String(caught);
     }
     drawList();
+    // Back where it was left, when that sketch is still open in this stream.
+    const back = resume;
+    resume = null;
+    if (back && !isOpen() && sketches.some((each) => each.id === back && each.openInStreamId === streamId())) await openSketch(back);
   }
   let renaming = null;
   let dragging = null;
@@ -757,6 +833,7 @@
       listFailed = "";
       setBoard(next);
       show(true);
+      sayOpen(id);
       await loadPage();
     } catch (caught) {
       listFailed = String(caught.message ?? caught);
@@ -774,6 +851,7 @@
       items = [];
       frame.removeAttribute("src");
       pageUrl = null;
+      sayOpen(null);
     }
     document.body.classList.toggle("sketching", on);
     boardEl.hidden = !on;
@@ -799,6 +877,10 @@
     true,
   );
   addEventListener("hashchange", () => {
+    // The address `sayOpen` just wrote, which some engines report as a change: nothing to read again.
+    const own = location.hash === ownHash;
+    ownHash = null;
+    if (own) return;
     readSketches();
     if (isOpen()) loadPage();
   });
@@ -808,12 +890,12 @@
     boardEl.className = [
       tool === "hand" && "hand",
       spacing && "spacing",
-      ["frame", "rect", "ellipse"].includes(tool) && "drawing",
+      DRAWN.has(tool) && "drawing",
       tool === "text" && "texting",
     ]
       .filter(Boolean)
       .join(" ");
-    for (const button of toolbar.children) button.setAttribute("aria-pressed", String(button.dataset.tool === tool));
+    tools.update();
   }
   function setTool(next) {
     finishEditing();
@@ -821,22 +903,42 @@
     drawTools();
     boardEl.focus();
   }
-  toolbar.addEventListener("click", (event) => {
-    const button = event.target.closest("button[data-tool]");
-    if (button) setTool(button.dataset.tool);
-  });
 
-  /* Layers: the normal list, showing the board's rows; dragging one moves the layer. */
+  /* Layers: the normal list, showing the board's rows; dragging rows moves their layers. */
+  // With the pointer, not the web view's drag and drop. The row lifts and follows the pointer;
+  // the others slide apart (the `translate` property, on top of the `transform` the canvas
+  // places them with) to open a gap where it'll land, as deep as it'll be; let go, it glides
+  // into the gap and settles once the move renders. The arithmetic is board.js's (rowDropAt).
   const rowsEl = $("rows");
-  let layerDrag = null;
-  const clearDrops = () => {
-    for (const each of rowsEl?.querySelectorAll(".drop-into, .drop-before") ?? []) each.classList.remove("drop-into", "drop-before");
-  };
+  const treeEl = $("tree");
+  let rowDrag = null; // a press on a row, then the drag it becomes
+  // What's selected, by layer id, while a layer moved in Layers renders in its new place.
+  let keeping = null; // { ids, until, written }
+  let rowDragged = false; // the click that ends a drag doesn't select
+  const GLIDE_MS = 190;
+  const rowOf = (node) => rowsEl?.querySelector(`.row[data-node="${CSS.escape(node)}"]`) ?? null;
+  /** The rows on screen, each at its place in the list as the canvas placed it (not as it's slid). */
+  function readRows(height) {
+    const list = rowsEl.getBoundingClientRect();
+    return [...rowsEl.querySelectorAll(".row[data-node]")]
+      .map((row) => {
+        const placed = /translateY\(([-\d.]+)px\)/.exec(row.style.transform);
+        const at = placed ? Math.round(Number(placed[1]) / height) : Math.round((row.getBoundingClientRect().top - list.top) / height);
+        const indent = (row.querySelector(".in")?.getBoundingClientRect().right ?? list.left) - list.left;
+        return { node: row.dataset.node, at, depth: byId(row.dataset.node)?.depth ?? 0, open: row.getAttribute("aria-expanded") === "true", indent, element: row };
+      })
+      .sort((one, other) => one.at - other.at);
+  }
   // Shift- or ⌘-click a row: that layer joins the selection, or leaves it.
   rowsEl?.addEventListener(
     "click",
     (event) => {
       const row = event.target.closest?.(".row");
+      if (rowDragged) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
       if (!isOpen() || !row?.dataset.node || !(event.shiftKey || event.metaKey) || event.target.closest(".acts, .turn")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -844,51 +946,261 @@
     },
     true,
   );
-  rowsEl?.addEventListener("dragstart", (event) => {
-    if (!isOpen()) return;
-    layerDrag = event.target.closest?.(".row")?.dataset.node ?? null;
-    if (layerDrag) event.dataTransfer?.setData("text/plain", layerDrag);
-  });
-  rowsEl?.addEventListener("dragover", (event) => {
+  rowsEl?.addEventListener("pointerdown", (event) => {
     const row = event.target.closest?.(".row");
-    if (!isOpen() || !row || !layerDrag || row.dataset.node === layerDrag) return;
-    event.preventDefault();
-    const target = byId(row.dataset.node);
-    const middle = Math.abs(event.offsetY - row.offsetHeight / 2) < row.offsetHeight / 4;
-    clearDrops();
-    row.classList.add(target?.kind === "frame" && middle ? "drop-into" : "drop-before");
+    if (!isOpen() || rowDrag?.moved || event.button !== 0 || !row?.dataset.node || event.shiftKey || event.metaKey || event.target.closest(".acts, .turn")) return;
+    rowDrag = { id: row.dataset.node, x: event.clientX, y: event.clientY, moved: false };
   });
-  rowsEl?.addEventListener("dragleave", (event) => event.target.closest?.(".row")?.classList.remove("drop-into", "drop-before"));
-  rowsEl?.addEventListener("dragend", () => {
-    clearDrops();
-    layerDrag = null;
+  /** The press becomes a drag: the row (with the others selected, as a stack) lifts. */
+  function liftRows(drag) {
+    const height = rowOf(drag.id)?.getBoundingClientRect().height || 32;
+    const moving = selected.includes(drag.id) && selected.length > 1 ? B.outermost(items, selected).filter((id) => byId(id)) : [drag.id];
+    const dragged = B.within(items, moving);
+    const rows = readRows(height);
+    const held = rows.find((row) => row.node === drag.id);
+    const origin = rowOf(drag.id);
+    if (!held || !origin) return false;
+    const before = rows.filter((row) => dragged.has(row.node) && row.at < held.at).length;
+    const gap = { at: held.at - before, depth: held.depth };
+    const still = calm.matches;
+    const box = origin.getBoundingClientRect();
+    const ghost = origin.cloneNode(true);
+    ghost.removeAttribute("id");
+    ghost.className = `row row-ghost${moving.length > 1 ? " stack" : ""}${still ? " calm" : ""}`;
+    Object.assign(ghost.style, { transform: "none", translate: "0px 0px", left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px`, height: `${box.height}px` });
+    if (moving.length > 1) ghost.append(el("span", { className: "count", textContent: String(moving.length) }));
+    document.body.append(ghost);
+    for (const row of rows) if (dragged.has(row.node)) row.element.classList.add("row-held");
+    rowsEl.classList.add("rows-dragging");
+    rowsEl.classList.toggle("calm", still);
+    const gapEl = el("div", { className: "row-gap" });
+    rowsEl.append(gapEl);
+    Object.assign(drag, { moved: true, moving, dragged, height, gap, origin: gap, depth: held.depth, ghost, gapEl, box, drop: null, outside: false, pointer: { x: drag.x, y: drag.y }, step: Number.parseFloat(getComputedStyle(rowsEl).getPropertyValue("--step")) || 14 });
+    showRows(drag);
+    scrollWhileNear(drag);
+    return true;
+  }
+  /** The others slid to open the gap, the gap at its depth, a frame being dropped into lit. */
+  function showRows(drag) {
+    const rows = readRows(drag.height);
+    const offsets = B.rowOffsets(rows, drag.dragged, drag.gap.at);
+    for (const row of rows) {
+      if (drag.dragged.has(row.node)) {
+        row.element.classList.add("row-held");
+        continue;
+      }
+      const by = offsets[row.node] ?? 0;
+      row.element.style.translate = by ? `0px ${by * drag.height}px` : "";
+      row.element.classList.toggle("drop-into", drag.drop?.zone === "into" && drag.drop.target === row.node);
+    }
+    drag.gapEl.style.transform = `translateY(${drag.gap.at * drag.height}px)`;
+    drag.gapEl.style.setProperty("--gap-indent", `${drag.gap.depth * drag.step}px`);
+  }
+  /** Where the pointer says the rows go now. */
+  function followRows(drag, { clientX, clientY }) {
+    drag.pointer = { x: clientX, y: clientY };
+    drag.ghost.style.translate = `${clientX - drag.x}px ${clientY - drag.y}px`;
+    const tree = treeEl?.getBoundingClientRect();
+    // Taken well outside the list: let go there, it goes back.
+    drag.outside = Boolean(tree && tree.width > 0 && (clientX < tree.left - 32 || clientX > tree.right + 32 || clientY < tree.top - 32 || clientY > tree.bottom + 32));
+    const list = rowsEl.getBoundingClientRect();
+    const rows = readRows(drag.height);
+    const y = (clientY - list.top) / drag.height;
+    let found = drag.outside ? null : B.rowDropAt({ rows, items, moving: drag.moving, dragged: drag.dragged, gap: drag.gap, y, x: clientX - list.left, step: drag.step });
+    if (found === null && !drag.outside) {
+      // Over the rows, where nothing would change: back to where it came from. Past them: as it was.
+      const kept = rows.filter((row) => !drag.dragged.has(row.node));
+      const over = kept.length && y >= 0 && y < kept.length + 1;
+      if (!over) found = "same";
+    }
+    if (found === "same") return;
+    if (found) {
+      drag.drop = found;
+      drag.gap = found.gap;
+    } else {
+      drag.drop = null;
+      drag.gap = drag.origin;
+    }
+    expandSoon(drag);
+    showRows(drag);
+  }
+  /** A closed frame held over for a moment opens, so the layer can go in among its layers. */
+  function expandSoon(drag) {
+    const frame = drag.drop?.zone === "into" ? drag.drop.target : null;
+    if (frame === drag.expanding) return;
+    clearTimeout(drag.expandTimer);
+    drag.expanding = frame;
+    if (!frame || rowOf(frame)?.getAttribute("aria-expanded") !== "false") return;
+    drag.expandTimer = setTimeout(() => {
+      if (rowDrag !== drag || drag.expanding !== frame) return;
+      rowOf(frame)?.querySelector(".turn")?.click();
+      // Its layers come in as the tree redraws: the rows slide for them then.
+      setTimeout(() => rowDrag === drag && followRows(drag, { clientX: drag.pointer.x, clientY: drag.pointer.y }), 180);
+    }, 500);
+  }
+  /** Near the list's top or bottom edge it scrolls, faster nearer the edge, while the pointer waits there. */
+  function scrollWhileNear(drag) {
+    const tick = () => {
+      if (rowDrag !== drag) return;
+      const tree = treeEl?.getBoundingClientRect();
+      if (tree && tree.height > 0) {
+        const edge = 28;
+        const up = tree.top + edge - drag.pointer.y;
+        const down = drag.pointer.y - (tree.bottom - edge);
+        const by = up > 0 ? -Math.min(1, up / edge) * 12 : down > 0 ? Math.min(1, down / edge) * 12 : 0;
+        if (by) {
+          const was = treeEl.scrollTop;
+          treeEl.scrollTop += by;
+          if (treeEl.scrollTop !== was) followRows(drag, { clientX: drag.pointer.x, clientY: drag.pointer.y });
+        }
+      }
+      drag.scrolling = requestAnimationFrame(tick);
+    };
+    drag.scrolling = requestAnimationFrame(tick);
+  }
+  /** Everything the drag put on the list comes off. `instantly`: no slide back (the move has rendered). */
+  function clearRows(drag, instantly) {
+    if (instantly) rowsEl.classList.add("rows-settle");
+    for (const row of rowsEl.querySelectorAll(".row")) {
+      row.style.translate = "";
+      row.classList.remove("row-held", "drop-into");
+    }
+    drag.gapEl.remove();
+    const done = () => rowsEl.classList.remove("rows-dragging", "rows-settle", "calm");
+    if (instantly) requestAnimationFrame(done);
+    else setTimeout(done, calm.matches ? 0 : GLIDE_MS);
+  }
+  /** Back where it came from: the rows slide back, and the row glides home. */
+  function cancelRows(drag) {
+    if (rowDrag === drag) rowDrag = null;
+    cancelAnimationFrame(drag.scrolling);
+    clearTimeout(drag.expandTimer);
+    drag.ghost.classList.add("gliding");
+    drag.ghost.style.translate = "0px 0px";
+    for (const row of rowsEl.querySelectorAll(".row")) if (!drag.dragged.has(row.dataset.node)) row.style.translate = "";
+    drag.gapEl.remove();
+    setTimeout(() => {
+      drag.ghost.remove();
+      for (const row of rowsEl.querySelectorAll(".row-held")) row.classList.remove("row-held");
+      rowsEl.classList.remove("rows-dragging", "calm");
+    }, calm.matches ? 0 : GLIDE_MS);
+  }
+  /** Let go over a place: it glides into the gap, is written, and settles once the move renders. */
+  function dropRows(drag) {
+    rowDrag = null;
+    cancelAnimationFrame(drag.scrolling);
+    clearTimeout(drag.expandTimer);
+    const ops = drag.drop.ops
+      .map(({ node, parent, index }) => {
+        const item = byId(node);
+        return item ? layerOp(item, { parent, index }) : null;
+      })
+      .filter(Boolean);
+    const list = rowsEl.getBoundingClientRect();
+    drag.ghost.classList.add("gliding");
+    drag.ghost.style.translate = `${(drag.gap.depth - drag.depth) * drag.step}px ${list.top + drag.gap.at * drag.height - drag.box.top}px`;
+    // The moved layers stay selected (with the others selected), by their ids: their elements
+    // can be made again, after the old ones go, as the move renders.
+    if (!drag.moving.every((id) => selected.includes(id))) select(drag.id);
+    const kept = { ids: [...selected], until: performance.now() + 4000, written: false };
+    keeping = kept;
+    let settled = false;
+    const settle = (failed = false) => {
+      if (settled) return;
+      settled = true;
+      watching.disconnect();
+      clearTimeout(fallback);
+      if (failed) return cancelRows(drag);
+      clearRows(drag, true);
+      drag.ghost.remove();
+      // Its selected highlight, once, where it landed.
+      for (const id of drag.moving) {
+        const row = rowOf(id);
+        row?.classList.add("row-landed");
+        setTimeout(() => row?.classList.remove("row-landed"), 800);
+      }
+    };
+    // The canvas placing the rows again is the move rendered: the slides come off in that same frame.
+    const watching = new MutationObserver(() => settle());
+    watching.observe(rowsEl, { childList: true, subtree: true, attributes: true, attributeFilter: ["style"] });
+    const fallback = setTimeout(() => settle(), 3000);
+    write(ops).then((done) => {
+      if (done === null) settle(true);
+      if (keeping !== kept) return;
+      // Refused: nothing moves. Written: the next render has it where it went.
+      if (done === null) keeping = null;
+      else kept.written = true;
+    });
+  }
+  addEventListener("pointermove", (event) => {
+    if (!rowDrag) return;
+    // The button came up outside the web view, so no `pointerup` came: the drag is over.
+    if (event.buttons === 0) return endRowDrag(event);
+    if (!rowDrag.moved) {
+      if (Math.hypot(event.clientX - rowDrag.x, event.clientY - rowDrag.y) < 4) return;
+      if (!liftRows(rowDrag)) {
+        rowDrag = null;
+        return;
+      }
+    }
+    followRows(rowDrag, event);
   });
-  rowsEl?.addEventListener("drop", (event) => {
-    const row = event.target.closest?.(".row");
-    if (!isOpen() || !row || !layerDrag) return;
-    event.preventDefault();
-    const into = row.classList.contains("drop-into");
-    clearDrops();
-    const moving = byId(layerDrag);
-    const target = byId(row.dataset.node);
-    layerDrag = null;
-    if (!moving || !target || B.within(items, [moving.id]).has(target.id)) return;
-    write([layerMove(moving, target, into)].filter(Boolean));
-  });
-  /** The move for a row dropped onto a frame's row, or before another row. */
-  function layerMove(moving, target, into) {
-    const parentId = into ? target.id : target.parent;
+  const endRowDrag = (event) => {
+    const drag = rowDrag;
+    if (!drag) return;
+    if (!drag.moved) {
+      rowDrag = null;
+      return;
+    }
+    rowDragged = true;
+    setTimeout(() => (rowDragged = false), 0);
+    if (event.type !== "pointerup" || drag.outside || !drag.drop) return cancelRows(drag);
+    dropRows(drag);
+  };
+  addEventListener("pointerup", endRowDrag);
+  addEventListener("pointercancel", endRowDrag);
+  addEventListener(
+    "keydown",
+    (event) => {
+      if (!isOpen()) return;
+      // Esc while dragging: it goes back.
+      if (rowDrag?.moved && event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return cancelRows(rowDrag);
+      }
+      // ⌥↑ and ⌥↓: the selected layers up or down Layers (forward or back), the rows sliding as it redraws.
+      if (event.altKey && !event.metaKey && !event.ctrlKey && (event.key === "ArrowUp" || event.key === "ArrowDown") && selected.length && !editing) {
+        if (event.target.closest?.("input, textarea, select")) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const written = restackSelection(event.key === "ArrowUp" ? "forward" : "backward");
+        if (!written) return;
+        const kept = { ids: [...selected], until: performance.now() + 4000, written: false };
+        keeping = kept;
+        written.then((done) => {
+          if (keeping !== kept) return;
+          if (done === null) keeping = null;
+          else kept.written = true;
+        });
+      }
+    },
+    true,
+  );
+  /** The move for a layer dropped in Layers: into a frame or onto the board, stacked at `index`. */
+  function layerOp(moving, { parent, index }) {
     const box = boxes[moving.id];
-    if (!parentId) return { type: "move", node: moving.id, parent: null, index: null, x: Math.round(box?.x ?? 0), y: Math.round(box?.y ?? 0) };
-    const parent = byId(parentId);
-    const siblings = parent.children.filter((id) => id !== moving.id);
-    // Rows show the top of the stack first, so "before" a row is after it in code.
-    const index = into ? siblings.length : siblings.indexOf(target.id) + 1;
-    const at = box && boxes[parentId] ? B.clampInto(box, boxes[parentId]) : { x: 0, y: 0 };
-    return { type: "move", node: moving.id, parent: parentId, index, x: at.x, y: at.y };
+    if (!parent) {
+      // On the board already: it keeps its place; out of a frame: where it shows now.
+      const at = moving.parent ? box : placedDraft(moving.id);
+      return { type: "move", node: moving.id, parent: null, index, x: Math.round(at?.x ?? 0), y: Math.round(at?.y ?? 0) };
+    }
+    const at = box && boxes[parent] ? B.clampInto(box, boxes[parent]) : { x: 0, y: 0 };
+    return { type: "move", node: moving.id, parent, index, x: at.x, y: at.y };
   }
 
   function select(id, adding = false, { fromBoard = false } = {}) {
+    keeping = null;
     finishEditing();
     flushSteps();
     if (id === null) selected = [];
@@ -916,12 +1228,32 @@
   let unsupported = [];
   const REST = 300; // ms, so sliding a value writes once
   function takeStep(changes) {
+    const touched = new Set();
     for (const { node, name, after } of changes) {
       if (!node) continue;
+      touched.add(node);
+      if (editor && editing?.id === node && EDITOR_STYLE.has(name)) {
+        if (after) editor.style.setProperty(name, name === "font-family" ? editorFamily(after) : after);
+        else editor.style.removeProperty(name);
+      }
       const now = steps.get(node) ?? {};
       now[name] = after ?? null;
       steps.set(node, now);
     }
+    // A stroke edited on several layers: one that had none gets the rest of one too (board.js
+    // strokeFill), shown at once and written with the edit, so the preview and the write agree.
+    const selection = selected.map(byId).filter(Boolean);
+    const shown = [];
+    for (const node of touched) {
+      const item = byId(node);
+      const now = steps.get(node);
+      if (!item || !now) continue;
+      const added = Object.entries(B.strokeFill(item, now, selection)).filter(([name]) => !(name in now));
+      if (!added.length) continue;
+      Object.assign(now, Object.fromEntries(added));
+      shown.push({ id: node, style: Object.fromEntries(added) });
+    }
+    if (shown.length) toPage({ type: "board-preview", layers: shown });
     clearTimeout(stepTimer);
     stepTimer = setTimeout(flushSteps, REST);
   }
@@ -968,6 +1300,14 @@
     return write(ops);
   }
 
+  /** A header's action: a full-width button in the panel's own look, with its icon (properties.css). */
+  function headerAction(icon, label, keys = "") {
+    const made = el("button", { type: "button", className: "header-action", title: keys ? `${label} (${keys})` : label });
+    if (window.mergetrayLayerIcon) made.append(window.mergetrayLayerIcon(icon));
+    made.append(label);
+    return made;
+  }
+
   /** The sketch's own part of the properties panel. */
   function drawActions() {
     if (!isOpen()) return;
@@ -1002,15 +1342,16 @@
       parts.push(el("p", { textContent: "Select a layer to change it. Hold ⌥ while dragging to put a layer inside a frame." }));
     }
     if (chosen.length > 1) {
-      const loose = chosen.every((item) => !item.parent && boxes[item.id]);
-      const framing = el("button", { type: "button", className: "button", textContent: "Frame selection", disabled: !loose, title: "⌥⌘G" });
-      framing.addEventListener("click", frameSelected);
-      buttons.append(framing);
-      if (!loose) parts.push(el("p", { textContent: "Frame selection frames layers on the board itself." }));
+      const { chosen: framing, why } = framable();
+      const button = headerAction("frame", "Frame selection", "⌥⌘G");
+      button.disabled = !framing;
+      button.addEventListener("click", frameSelected);
+      buttons.append(button);
+      if (why) parts.push(el("p", { textContent: why }));
     }
     // Convert is for a frame.
     if (chosen.length === 1 && chosen[0].kind === "frame") {
-      const convert = el("button", { type: "button", className: "button", textContent: "Convert to component" });
+      const convert = headerAction("component", "Convert to component");
       convert.addEventListener("click", () => startConvert(chosen[0]));
       buttons.append(convert);
     }
@@ -1040,6 +1381,8 @@
           node: id,
           sketch: openId,
           jsx: jsx[index],
+          // What it is, apart from ids and names: pasted onto the same thing (a copy of it, say), it goes beside it.
+          shape: B.treeShape(items, id),
           box,
           offset: box && parentBox ? { x: Math.round(box.x - parentBox.x), y: Math.round(box.y - parentBox.y) } : null,
         };
@@ -1085,9 +1428,9 @@
   }
   const viewMiddle = () => B.toBoard(view, { x: boardEl.clientWidth / 2, y: boardEl.clientHeight / 2 });
   /** Pastes copied layers as one gesture, and selects them. */
-  async function pasteLayers(record, { duplicate = false } = {}) {
+  async function pasteLayers(record, { duplicate = false, into = false } = {}) {
     if (!record?.layers?.length) return;
-    const ops = B.pastePlan({ layers: record.layers, selected, items, boxes, sketchId: openId, center: viewMiddle(), duplicate });
+    const ops = B.pastePlan({ layers: record.layers, selected, items, boxes, sketchId: openId, center: viewMiddle(), duplicate, into });
     // Each copy shows at once where it'll land: a clone of its original when it's on this board.
     const keys = ops.map((op, index) => {
       const key = `paste-${++standInCount}`;
@@ -1130,6 +1473,20 @@
       }
     }
     await pasteLayers(record);
+  }
+  /** The app's own clipboard: what was last copied on any sketch's board. */
+  const appClipboard = () => {
+    try {
+      return readClipboard(localStorage.getItem(CLIPBOARD));
+    } catch {
+      return null;
+    }
+  };
+  /** The frame Paste into puts layers in: the one selected. */
+  const pasteTarget = () => (selected.length === 1 && byId(selected[0])?.kind === "frame" ? byId(selected[0]) : null);
+  /** Paste into (⇧⌘V): inside the selected frame, even when it's what was copied. */
+  function pasteInto() {
+    return pasteLayers(appClipboard(), { into: Boolean(pasteTarget()) });
   }
   async function duplicateSelection() {
     const ids = topSelected();
@@ -1246,15 +1603,245 @@
 
   /* Frame selection */
   let framed = 0;
+  /**
+   * What Frame selection frames: the outermost selected layers, in paint order, when they're
+   * all in one place (the board, or one frame). Null, with why, when they aren't.
+   */
+  function framable() {
+    const chosen = B.outermost(items, selected).map(byId).filter((item) => item && boxes[item.id]);
+    if (!chosen.length) return { chosen: null, why: "" };
+    if (chosen.some((item) => item.parent !== chosen[0].parent)) return { chosen: null, why: "Frame selection frames layers that are in the same frame, or all on the board." };
+    const order = items.map((item) => item.id);
+    chosen.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    return { chosen, why: "" };
+  }
+  /** ⌥⌘G, the Frame selection button and the board's menu: a new frame around the selection, where it is. */
   async function frameSelected() {
-    const chosen = selected.map(byId).filter((item) => item && !item.parent && boxes[item.id]);
-    if (chosen.length < 1) return;
+    const { chosen, why } = framable();
+    if (!chosen) {
+      if (why) showError(new Error(why));
+      return null;
+    }
     framed += 1;
     const name = `Frame ${items.filter((item) => item.kind === "frame").length + framed}`;
-    const created = await write(B.frameSelection(chosen.map((item) => ({ id: item.id, box: boxes[item.id] })), name));
-    if (created?.[0]) select(created[0]);
+    const parentId = chosen[0].parent;
+    // Framing never moves anything. In a Flex frame the new one is Flex, arranged as its parent
+    // arranges (board.js frameInFlex), in the first one's slot; elsewhere, free, at their bounds.
+    const flexParent = parentId && directionOf(byId(parentId)) ? byId(parentId) : null;
+    let where = {};
+    if (parentId && !flexParent) {
+      // In the frame they're in, just in front of the front one of them, at their bounds.
+      const parent = byId(parentId);
+      const front = Math.max(...chosen.map((item) => parent.children.indexOf(item.id)));
+      const bounds = B.selectionBounds(chosen.map((item) => boxes[item.id]));
+      where = { parent: parentId, index: front + 1, at: boxes[parentId] ? B.clampInto(bounds, boxes[parentId]) : { x: 0, y: 0 } };
+    }
+    const ops = flexParent
+      ? B.frameInFlex({ parent: flexParent, chosen, name, boxes })
+      : B.frameSelection(chosen.map((item) => ({ id: item.id, box: boxes[item.id] })), name, where);
+    const created = await write(ops);
+    if (created?.[0]) {
+      // The new frame, selected, with its Layout open: the inspector shows what it took on.
+      select(created[0]);
+      window.mergetrayCanvas?.openSection?.("Layout");
+    }
     return created?.[0] ?? null;
   }
+
+  /*
+   * A shape's inspector asks the sketch where the selection is, and to move or line it up:
+   * on a sketch a layer's place is its board place or its offset in a free frame, not CSS.
+   */
+  const placeable = () => B.outermost(items, selected).map(byId).filter((item) => item && boxes[item.id]);
+  const roomOf = (item) => (item.parent ? (boxes[item.parent]?.inner ?? boxes[item.parent] ?? null) : null);
+  /** The ops putting each layer's box at `to(item, box)`, in its free frame or on the board. */
+  function placeAt(chosen, to) {
+    const ops = [];
+    for (const item of chosen) {
+      const box = boxes[item.id];
+      const at = to(item, box);
+      if (!at || (at.x === box.x && at.y === box.y)) continue;
+      if (!item.parent) {
+        const draft = placedDraft(item.id);
+        ops.push({ type: "place", node: item.id, x: Math.round((draft?.x ?? box.x) + at.x - box.x), y: Math.round((draft?.y ?? box.y) + at.y - box.y) });
+        continue;
+      }
+      // In auto layout, its frame places it.
+      if (directionOf(byId(item.parent))) continue;
+      const room = roomOf(item);
+      if (room) ops.push(...placeOps(item, at.x - room.x, at.y - room.y));
+    }
+    return ops.length ? write(ops) : null;
+  }
+  window.mergetraySketchShape = {
+    /** Where the first selected layer is: in its frame, or on the board. */
+    place() {
+      const item = byId(selected[0]);
+      const box = item ? boxes[item.id] : null;
+      if (!box) return null;
+      const room = roomOf(item);
+      return room ? { x: box.x - room.x, y: box.y - room.y } : { x: box.x, y: box.y };
+    },
+    moveTo(where) {
+      const chosen = placeable();
+      return placeAt(chosen, (item, box) => {
+        const room = roomOf(item) ?? { x: 0, y: 0 };
+        return { x: where.x === undefined ? box.x : room.x + where.x, y: where.y === undefined ? box.y : room.y + where.y };
+      });
+    },
+    /** Something to line up with: a free frame the layers are in, or the others selected. */
+    canAlign() {
+      const chosen = placeable();
+      return chosen.length > 1 || chosen.some((item) => item.parent && !directionOf(byId(item.parent)));
+    },
+    align(side) {
+      const chosen = placeable();
+      const around = chosen.length > 1 ? B.selectionBounds(chosen.map((item) => boxes[item.id])) : null;
+      return placeAt(chosen, (item, box) => {
+        const room = item.parent ? roomOf(item) : around;
+        if (!room) return null;
+        const x = { left: room.x, center: room.x + (room.w - box.w) / 2, right: room.x + room.w - box.w }[side] ?? box.x;
+        const y = { top: room.y, middle: room.y + (room.h - box.h) / 2, bottom: room.y + room.h - box.h }[side] ?? box.y;
+        return { x: Math.round(x), y: Math.round(y) };
+      });
+    },
+  };
+
+  /** Remove frame (⇧⌘G): the selected frame's layers back in its slot, in order, and the frame gone. */
+  const unframable = () => {
+    const frame = selected.length === 1 ? byId(selected[0]) : null;
+    return frame?.kind === "frame" && frame.children.length ? frame : null;
+  };
+  async function removeFrame() {
+    const frame = unframable();
+    if (!frame) return null;
+    const flex = Boolean(frame.parent && directionOf(byId(frame.parent)));
+    const layers = [...frame.children];
+    const done = await write(B.unframeOps({ items, boxes, frame: frame.id, flex }));
+    // Its layers, selected where they are now.
+    if (done !== null) {
+      selected = layers;
+      toPage({ type: "board-select", node: layers[0], nodes: layers });
+      drawActions();
+      paintSoon();
+    }
+    return done;
+  }
+
+  /** Bring forward or send backward the selected layers, one place each. */
+  function restackSelection(way) {
+    const ops = B.restack(items, selected, way)
+      .map(({ node, parent, index }) => {
+        const item = byId(node);
+        return item ? layerOp(item, { parent, index }) : null;
+      })
+      .filter(Boolean);
+    return ops.length ? write(ops) : null;
+  }
+  /** Delete: what's selected goes at once, and comes back if the write fails. */
+  function deleteSelection() {
+    const gone = selected.filter((id) => byId(id));
+    if (!gone.length) return null;
+    // A layer inside another going too goes with it.
+    const tops = gone.filter((id) => !gone.some((other) => other !== id && B.within(items, [other]).has(id)));
+    selected = [];
+    toPage({ type: "board-preview", layers: tops.map((id) => ({ id, hidden: true })) });
+    drawActions();
+    return write(tops.map((id) => ({ type: "delete", node: id })));
+  }
+
+  /* The board's own menu, in place of the web view's: right-click on the board. */
+  const boardMenu = el("div", { className: "menu board-menu", hidden: true });
+  boardMenu.setAttribute("role", "menu");
+  boardMenu.setAttribute("aria-label", "Sketch");
+  document.body.append(boardMenu);
+  const menuOpen = () => !boardMenu.hidden;
+  function closeBoardMenu() {
+    boardMenu.hidden = true;
+  }
+  const hasClipboard = () => {
+    try {
+      return Boolean(readClipboard(localStorage.getItem(CLIPBOARD)));
+    } catch {
+      return false;
+    }
+  };
+  function openBoardMenu(x, y) {
+    const entry = (label, key, enabled, run) => {
+      const item = el("button", { type: "button", disabled: !enabled }, el("span", { textContent: label }), el("kbd", { textContent: key }));
+      item.setAttribute("role", "menuitem");
+      item.addEventListener("click", () => {
+        closeBoardMenu();
+        run();
+      });
+      return item;
+    };
+    const line = () => el("hr");
+    const some = selected.some((id) => byId(id));
+    boardMenu.replaceChildren(
+      ...(some
+        ? [
+            entry("Frame selection", "⌥⌘G", Boolean(framable().chosen), frameSelected),
+            ...(unframable() ? [entry("Remove frame", "⇧⌘G", true, removeFrame)] : []),
+            line(),
+            entry("Bring forward", "⌘]", B.restack(items, selected, "forward").length > 0, () => restackSelection("forward")),
+            entry("Send backward", "⌘[", B.restack(items, selected, "backward").length > 0, () => restackSelection("backward")),
+            line(),
+            entry("Duplicate", "⌘D", true, duplicateSelection),
+            ...(pasteTarget() ? [entry("Paste into", "⇧⌘V", hasClipboard(), pasteInto)] : []),
+            entry("Delete", "⌫", true, deleteSelection),
+          ]
+        : [entry("Paste", "⌘V", hasClipboard(), () => paste(null))]),
+    );
+    boardMenu.hidden = false;
+    const wide = boardMenu.offsetWidth;
+    const tall = boardMenu.offsetHeight;
+    boardMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - wide - 8))}px`;
+    boardMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - tall - 8))}px`;
+    boardMenu.querySelector("button:not(:disabled)")?.focus();
+  }
+  boardEl.addEventListener("contextmenu", (event) => {
+    // Typing in a text keeps the web view's own menu: spelling, copy and paste.
+    if (editor && editor.contains(event.target)) return;
+    event.preventDefault();
+    if (!isOpen()) return;
+    finishEditing();
+    // A layer right-clicked that isn't selected is selected first, unless the click is inside
+    // the selection's box on the selection itself: a gap between selected layers, a layer inside
+    // one, or the frame they're all in. An unrelated layer in front of the box is selected.
+    const label = event.target.closest?.(".label");
+    const at = atBoard(event);
+    const hit = B.hitTest(items, at);
+    const id = label?.dataset.id ?? B.clickTarget(items, hit, selected);
+    const held = selected.map((each) => boxes[each]).filter(Boolean);
+    const bounds = held.length ? B.selectionBounds(held) : null;
+    const inBox = Boolean(bounds) && !label && at.x >= bounds.x && at.x <= bounds.x + bounds.w && at.y >= bounds.y && at.y <= bounds.y + bounds.h;
+    const inSelection = inBox && B.keepsSelection(items, hit, selected);
+    if (id && !selected.includes(id) && !inSelection) select(id);
+    openBoardMenu(event.clientX, event.clientY);
+  });
+  boardMenu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeBoardMenu();
+      boardEl.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const stops = [...boardMenu.querySelectorAll("button:not(:disabled)")];
+    const next = stops.indexOf(document.activeElement) + (event.key === "ArrowDown" ? 1 : -1);
+    stops.at(next % stops.length)?.focus();
+  });
+  addEventListener(
+    "pointerdown",
+    ({ target }) => {
+      if (menuOpen() && !boardMenu.contains(target)) closeBoardMenu();
+    },
+    true,
+  );
+  boardEl.addEventListener("wheel", closeBoardMenu, { passive: true });
 
   /* Convert to component */
   async function libraryFolders() {
@@ -1376,23 +1963,16 @@
       editing = { id, waiting: true, selectAll, fresh };
       return;
     }
-    const font = fonts[id] ?? {};
     editing = { id, before: item?.text ?? "", fresh };
     selected = [id];
     editor?.remove();
     editor = el("div", { className: "editor", contentEditable: "plaintext-only", spellcheck: false, textContent: item?.text ?? "" });
-    Object.assign(editor.style, {
-      font: `${font.weight ?? 400} ${font.size ?? "16px"} / ${font.lineHeight ?? "normal"} ${font.family ?? "system-ui"}`,
-      letterSpacing: font.letterSpacing ?? "normal",
-      color: font.color ?? "#111",
-      textAlign: font.align ?? "left",
-      whiteSpace: font.whiteSpace ?? "pre",
-      minWidth: `${box.w}px`,
-      width: font.whiteSpace === "pre-wrap" ? `${box.w}px` : "auto",
-      minHeight: `${box.h}px`,
-    });
+    styleEditor(fonts[id] ?? {}, box);
     marks.append(editor);
+    // The page's own text stays hidden under the editor through every render
+    // (an inspector change renders the layer again) until typing ends.
     toPage({ type: "board-preview", layers: [{ id, hidden: true }] });
+    toPage({ type: "board-hold", node: id });
     placeEditor();
     editor.focus();
     const range = document.createRange();
@@ -1402,10 +1982,75 @@
     getSelection().addRange(range);
     paintSoon();
   }
+  /*
+   * The page's fonts, for the editor: the helper sends the files its texts use (this document
+   * doesn't have the app's fonts). Each is added under a name of the canvas's own, so a page's
+   * font can never restyle the canvas; the editor asks for that name first, then the page's.
+   */
+  const PAGE_FONT = "mt-page ";
+  const GENERIC_FONTS = new Set([
+    "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "emoji", "math", "fangsong",
+    "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "-apple-system", "blinkmacsystemfont", "inherit", "initial", "unset",
+  ]);
+  const quoted = (name) => `"${name.replace(/["\\]/g, "")}"`;
+  /** A page's font-family list, with the canvas's copy of each named font first. */
+  function editorFamily(list) {
+    return String(list)
+      .split(",")
+      .map((name) => name.trim().replace(/^["']|["']$/g, ""))
+      .filter(Boolean)
+      .flatMap((name) => (GENERIC_FONTS.has(name.toLowerCase()) || name.startsWith("var(") ? [name] : [quoted(PAGE_FONT + name), quoted(name)]))
+      .join(", ");
+  }
+  // Faces already added, by family, descriptors and source size: a reloaded page sends the same
+  // files again, and each copy would otherwise stay in document.fonts while the canvas is open.
+  const pageFontsAdded = new Set();
+  function addPageFonts(faces) {
+    if (!Array.isArray(faces) || typeof FontFace !== "function") return;
+    for (const face of faces.slice(0, 200)) {
+      const source = face?.data instanceof ArrayBuffer ? face.data : typeof face?.source === "string" ? face.source : null;
+      if (typeof face?.family !== "string" || !source) continue;
+      try {
+        const descriptors = Object.fromEntries(
+          ["weight", "style", "stretch", "unicodeRange"].filter((key) => typeof face.descriptors?.[key] === "string").map((key) => [key, face.descriptors[key]]),
+        );
+        const size = typeof source === "string" ? `s${source.length}:${source.slice(0, 256)}` : `b${source.byteLength}`;
+        const key = JSON.stringify([face.family, descriptors.weight, descriptors.style, descriptors.stretch, descriptors.unicodeRange, size]);
+        if (pageFontsAdded.has(key)) continue;
+        const made = new FontFace(PAGE_FONT + face.family, source, descriptors);
+        pageFontsAdded.add(key);
+        document.fonts.add(made);
+        made.load().catch(() => {
+          document.fonts.delete(made);
+          pageFontsAdded.delete(key);
+        });
+      } catch {
+        // A face this web view can't read: the editor falls back to the page's name.
+      }
+    }
+  }
+  /** The editor looks like the text it's over: its font, as the page last rendered it. */
+  function styleEditor(font, box) {
+    Object.assign(editor.style, {
+      font: `${font.style ?? "normal"} ${font.weight ?? 400} ${font.size ?? "16px"} / ${font.lineHeight ?? "normal"} ${editorFamily(font.family ?? "system-ui")}`,
+      textTransform: font.transform ?? "none",
+      textDecorationLine: font.decoration ?? "none",
+      letterSpacing: font.letterSpacing ?? "normal",
+      color: font.color ?? "#111",
+      textAlign: font.align ?? "left",
+      whiteSpace: font.whiteSpace ?? "pre",
+      minWidth: `${box.w}px`,
+      width: font.whiteSpace === "pre-wrap" ? `${box.w}px` : "auto",
+      minHeight: `${box.h}px`,
+    });
+  }
+  // What the inspector changes that the editor shows at once, before the render.
+  const EDITOR_STYLE = new Set(["font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing", "color", "text-align", "text-transform", "text-decoration-line"]);
   function finishEditing() {
     if (!editing) return;
     const done = editing;
     editing = null;
+    if (!done.waiting) toPage({ type: "board-hold", node: null });
     if (!editor) return paintSoon();
     const text = editor.innerText.replace(/\n$/, "");
     editor.remove();
@@ -1460,15 +2105,28 @@
     boardEl.focus();
     if (event.button === 1 || tool === "hand" || spacing) return panFrom(event);
     if (event.button !== 0 || pageState !== "ready") return;
+    // A Control-click is the Mac's right-click: the menu (contextmenu) handles it, not a click.
+    if (event.ctrlKey && !event.metaKey) return;
     const at = atBoard(event);
     const handle = event.target.closest?.(".handle");
     if (handle && selected.length === 1) return resizeFrom(event, byId(selected[0]), handle.dataset.side);
     if (handle && selected.length > 1) return resizeMany(event, handle.dataset.side);
     if (tool === "move") {
       const label = event.target.closest?.(".label");
-      const id = label?.dataset.id ?? B.hitTest(items, at);
+      const hit = B.hitTest(items, at);
+      // A click goes one level deeper each time (⌘: straight to the deepest); a label is its layer.
+      const id = label?.dataset.id ?? B.clickTarget(items, hit, selected, event.metaKey);
       // On the empty board: a marquee selects what it touches.
       if (!id) return marqueeFrom(event, at);
+      // Pressed inside what's selected: a drag moves the selection, and a click, let go
+      // where it was pressed, selects the next level down.
+      if (!label && !event.shiftKey && !event.metaKey && B.within(items, selected).has(hit)) {
+        return moveFrom(event, at, {
+          clicked: () => {
+            if (selected.length !== 1 || selected[0] !== id) select(id);
+          },
+        });
+      }
       if (!selected.includes(id) || event.shiftKey) select(id, event.shiftKey);
       if (!event.shiftKey) moveFrom(event, at);
       return;
@@ -1482,7 +2140,8 @@
   });
   boardEl.addEventListener("pointermove", (event) => {
     if (event.buttons || gesture) return;
-    const next = tool === "move" && pageState === "ready" ? B.hitTest(items, atBoard(event)) : null;
+    // What a click here would select.
+    const next = tool === "move" && pageState === "ready" ? B.clickTarget(items, B.hitTest(items, atBoard(event)), selected, event.metaKey) : null;
     // A layer under the pointer can be picked up.
     boardEl.classList.toggle("over-layer", Boolean(next) && !spacing);
     if (next !== hovered) {
@@ -1524,33 +2183,49 @@
     const key = `draw-${++standInCount}`;
     const tag = kind === "text" ? "p" : "div";
     const text = kind === "text" ? "Text" : null;
-    const boxFor = (now) => {
-      let box = B.drawnBox(start, now, kind === "text" ? "rect" : kind);
+    // Shift draws a square, a circle or a 45° line; a text's height follows its lines, so not a text.
+    const boxFor = (now, square = false) => {
+      let box = B.drawnBox(start, now, kind === "text" ? "rect" : kind, square && kind !== "text");
       if (kind === "text") box = box.w >= 24 && Math.abs(now.x - start.x) >= 8 ? { ...box, h: 22 } : { x: Math.round(start.x), y: Math.round(start.y), w: 0, h: 22 };
       return box;
     };
     const show = (box, extra = {}) => {
       const classes = B.newClasses(kind, box);
-      toPage({ type: "board-standin", key, box, tag, classes, text, style: { ...B.standInStyle(classes), ...extra } });
+      toPage({ type: "board-standin", key, box, tag, classes, text, style: { ...B.standInStyle(classes, kind), ...extra } });
     };
     let drawn = false;
+    let latest = null;
+    let square = event.shiftKey;
     gesture = { drawing: true, pointer: pointer(event) };
+    const redraw = () => {
+      const box = boxFor(latest, square);
+      gesture.boxes = { [key]: box };
+      // Outlined as it's drawn: it's the selection already.
+      selected = [key];
+      show(box);
+      paint();
+    };
+    // Shift pressed or let go mid-drag changes the shape there and then, without a move.
+    const onShift = (next) => {
+      if (next.key !== "Shift" || square === next.shiftKey) return;
+      square = next.shiftKey;
+      if (drawn) redraw();
+    };
+    drawShift = onShift;
     follow(event, {
       move: (next) => {
         const now = atBoard(next);
         if (!drawn && Math.hypot(now.x - start.x, now.y - start.y) * view.zoom < 4) return;
         drawn = true;
+        latest = now;
+        square = next.shiftKey;
         gesture.pointer = pointer(next);
-        const box = boxFor(now);
-        gesture.boxes = { [key]: box };
-        // Outlined as it's drawn: it's the selection already.
-        selected = [key];
-        show(box);
-        paint();
+        redraw();
       },
       end: (last) => {
+        drawShift = null;
         gesture = null;
-        let box = boxFor(atBoard(last));
+        let box = boxFor(atBoard(last), Boolean(last.shiftKey));
         const classes = B.newClasses(kind, box);
         const count = items.filter((item) => item.kind === kind).length + pending.filter((one) => one.kind === kind).length + 1;
         const name = `${KINDS[kind]} ${count}`;
@@ -1614,7 +2289,7 @@
    * lifts; in an auto layout frame the others slide aside to open its slot;
    * in a free frame or on the board it snaps to its neighbours (not with ⌘).
    */
-  function moveFrom(event, start) {
+  function moveFrom(event, start, { clicked = null } = {}) {
     // A frame moving takes what's in it along: only the outermost of the selection move.
     const moving = B.outermost(items, selected).map(byId).filter((item) => item && boxes[item.id]);
     if (!moving.length) return;
@@ -1636,6 +2311,7 @@
     let slid = {};
     let slidKey = "";
     let dest = null; // where the dragged layer lands in an auto layout frame
+    let raised = false; // whether the page has it over every other layer
     gesture = { boxes: {}, pointer: pointer(event) };
     boardEl.classList.add("dragging");
     const slide = (key, shifts) => {
@@ -1683,6 +2359,10 @@
         gesture.guides = snapped.guides;
         gesture.gaps = snapped.gaps;
       }
+      // Raised over the board only while it has to pass over other layers: going into a
+      // frame (⌥), or sliding through an auto layout one. Otherwise it keeps its place in
+      // the stack, behind the layers in front of it.
+      const raise = Boolean(one && ((next.altKey && B.nestTarget(items, now, [one.id])) || (one.parent && directionOf(byId(one.parent)))));
       for (const item of moving) {
         const from = startBoxes[item.id];
         let box = { ...from, x: from.x + together[0], y: from.y + together[1] };
@@ -1708,7 +2388,7 @@
           if (one && B.isOutside(now, parentBox)) gesture.tip = `Hold ⌥ to take it out of ${parent.name}`;
         }
         gesture.boxes[item.id] = box;
-        layers.push({ id: item.id, translate: [box.x - from.x, box.y - from.y], ...(first ? { lift: true } : {}) });
+        layers.push({ id: item.id, translate: [box.x - from.x, box.y - from.y], ...(first ? { lift: true } : {}), ...(first || raise !== raised ? { raise } : {}) });
       }
       if (one) {
         const target = B.nestTarget(items, now, [one.id]);
@@ -1749,12 +2429,14 @@
             if (direction) intoAuto(frameItem, direction);
             else {
               const at = B.clampInto(gesture.boxes[one.id], boxes[target]);
-              plan = { kind: "into", parent: target, index: null, x: at.x, y: at.y };
+              // Out of its frame into one it's in: just in front of the frame it came out of.
+              plan = { kind: "into", parent: target, index: B.aboveFrame(items, one.id, target), x: at.x, y: at.y };
             }
           } else if (one.parent) {
             leaving();
             gesture.tip = "Let go to put it on the board";
-            plan = { kind: "board" };
+            // On the board, just in front of the frame it came out of there.
+            plan = { kind: "board", index: B.aboveFrame(items, one.id, null) };
           }
         } else {
           if (target && target !== one.parent && !gesture.tip) gesture.tip = "Hold ⌥ to put inside";
@@ -1762,6 +2444,7 @@
           if (parentAuto && boxes[parent.id]) intoAuto(parent, parentAuto);
         }
       }
+      raised = raise;
       layers.push(...slide(shiftKey, shifts));
       toPage({ type: "board-preview", layers });
       paint();
@@ -1773,7 +2456,10 @@
         boardEl.classList.remove("dragging");
         const final = gesture;
         gesture = null;
-        if (!moved) return paintSoon();
+        if (!moved) {
+          clicked?.();
+          return paintSoon();
+        }
         // The box comes back once the layer has settled where it's going.
         boxBackAt = performance.now() + (motion ? 240 : 0);
         setTimeout(paintSoon, motion ? 250 : 0);
@@ -1797,7 +2483,7 @@
         } else if (plan?.kind === "board") {
           const box = final.boxes[one.id];
           settle(one.id, box);
-          ops.push({ type: "move", node: one.id, parent: null, index: null, x: Math.round(box.x), y: Math.round(box.y) });
+          ops.push({ type: "move", node: one.id, parent: null, index: plan.index ?? null, x: Math.round(box.x), y: Math.round(box.y) });
         } else {
           for (const item of moving) {
             const box = final.boxes[item.id];
@@ -1886,6 +2572,7 @@
     const starts = chosen.map((item) => ({ ...boxes[item.id] }));
     gesture = { boxes: {}, pointer: pointer(event) };
     let moved = false;
+    let keep = false;
     follow(event, {
       move: (next) => {
         const now = atBoard(next);
@@ -1893,20 +2580,12 @@
         const dy = now.y - start.y;
         if (!moved && Math.hypot(dx, dy) * view.zoom < 2) return;
         moved = true;
-        const to = { ...from };
-        if (side.includes("e")) to.w = Math.max(1, from.w + dx);
-        if (side.includes("w")) {
-          to.w = Math.max(1, from.w - dx);
-          to.x = from.x + from.w - to.w;
-        }
-        if (side.includes("s")) to.h = Math.max(1, from.h + dy);
-        if (side.includes("n")) {
-          to.h = Math.max(1, from.h - dy);
-          to.y = from.y + from.h - to.h;
-        }
+        // Shift keeps the shape, and so changes both sizes from any handle.
+        keep = next.shiftKey;
+        const to = B.resizedBox(from, side, dx, dy, keep);
         const scaled = B.scaleBoxes(starts, from, to);
-        const across = side.includes("e") || side.includes("w");
-        const down = side.includes("n") || side.includes("s");
+        const across = keep || side.includes("e") || side.includes("w");
+        const down = keep || side.includes("n") || side.includes("s");
         const layers = chosen.map((item, index) => {
           gesture.boxes[item.id] = scaled[index];
           const was = starts[index];
@@ -1924,8 +2603,8 @@
         const final = gesture.boxes;
         gesture = null;
         if (!moved) return paintSoon();
-        const across = side.includes("e") || side.includes("w");
-        const down = side.includes("n") || side.includes("s");
+        const across = keep || side.includes("e") || side.includes("w");
+        const down = keep || side.includes("n") || side.includes("s");
         const ops = [];
         chosen.forEach((item, index) => {
           const box = final[item.id];
@@ -1967,6 +2646,7 @@
     const from = { ...boxes[item.id] };
     gesture = { boxes: {}, pointer: pointer(event) };
     let moved = false;
+    let keep = false;
     follow(event, {
       move: (next) => {
         const now = atBoard(next);
@@ -1974,23 +2654,13 @@
         const dy = now.y - start.y;
         if (!moved && Math.hypot(dx, dy) * view.zoom < 2) return;
         moved = true;
-        const box = { ...from };
-        if (side.includes("e")) box.w = Math.max(1, from.w + dx);
-        if (side.includes("w")) {
-          box.w = Math.max(1, from.w - dx);
-          box.x = from.x + from.w - box.w;
-        }
-        if (item.kind !== "text") {
-          if (side.includes("s")) box.h = Math.max(1, from.h + dy);
-          if (side.includes("n")) {
-            box.h = Math.max(1, from.h - dy);
-            box.y = from.y + from.h - box.h;
-          }
-        }
+        // Shift keeps the shape (not a text's: its height follows its lines).
+        keep = next.shiftKey && item.kind !== "text";
+        const box = B.resizedBox(from, item.kind === "text" ? side.replace(/[ns]/g, "") : side, dx, dy, keep);
         gesture.boxes[item.id] = box;
         // Only the side being dragged: its other size stays the page's own, so nothing reflows.
-        const across = side.includes("e") || side.includes("w");
-        const down = item.kind !== "text" && (side.includes("n") || side.includes("s"));
+        const across = keep || side.includes("e") || side.includes("w");
+        const down = item.kind !== "text" && (keep || side.includes("n") || side.includes("s"));
         toPage({
           type: "board-preview",
           layers: [{ id: item.id, translate: [box.x - from.x, box.y - from.y], width: across ? box.w : null, height: down ? box.h : null }],
@@ -2003,8 +2673,8 @@
         if (!moved || !box) return paintSoon();
         // Only the sizes that were dragged are written: a bottom handle never
         // rounds the width, which in auto layout would reflow the layers inside.
-        const across = side.includes("e") || side.includes("w");
-        const down = item.kind !== "text" && (side.includes("n") || side.includes("s"));
+        const across = keep || side.includes("e") || side.includes("w");
+        const down = item.kind !== "text" && (keep || side.includes("n") || side.includes("s"));
         const add = [];
         const remove = [];
         const parent = item.parent ? byId(item.parent) : null;
@@ -2102,7 +2772,15 @@
   addEventListener(
     "keydown",
     (event) => {
+      drawShift?.(event);
       if (!isOpen() || document.getElementById("sketch-convert")) return;
+      // The board's menu and the tool bar's have their own keys; Escape anywhere closes the board's first.
+      if (boardMenu.contains(event.target) || event.target.closest?.(".tool-menu")) return;
+      if (menuOpen() && event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return closeBoardMenu();
+      }
       if (!editing && event.target.closest?.("input, textarea, select")) return;
       if (!editing && event.target.closest?.("#layers, #properties") && PANEL_KEYS.has(event.key)) return;
       event.stopImmediatePropagation();
@@ -2118,6 +2796,12 @@
         // The browser preview's way; the desktop app's comes through mergetrayUndo.
         event.preventDefault();
         return stepSketch(event.shiftKey ? "redo" : "undo");
+      }
+      // ⇧⌘V: Paste into the selected frame.
+      if (mod && event.shiftKey && !event.altKey && event.key.toLowerCase() === "v") {
+        if (typingElsewhere()) return;
+        event.preventDefault();
+        return pasteInto();
       }
       if (mod && !event.altKey && !event.shiftKey && ["c", "x", "v", "d"].includes(event.key.toLowerCase())) {
         if (typingElsewhere()) return;
@@ -2142,6 +2826,14 @@
         event.preventDefault();
         return frameSelected();
       }
+      if (mod && event.shiftKey && !event.altKey && event.code === "KeyG") {
+        event.preventDefault();
+        return removeFrame();
+      }
+      if (mod && !event.altKey && (event.code === "BracketRight" || event.code === "BracketLeft" || event.key === "]" || event.key === "[")) {
+        event.preventDefault();
+        return restackSelection(event.code === "BracketRight" || event.key === "]" ? "forward" : "backward");
+      }
       if (mod && (event.key === "=" || event.key === "-" || event.key === "0")) {
         event.preventDefault();
         view.zoom = event.key === "0" ? 1 : Math.min(4, Math.max(0.1, view.zoom * (event.key === "=" ? 1.25 : 0.8)));
@@ -2160,14 +2852,7 @@
       }
       if ((event.key === "Backspace" || event.key === "Delete") && selected.length) {
         event.preventDefault();
-        const gone = selected.filter((id) => byId(id));
-        // A layer inside another going too goes with it.
-        const tops = gone.filter((id) => !gone.some((other) => other !== id && B.within(items, [other]).has(id)));
-        selected = [];
-        // Gone at once; back if the write fails.
-        toPage({ type: "board-preview", layers: tops.map((id) => ({ id, hidden: true })) });
-        drawActions();
-        return write(tops.map((id) => ({ type: "delete", node: id })));
+        return deleteSelection();
       }
       if (event.key.startsWith("Arrow") && selected.length && !typingElsewhere()) {
         event.preventDefault();
@@ -2177,7 +2862,13 @@
         event.preventDefault();
         return startEditing(selected[0], true);
       }
-      const next = KEYS[event.key.toLowerCase()];
+      // I: a color from the screen, for the selected layer (or the color picker that's open).
+      if (event.key.toLowerCase() === "i" && (selected.some((id) => byId(id)) || document.getElementById("picker")?.hidden === false)) {
+        event.preventDefault();
+        // Why the screen couldn't be read shows with the sketch's actions when no picker is open to say it.
+        return Promise.resolve(window.mergetrayCanvas?.eyedrop?.()).catch(showError);
+      }
+      const next = tools.toolFor(event);
       if (next) setTool(next);
     },
     true,
@@ -2188,6 +2879,7 @@
   addEventListener(
     "keyup",
     (event) => {
+      drawShift?.(event);
       if (!isOpen()) return;
       if (event.key === " " && spacing) {
         event.preventDefault();

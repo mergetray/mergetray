@@ -57,6 +57,12 @@ pub enum DraftKind {
     Text,
     /// A component's instance, after Convert.
     Instance,
+    /// An SVG line from one corner of its box to the other.
+    Line,
+    /// An SVG triangle filling its box.
+    Polygon,
+    /// An SVG five-pointed star filling its box.
+    Star,
 }
 
 impl DraftKind {
@@ -67,7 +73,15 @@ impl DraftKind {
             Self::Ellipse => "ellipse",
             Self::Text => "text",
             Self::Instance => "instance",
+            Self::Line => "line",
+            Self::Polygon => "polygon",
+            Self::Star => "star",
         }
+    }
+
+    /// Drawn as SVG: what's inside draws the shape and isn't a layer.
+    pub(crate) const fn is_shape(self) -> bool {
+        matches!(self, Self::Line | Self::Polygon | Self::Star)
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
@@ -77,6 +91,9 @@ impl DraftKind {
             "ellipse" => Self::Ellipse,
             "text" => Self::Text,
             "instance" => Self::Instance,
+            "line" => Self::Line,
+            "polygon" => Self::Polygon,
+            "star" => Self::Star,
             _ => return None,
         })
     }
@@ -88,6 +105,9 @@ impl DraftKind {
             Self::Ellipse => "Ellipse",
             Self::Text => "Text",
             Self::Instance => "Instance",
+            Self::Line => "Line",
+            Self::Polygon => "Polygon",
+            Self::Star => "Star",
         }
     }
 }
@@ -188,8 +208,9 @@ pub enum DraftOp {
         node: String,
         text: String,
     },
-    /// Into a frame (at `x`, `y` in a free one, at `index` in an
-    /// auto-layout one), or with no parent onto the board at `x`, `y`.
+    /// Into a frame (at `x`, `y` in a free one; `index` among its layers,
+    /// the first painting at the bottom), or with no parent onto the board at
+    /// `x`, `y`, stacked at `index` among the board's layers when given.
     Move {
         node: String,
         #[serde(default)]
