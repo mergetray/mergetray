@@ -71,6 +71,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0040_pull_request_metric_changes.sql"),
     include_str!("migrations/0041_session_event_watches.sql"),
     include_str!("migrations/0042_repository_post_agent_reviews_to_github.sql"),
+    include_str!("migrations/0043_history_search_fts.sql"),
 ];
 
 /// Takes the lock that makes this process the database's only owner, in a

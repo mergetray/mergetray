@@ -38,6 +38,12 @@ pub struct LaunchOptions<'a> {
     pub result_schema: Option<&'a Value>,
     /// An automatic session's commands run in MergeTray's sandbox, so it gets `Bash`.
     pub sandboxed_commands: bool,
+    /// Disables Claude Code's provider-native auto-memory (used for Dingus/Oracle
+    /// sessions so MergeTray remains the single source of truth across providers).
+    pub disable_auto_memory: bool,
+    /// Optional extra settings merged into the single `--settings` JSON payload for
+    /// non-automatic sessions (for example, `AgentPath`'s `SessionStart` hook).
+    pub extra_settings: Option<&'a Value>,
 }
 
 /// Headless Claude does not ask whether to trust the working directory.
@@ -139,6 +145,18 @@ pub fn arguments(
         );
     } else {
         args.push("--prompt-suggestions".to_owned());
+        let mut settings = options
+            .extra_settings
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if options.disable_auto_memory {
+            let _previous = settings.insert("autoMemoryEnabled".to_owned(), Value::Bool(false));
+        }
+        if !settings.is_empty() {
+            args.push("--settings".to_owned());
+            args.push(Value::Object(settings).to_string());
+        }
     }
     match launch {
         Launch::Start => {
@@ -279,6 +297,8 @@ mod tests {
             execution_policy: &ExecutionPolicy::WorktreeOnly,
             result_schema: None,
             sandboxed_commands: false,
+            disable_auto_memory: false,
+            extra_settings: None,
         };
         let trusted = arguments(
             &options,
@@ -340,6 +360,8 @@ mod tests {
             execution_policy: &ExecutionPolicy::WorktreeOnly,
             result_schema: None,
             sandboxed_commands: true,
+            disable_auto_memory: false,
+            extra_settings: None,
         };
         let sandboxed = arguments(&options, Launch::Start, None, None, false);
         // Every command still comes to MergeTray, which runs it in the sandbox.
@@ -359,5 +381,49 @@ mod tests {
                 json!(["Read", "Glob", "Grep", "Edit", "Write"])
             )
         );
+    }
+
+    #[test]
+    fn ordinary_session_can_disable_auto_memory_and_merge_settings() {
+        let mut options = LaunchOptions {
+            provider_thread_id: "c0ffee",
+            model: None,
+            reasoning_effort: None,
+            approval_level: None,
+            execution_policy: &ExecutionPolicy::Ordinary,
+            result_schema: None,
+            sandboxed_commands: false,
+            disable_auto_memory: false,
+            extra_settings: None,
+        };
+        let regular = arguments(&options, Launch::Start, None, None, false);
+        assert!(!regular.contains(&"--settings".to_owned()));
+
+        let hooks = json!({ "hooks": { "SessionStart": [{ "hooks": [] }] } });
+        options.disable_auto_memory = true;
+        options.extra_settings = Some(&hooks);
+        for launch in [Launch::Start, Launch::Resume] {
+            let oracle = arguments(&options, launch, None, None, false);
+            assert_eq!(
+                oracle
+                    .iter()
+                    .filter(|arg| arg.as_str() == "--settings")
+                    .count(),
+                1
+            );
+            let idx = oracle.iter().position(|arg| arg == "--settings").unwrap();
+            let settings: Value = serde_json::from_str(&oracle[idx + 1]).unwrap();
+            assert_eq!(settings.get("autoMemoryEnabled"), Some(&json!(false)));
+            assert_eq!(settings.get("hooks"), hooks.get("hooks"));
+        }
+
+        options.extra_settings = None;
+        let oracle_no_hooks = arguments(&options, Launch::Start, None, None, false);
+        let idx = oracle_no_hooks
+            .iter()
+            .position(|arg| arg == "--settings")
+            .unwrap();
+        let settings: Value = serde_json::from_str(&oracle_no_hooks[idx + 1]).unwrap();
+        assert_eq!(settings, json!({ "autoMemoryEnabled": false }));
     }
 }

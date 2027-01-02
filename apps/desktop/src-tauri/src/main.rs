@@ -440,6 +440,7 @@ fn app_builder() -> tauri::Builder<tauri::Wry> {
             commands::update_status,
             commands::list_streams,
             commands::oracle_stream,
+            commands::oracle_chats,
             commands::dingus_prompt,
             commands::dingus_skins,
             commands::generate_dingus_skin,

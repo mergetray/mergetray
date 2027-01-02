@@ -20,9 +20,11 @@ import {
   useDispatch,
   useInterfaceZoom,
   useLoadSession,
+  useOracleChats,
   useOracleStream,
   useSettings,
 } from "../api/queries";
+import type { Session } from "../bindings/Session";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionProvider } from "../bindings/SessionProvider";
 import type { Settings } from "../bindings/Settings";
@@ -67,9 +69,13 @@ import { withStreamMention, type StreamMention } from "../lib/streamMention";
 import { forgetStored, readStored, writeStored } from "../lib/storage";
 import { useGlobalKeydown } from "../lib/useGlobalKeydown";
 import { useSetupTools } from "../lib/useSetupTools";
+import { sessionTitle } from "../lib/contextAuthor";
+import { lineDiff } from "../lib/contextMerge";
+import { absoluteDate, relativeTime } from "../lib/format";
 import { titleBarHeight } from "../lib/zoom";
 import { Button } from "./Button";
 import { ChatReply } from "./ChatReply";
+import { ContextHistory } from "./ContextHistory";
 import { ErrorNotice } from "./ErrorNotice";
 import { IconButton } from "./IconButton";
 import {
@@ -81,6 +87,7 @@ import {
   PanelLeftIcon,
   PanelRightIcon,
   PlusIcon,
+  SearchIcon,
 } from "./Icons";
 import { Menu } from "./Menu";
 import { awaitingOracleAgent, defaultOracleConfig } from "./OracleSettings";
@@ -97,7 +104,9 @@ import { LiveWords, SessionView } from "./SessionView";
 import { SidebarResizer } from "./SidebarResizer";
 import { Spinner } from "./Spinner";
 import { TextArea } from "./TextArea";
+import { TextInput } from "./TextInput";
 import { updateSessionDraft, useSessionDraft, type SessionChoice } from "./useSessionDraft";
+import { useTopLayerPopover } from "./useTopLayerPopover";
 
 const FAB_POS_KEY = "mergetray.oracleFabPos";
 const FLYOUT_SIZE_KEY = "mergetray.oracleFlyoutSize";
@@ -677,7 +686,13 @@ export function OracleOverlay({
       return;
     }
     // A docked chat is part of the window, so Esc is the app's.
-    if (event.key === "Escape" && shown && (expanded || !docked) && !openDialog()) {
+    if (
+      event.key === "Escape" &&
+      !event.defaultPrevented &&
+      shown &&
+      (expanded || !docked) &&
+      !openDialog()
+    ) {
       event.preventDefault();
       if (expanded) toggleExpanded();
       else dismiss();
@@ -1124,6 +1139,7 @@ function OracleFlyout({
       : selection.kind === "latest"
         ? (latestSession?.session ?? null)
         : (sessions.find(({ session }) => session.id === selection.id)?.session ??
+          selection.session ??
           (sent !== undefined ? null : (latestSession?.session ?? null)));
 
   // Asked about a stream: back to the chat, with the stream as a chip in the composer showing and
@@ -1202,18 +1218,11 @@ function OracleFlyout({
   const anchored = docked || expanded;
   const pastChats = sessions.filter(({ session }) => session.id !== activeSession?.id);
   const picker = tab === "chat" && pastChats.length > 0 && (
-    <Menu
-      label="Past chats"
-      title="Past chats"
-      icon={<HistoryIcon />}
-      variant="ghost"
-      size="large"
-      items={pastChats.map(({ session }) => ({
-        label: session.title || "Conversation",
-        onSelect: () => {
-          setSelection({ kind: "session", id: session.id });
-        },
-      }))}
+    <OraclePastChatsPicker
+      activeSessionId={activeSession?.id ?? null}
+      onSelect={(session) => {
+        setSelection({ kind: "session", id: session.id, session });
+      }}
     />
   );
 
@@ -1271,13 +1280,20 @@ function OracleFlyout({
         <IconButton
           size="large"
           label="Oracle memory"
-          title="Memory"
+          title={
+            (detail?.context.proposals.length ?? 0) > 0 ? "Memory (unreviewed edits)" : "Memory"
+          }
           pressed={tab === "memory"}
           onClick={() => {
             showTab(tab === "memory" ? "chat" : "memory");
           }}
         >
-          <LayersIcon />
+          <span className="oracle-memory-icon">
+            <LayersIcon />
+            {(detail?.context.proposals.length ?? 0) > 0 && (
+              <span className="oracle-memory-dot" aria-hidden="true" />
+            )}
+          </span>
         </IconButton>
         <div className="oracle-dock-menu">
           <Menu
@@ -1358,13 +1374,28 @@ function OracleFlyout({
               <span>Starting {name}…</span>
             </div>
           ) : detail === null ? null : tab === "memory" ? (
-            <OracleMemoryPanel detail={detail} />
+            <OracleMemoryPanel
+              detail={detail}
+              onOpenSession={(sessionId) => {
+                const matched = sessions.find(({ session }) => session.id === sessionId)?.session;
+                setSelection(
+                  matched !== undefined
+                    ? { kind: "session", id: sessionId, session: matched }
+                    : { kind: "session", id: sessionId },
+                );
+                showTab("chat");
+              }}
+            />
           ) : activeSession !== null ? (
             <div className="oracle-session-host">
               <SessionView
                 key={activeSession.id}
                 sessionId={activeSession.id}
-                sessions={sessions.map(({ session }) => session)}
+                sessions={
+                  sessions.some(({ session }) => session.id === activeSession.id)
+                    ? sessions.map(({ session }) => session)
+                    : [activeSession, ...sessions.map(({ session }) => session)]
+                }
                 reviewCode={null}
                 onShowComment={() => undefined}
                 hideOptions
@@ -1451,8 +1482,185 @@ type Selection =
   | { kind: "latest" }
   /** `sent` is its first message, on its way until its session is ready to show. */
   | { kind: "new"; sent?: string }
-  /** Has `sent` when it was started here just now, so the list may not have it yet. */
-  | { kind: "session"; id: SessionId; sent?: string };
+  /**
+   * Has `sent` when it was started here just now, so the list may not have it yet.
+   * Carries `session` when opened from Past chats search/pagination beyond the 20-chat detail window.
+   */
+  | { kind: "session"; id: SessionId; session?: Session; sent?: string };
+
+/**
+ * Searchable, paginated popover for browsing all of Dingus's past conversations,
+ * powered by SQLite FTS5 (`oracle_chats`) rather than the 20-chat stream detail cap.
+ */
+function OraclePastChatsPicker({
+  activeSessionId,
+  onSelect,
+}: {
+  activeSessionId: SessionId | null;
+  onSelect: (session: Session) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  const chats = useOracleChats(query, open);
+  const trimmed = query.trim();
+  const hits = useMemo(() => {
+    const pages = chats.data?.pages ?? [];
+    const seen = new Set<SessionId>();
+    const all = [];
+    for (const page of pages) {
+      for (const hit of page.items) {
+        if (seen.has(hit.session.id)) continue;
+        seen.add(hit.session.id);
+        if (trimmed === "" && hit.session.id === activeSessionId) continue;
+        all.push(hit);
+      }
+    }
+    return all;
+  }, [chats.data?.pages, trimmed, activeSessionId]);
+  const total = chats.data?.pages[0]?.total ?? 0;
+
+  useTopLayerPopover(buttonRef, panelRef, open, "start", 280);
+
+  useGlobalKeydown(
+    (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      buttonRef.current?.focus();
+    },
+    { capture: true, enabled: open },
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (panelRef.current?.contains(target) === true) return;
+      if (buttonRef.current?.contains(target) === true) return;
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    setOpen((current) => {
+      if (!current) setQuery("");
+      return !current;
+    });
+  };
+
+  return (
+    <>
+      <Button
+        ref={buttonRef}
+        variant="ghost"
+        size="large"
+        title="Past chats"
+        iconLeft={<HistoryIcon />}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={toggle}
+      >
+        <span className="sr-only">Past chats</span>
+      </Button>
+      {open && (
+        <div
+          ref={panelRef}
+          popover="manual"
+          className="oracle-past-chats-panel flex flex-col gap-1.5 rounded-[var(--radius)] border border-solid border-[var(--border)] bg-[var(--surface)] p-2 shadow-[var(--shadow)] outline-none"
+          style={{
+            position: "fixed",
+            margin: 0,
+            width: "min(340px, calc(100vw - 16px))",
+            maxHeight: "min(440px, calc(100vh - 16px))",
+          }}
+        >
+          <TextInput
+            type="search"
+            size="compact"
+            label="Search past chats"
+            placeholder="Search past chats…"
+            iconLeft={<SearchIcon className="size-3.5 text-[var(--text-muted)]" />}
+            value={query}
+            onChange={setQuery}
+            autoFocus
+          />
+          {chats.isError ? (
+            <ErrorNotice error={apiErrorOf(chats.error)} />
+          ) : (
+            <div role="menu" aria-label="Past chats" className="oracle-past-chats-list">
+              {hits.length === 0 ? (
+                <p className="px-2 py-3 text-center text-xs text-[var(--text-muted)]">
+                  {chats.isPending
+                    ? "Loading chats…"
+                    : trimmed !== ""
+                      ? "No matching chats."
+                      : "No past chats."}
+                </p>
+              ) : (
+                hits.map((hit) => {
+                  const timestamp = hit.matchedAt ?? hit.session.updatedAt;
+                  const isCurrent = hit.session.id === activeSessionId;
+                  return (
+                    <button
+                      key={hit.session.id}
+                      type="button"
+                      role="menuitem"
+                      className="oracle-past-chat"
+                      onClick={() => {
+                        onSelect(hit.session);
+                        setOpen(false);
+                      }}
+                    >
+                      <span className="oracle-past-chat-head">
+                        <span className="oracle-past-chat-title">
+                          {hit.session.title || "Conversation"}
+                        </span>
+                        {isCurrent && <span className="oracle-past-chat-tag">Current</span>}
+                        {timestamp > 0 && (
+                          <span className="oracle-past-chat-time" title={absoluteDate(timestamp)}>
+                            {relativeTime(timestamp)}
+                          </span>
+                        )}
+                      </span>
+                      {hit.snippet !== null && (
+                        <span className="oracle-past-chat-snippet">{hit.snippet}</span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+              {chats.hasNextPage && (
+                <div className="pt-1">
+                  <Button
+                    variant="ghost"
+                    size="compact"
+                    loading={chats.isFetchingNextPage}
+                    onClick={() => {
+                      void chats.fetchNextPage();
+                    }}
+                  >
+                    {total > 0
+                      ? `Load more (${String(hits.length)} of ${String(total)})`
+                      : "Load more"}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
 
 function OracleNewConversation({
   detail,
@@ -1612,10 +1820,21 @@ function OracleNewConversation({
   );
 }
 
-function OracleMemoryPanel({ detail }: { detail: StreamDetail }) {
+function OracleMemoryPanel({
+  detail,
+  onOpenSession,
+}: {
+  detail: StreamDetail;
+  onOpenSession: (id: SessionId) => void;
+}) {
   const save = useDispatch();
+  const review = useDispatch();
+  const [showHistory, setShowHistory] = useState(false);
+  const streamId = detail.summary.stream.id;
   const savedText = detail.summary.stream.intent;
   const revision = detail.context.revision;
+  const proposals = detail.context.proposals;
+  const newestProposals = useMemo(() => [...proposals].reverse(), [proposals]);
   const [draft, setDraft] = useOracleMemoryDraft();
 
   const value = draft === null ? savedText : draft.text;
@@ -1637,110 +1856,255 @@ function OracleMemoryPanel({ detail }: { detail: StreamDetail }) {
   };
 
   return (
-    <form
-      className="oracle-memory"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (draft === null) return;
-        save.mutate(
-          {
-            type: "edit_context",
-            streamId: detail.summary.stream.id,
-            baseRevision: draft.baseRevision,
-            markdown: draft.text,
-            reason: "Update Oracle memory",
-          },
-          {
-            onSuccess: () => {
-              setDraft(null);
-            },
-          },
-        );
-      }}
-    >
-      <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-        Memory
-      </h3>
-      {remoteChanged && (
-        <div className="flex flex-col gap-2 rounded-[var(--radius)] border border-[var(--border-strong)] bg-[var(--surface-muted)] p-2.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>Memory changed while you were editing.</span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="ghost"
-                size="compact"
-                disabled={save.isPending}
-                onClick={() => {
-                  setDraft(null);
-                }}
-              >
-                Load latest
-              </Button>
-              <Button
-                variant="outline"
-                size="compact"
-                disabled={save.isPending}
-                onClick={() => {
-                  save.mutate(
-                    {
-                      type: "edit_context",
-                      streamId: detail.summary.stream.id,
-                      baseRevision: revision,
-                      markdown: value,
-                      reason: "Update Oracle memory",
-                    },
-                    {
-                      onSuccess: () => {
-                        setDraft(null);
-                      },
-                    },
-                  );
-                }}
-              >
-                Overwrite
-              </Button>
-            </div>
-          </div>
-          <details>
-            <summary className="cursor-pointer text-[var(--text-muted)]">Latest saved</summary>
-            <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-[var(--surface)] p-2 font-sans text-xs text-[var(--text)]">
-              {savedText || "(empty)"}
-            </pre>
-          </details>
-        </div>
-      )}
-      {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
-      <div className="flex flex-1 flex-col">
-        <TextArea
-          label="Oracle memory"
-          value={value}
-          onChange={onTextChange}
-          placeholder="Notes and preferences…"
-          rows={14}
-          disabled={save.isPending}
-        />
-      </div>
-      <div className="flex items-center justify-end gap-2">
-        {dirty && (
+    <div className="oracle-memory">
+      <div className="oracle-memory-head">
+        <h3 className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+          Memory
+        </h3>
+        {revision > 0 && (
           <Button
             variant="ghost"
-            disabled={save.isPending}
+            size="compact"
             onClick={() => {
-              setDraft(null);
+              setShowHistory((current) => !current);
             }}
           >
-            Reset
+            {showHistory ? "Back to memory" : `History · v${String(revision)}`}
           </Button>
         )}
-        <Button
-          type="submit"
-          variant="solid"
-          disabled={!dirty || save.isPending}
-          loading={save.isPending}
-        >
-          Save
-        </Button>
       </div>
-    </form>
+
+      {showHistory ? (
+        <ContextHistory detail={detail} onOpenSession={onOpenSession} />
+      ) : (
+        <>
+          {newestProposals.length > 0 && (
+            <section className="oracle-memory-proposals" aria-label="Unreviewed memory edits">
+              <div className="oracle-memory-proposals-head">
+                <span className="text-xs font-medium text-[var(--text)]">
+                  {newestProposals.length === 1
+                    ? "Unreviewed edit"
+                    : `Unreviewed edits · ${String(newestProposals.length)}`}
+                </span>
+                {newestProposals.length > 1 && (
+                  <div className="flex items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="compact"
+                      disabled={review.isPending}
+                      onClick={() => {
+                        review.mutate({
+                          type: "undo_context_edits",
+                          streamId,
+                          proposalIds: proposals.map((proposal) => proposal.id),
+                        });
+                      }}
+                    >
+                      Undo all
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="compact"
+                      disabled={review.isPending}
+                      onClick={() => {
+                        review.mutate({
+                          type: "accept_context_edits",
+                          streamId,
+                          proposalIds: proposals.map((proposal) => proposal.id),
+                        });
+                      }}
+                    >
+                      Accept all
+                    </Button>
+                  </div>
+                )}
+              </div>
+              {review.isError && <ErrorNotice error={apiErrorOf(review.error)} />}
+              <ul className="oracle-memory-proposal-list">
+                {newestProposals.map((proposal) => {
+                  const chatLabel = sessionTitle(detail, proposal.sessionId);
+                  return (
+                    <li key={proposal.id} className="oracle-memory-proposal">
+                      <div className="oracle-memory-proposal-meta">
+                        <span className="font-medium text-[var(--text)]">
+                          {proposal.section ?? "Memory"}
+                        </span>
+                        {chatLabel !== null && (
+                          <button
+                            type="button"
+                            className="ctx-link"
+                            onClick={() => {
+                              onOpenSession(proposal.sessionId);
+                            }}
+                          >
+                            {chatLabel}
+                          </button>
+                        )}
+                        {proposal.createdAt > 0 && (
+                          <span
+                            className="oracle-memory-proposal-time"
+                            title={absoluteDate(proposal.createdAt)}
+                          >
+                            {relativeTime(proposal.createdAt)}
+                          </span>
+                        )}
+                      </div>
+                      {proposal.reason !== "" && (
+                        <p className="oracle-memory-proposal-reason">{proposal.reason}</p>
+                      )}
+                      <pre className="ctx-diff oracle-memory-proposal-diff">
+                        {lineDiff(proposal.before ?? "", proposal.after).map((line, index) => (
+                          <div key={index} className={`ctx-diff-line ctx-diff-${line.kind}`}>
+                            <span className="ctx-diff-mark" aria-hidden="true">
+                              {line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}
+                            </span>
+                            {line.text}
+                          </div>
+                        ))}
+                      </pre>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <Button
+                          variant="ghost"
+                          size="compact"
+                          disabled={review.isPending}
+                          onClick={() => {
+                            review.mutate({
+                              type: "undo_context_edits",
+                              streamId,
+                              proposalIds: [proposal.id],
+                            });
+                          }}
+                        >
+                          Undo
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="compact"
+                          disabled={review.isPending}
+                          onClick={() => {
+                            review.mutate({
+                              type: "accept_context_edits",
+                              streamId,
+                              proposalIds: [proposal.id],
+                            });
+                          }}
+                        >
+                          Accept
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+
+          <form
+            className="flex flex-1 flex-col gap-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (draft === null) return;
+              save.mutate(
+                {
+                  type: "edit_context",
+                  streamId,
+                  baseRevision: draft.baseRevision,
+                  markdown: draft.text,
+                  reason: "Update Oracle memory",
+                },
+                {
+                  onSuccess: () => {
+                    setDraft(null);
+                  },
+                },
+              );
+            }}
+          >
+            {remoteChanged && (
+              <div className="flex flex-col gap-2 rounded-[var(--radius)] border border-[var(--border-strong)] bg-[var(--surface-muted)] p-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>Memory changed while you were editing.</span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="compact"
+                      disabled={save.isPending}
+                      onClick={() => {
+                        setDraft(null);
+                      }}
+                    >
+                      Load latest
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="compact"
+                      disabled={save.isPending}
+                      onClick={() => {
+                        save.mutate(
+                          {
+                            type: "edit_context",
+                            streamId,
+                            baseRevision: revision,
+                            markdown: value,
+                            reason: "Update Oracle memory",
+                          },
+                          {
+                            onSuccess: () => {
+                              setDraft(null);
+                            },
+                          },
+                        );
+                      }}
+                    >
+                      Overwrite
+                    </Button>
+                  </div>
+                </div>
+                <details>
+                  <summary className="cursor-pointer text-[var(--text-muted)]">
+                    Latest saved
+                  </summary>
+                  <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-[var(--surface)] p-2 font-sans text-xs text-[var(--text)]">
+                    {savedText || "(empty)"}
+                  </pre>
+                </details>
+              </div>
+            )}
+            {save.isError && <ErrorNotice error={apiErrorOf(save.error)} />}
+            <div className="flex flex-1 flex-col">
+              <TextArea
+                label="Oracle memory"
+                value={value}
+                onChange={onTextChange}
+                placeholder="Notes and preferences…"
+                rows={14}
+                disabled={save.isPending}
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              {dirty && (
+                <Button
+                  variant="ghost"
+                  disabled={save.isPending}
+                  onClick={() => {
+                    setDraft(null);
+                  }}
+                >
+                  Reset
+                </Button>
+              )}
+              <Button
+                type="submit"
+                variant="solid"
+                disabled={!dirty || save.isPending}
+                loading={save.isPending}
+              >
+                Save
+              </Button>
+            </div>
+          </form>
+        </>
+      )}
+    </div>
   );
 }

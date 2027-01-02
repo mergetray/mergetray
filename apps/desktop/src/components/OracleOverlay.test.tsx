@@ -5,6 +5,10 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Action } from "../bindings/Action";
 import type { AgentTools } from "../bindings/AgentTools";
+import type { ContextProposal } from "../bindings/ContextProposal";
+import type { ContextVersion } from "../bindings/ContextVersion";
+import type { OracleChatHit } from "../bindings/OracleChatHit";
+import type { OracleChatPage } from "../bindings/OracleChatPage";
 import type { ReadSource } from "../bindings/ReadSource";
 import type { Session } from "../bindings/Session";
 import type { SessionState } from "../bindings/SessionState";
@@ -27,6 +31,10 @@ const loadSession = vi.fn(() => Promise.resolve());
 let mockDetail: StreamDetail | null = null;
 let mockSettings: Settings;
 let mockTools: { tools: AgentTools | undefined; error: Error | null };
+let mockOracleChats: ((query: string) => OracleChatPage[]) | null = null;
+let mockContextHistory: ContextVersion[] = [];
+const fetchMoreChats = vi.fn(() => Promise.resolve());
+const oracleChatsQueries: string[] = [];
 
 const sessionViewMounts: string[] = [];
 
@@ -42,6 +50,40 @@ vi.mock("../api/queries", () => ({
   useInterfaceZoom: () => 1,
   useSettings: () => ({ data: mockSettings, isLoading: false, isError: false, error: null }),
   useOracleStream: () => ({ data: mockDetail, isLoading: false, isError: false, error: null }),
+  useOracleChats: (query: string, enabled = true) => {
+    if (enabled) oracleChatsQueries.push(query);
+    const pages: OracleChatPage[] =
+      mockOracleChats !== null
+        ? mockOracleChats(query)
+        : [
+            {
+              items: (mockDetail?.sessions ?? []).map(({ session }): OracleChatHit => ({
+                session,
+                snippet: null,
+                matchedAt: null,
+              })),
+              total: mockDetail?.sessions.length ?? 0,
+              hasMore: false,
+            },
+          ];
+    const last = pages[pages.length - 1];
+    return {
+      data: { pages },
+      isLoading: false,
+      isPending: false,
+      isError: false,
+      error: null,
+      hasNextPage: last?.hasMore ?? false,
+      isFetchingNextPage: false,
+      fetchNextPage: fetchMoreChats,
+    };
+  },
+  useContextHistory: () => ({
+    data: mockContextHistory,
+    isPending: false,
+    isError: false,
+    error: null,
+  }),
   useDispatch: (_onError?: unknown, dispatch?: { errorNotice?: "inline" | "global" }) => {
     const [failure, setFailure] = useState<unknown>(null);
     const mounted = useRef(true);
@@ -244,6 +286,10 @@ describe("OracleOverlay", () => {
     mutate.mockReset();
     globalNotice.mockReset();
     mutateAsync.mockReset();
+    fetchMoreChats.mockReset();
+    mockOracleChats = null;
+    mockContextHistory = [];
+    oracleChatsQueries.length = 0;
     // Still on its way, until a test settles it.
     mutateAsync.mockReturnValue(new Promise(() => undefined));
     sessionViewMounts.length = 0;
@@ -2015,6 +2061,310 @@ describe("OracleOverlay", () => {
       expect(composerText()).toBeUndefined();
       ask();
       expect(composerText()).toBe(chip);
+    });
+  });
+
+  describe("Past chats search and pagination", () => {
+    function setSearchValue(element: HTMLInputElement, value: string) {
+      act(() => {
+        Reflect.set(HTMLInputElement.prototype, "value", value, element);
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        element.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
+
+    it("searches past chats, renders snippets, loads more, and opens chats older than the 20-session detail window", () => {
+      const older = makeSession("sess-25", "Billing migration checklist", "idle");
+      older.updatedAt = 1_798_850_000_000;
+      let loadedPages = 1;
+      mockOracleChats = (query) => {
+        if (query.trim() === "billing") {
+          return [
+            {
+              items: [
+                {
+                  session: older,
+                  snippet: "…quarterly billing migration plan…",
+                  matchedAt: 1_798_850_000_000,
+                },
+              ],
+              total: 1,
+              hasMore: false,
+            },
+          ];
+        }
+        const page1: OracleChatPage = {
+          items: (mockDetail?.sessions ?? []).map(({ session }) => ({
+            session,
+            snippet: null,
+            matchedAt: null,
+          })),
+          total: 25,
+          hasMore: loadedPages === 1,
+        };
+        if (loadedPages === 1) return [page1];
+        return [
+          page1,
+          {
+            items: [{ session: older, snippet: null, matchedAt: null }],
+            total: 25,
+            hasMore: false,
+          },
+        ];
+      };
+      fetchMoreChats.mockImplementation(() => {
+        loadedPages = 2;
+        return Promise.resolve();
+      });
+
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      click(host.querySelector('button[title="Past chats"]'));
+
+      // Load more button appears when more than 20 chats exist.
+      const loadMore = Array.from(document.querySelectorAll("button")).find((button) =>
+        button.textContent.includes("Load more"),
+      );
+      expect(loadMore).toBeDefined();
+      click(loadMore ?? null);
+      expect(fetchMoreChats).toHaveBeenCalledTimes(1);
+
+      // Typing in the search input queries FTS5 and shows the snippet for chat #25.
+      const search = document.querySelector<HTMLInputElement>(
+        'input[aria-label="Search past chats"]',
+      );
+      expect(search).not.toBeNull();
+      if (search !== null) setSearchValue(search, "billing");
+      expect(oracleChatsQueries).toContain("billing");
+      expect(document.body.textContent).toContain("quarterly billing migration plan");
+
+      // Selecting chat #25 (which is NOT in detail.sessions!) opens it cleanly.
+      const hit = Array.from(document.querySelectorAll('[role="menuitem"]')).find((node) =>
+        node.textContent.includes("Billing migration checklist"),
+      );
+      expect(hit).toBeDefined();
+      click(hit ?? null);
+      expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+        "sess-25",
+      );
+    });
+
+    it("closes the past chats popover on Escape without closing Dingus", () => {
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      click(host.querySelector('button[title="Past chats"]'));
+      expect(document.querySelector('input[aria-label="Search past chats"]')).not.toBeNull();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(document.querySelector('input[aria-label="Search past chats"]')).toBeNull();
+      expect(host.querySelector('aside[aria-label="Dingus the Oracle"]')).not.toBeNull();
+    });
+  });
+
+  describe("Memory unreviewed edits and revision history", () => {
+    function makeProposal(
+      id: string,
+      section: string,
+      before: string | null,
+      after: string,
+      reason: string,
+      revision: number,
+      sessionId = "sess-a",
+    ): ContextProposal {
+      return {
+        id,
+        streamId: baseDetail.summary.stream.id,
+        sessionId,
+        doc: null,
+        section,
+        before,
+        after,
+        reason,
+        baseRevision: revision - 1,
+        revision,
+        batch: `${sessionId}:turn-1`,
+        status: "pending",
+        createdAt: 1_798_850_000_000,
+      };
+    }
+
+    it("surfaces unreviewed memory edits with accept/undo and bulk actions", () => {
+      const p1 = makeProposal(
+        "prop-1",
+        "How they talk",
+        null,
+        "- Keep answers short.",
+        "Learned preferred tone",
+        2,
+        "sess-a",
+      );
+      const p2 = makeProposal(
+        "prop-2",
+        "Preferences",
+        "- Squash merges.",
+        "- Squash merges.\n- Prefer pnpm.",
+        "Noted package manager",
+        3,
+        "sess-b",
+      );
+      mockDetail = {
+        ...makeDetail(
+          baseDetail,
+          [makeSession("sess-a", "Tone chat"), makeSession("sess-b", "Tooling chat")],
+          "## Preferences\n\n- Squash merges.\n- Prefer pnpm.\n\n## How they talk\n\n- Keep answers short.",
+          3,
+        ),
+        context: {
+          revision: 3,
+          proposals: [p1, p2],
+        },
+      };
+
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      const memoryButton = host.querySelector('button[aria-label="Oracle memory"]');
+      expect(memoryButton?.getAttribute("title")).toBe("Memory (unreviewed edits)");
+      click(memoryButton);
+
+      expect(host.textContent).toContain("Unreviewed edits");
+      expect(host.textContent).toContain("How they talk");
+      expect(host.textContent).toContain("Learned preferred tone");
+      expect(host.textContent).toContain("Prefer pnpm.");
+
+      // Individual Accept and Undo dispatch the exact proposal id.
+      const acceptButtons = Array.from(host.querySelectorAll("button")).filter(
+        (btn) => btn.textContent === "Accept",
+      );
+      const undoButtons = Array.from(host.querySelectorAll("button")).filter(
+        (btn) => btn.textContent === "Undo",
+      );
+      expect(acceptButtons.length).toBe(2);
+      expect(undoButtons.length).toBe(2);
+
+      // Proposals render newest-first, so index 0 is prop-2.
+      click(acceptButtons[0] ?? null);
+      expect(mutate).toHaveBeenCalledWith({
+        type: "accept_context_edits",
+        streamId: baseDetail.summary.stream.id,
+        proposalIds: ["prop-2"],
+      });
+
+      click(undoButtons[1] ?? null);
+      expect(mutate).toHaveBeenCalledWith({
+        type: "undo_context_edits",
+        streamId: baseDetail.summary.stream.id,
+        proposalIds: ["prop-1"],
+      });
+
+      // Bulk Accept all and Undo all dispatch all pending proposal ids.
+      const acceptAll = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Accept all",
+      );
+      const undoAll = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Undo all",
+      );
+      click(acceptAll ?? null);
+      expect(mutate).toHaveBeenCalledWith({
+        type: "accept_context_edits",
+        streamId: baseDetail.summary.stream.id,
+        proposalIds: ["prop-1", "prop-2"],
+      });
+      click(undoAll ?? null);
+      expect(mutate).toHaveBeenCalledWith({
+        type: "undo_context_edits",
+        streamId: baseDetail.summary.stream.id,
+        proposalIds: ["prop-1", "prop-2"],
+      });
+
+      // Clicking the session link on an edit jumps straight to that chat.
+      const sessionLink = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Tooling chat",
+      );
+      click(sessionLink ?? null);
+      expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+        "sess-b",
+      );
+    });
+
+    it("toggles revision history, restores earlier versions, and opens the authoring chat", () => {
+      mockDetail = makeDetail(
+        baseDetail,
+        [makeSession("sess-a", "First chat"), makeSession("sess-b", "Later chat")],
+        "Updated memory v2",
+        2,
+      );
+      mockContextHistory = [
+        {
+          revision: 2,
+          markdown: "Updated memory v2",
+          actor: "agent",
+          sessionId: "sess-b",
+          review: "pending",
+          proposalId: "prop-2",
+          action: "agent_edit_context",
+          sections: ["Preferences"],
+          reason: "Added pnpm preference",
+          restoredFrom: null,
+          createdAt: 1_798_850_100_000,
+        },
+        {
+          revision: 1,
+          markdown: "Initial memory v1",
+          actor: "human",
+          sessionId: null,
+          review: null,
+          proposalId: null,
+          action: "edit_context",
+          sections: [],
+          reason: "Update Oracle memory",
+          restoredFrom: null,
+          createdAt: 1_798_850_000_000,
+        },
+      ];
+
+      renderOverlay();
+      click(host.querySelector("button.oracle-fab"));
+      click(host.querySelector('button[aria-label="Oracle memory"]'));
+
+      const historyToggle = Array.from(host.querySelectorAll("button")).find((btn) =>
+        btn.textContent.includes("History · v2"),
+      );
+      expect(historyToggle).toBeDefined();
+      click(historyToggle ?? null);
+
+      expect(host.textContent).toContain("Added pnpm preference");
+      expect(host.textContent).toContain("Updated memory v2");
+
+      // Select version 1 and restore it.
+      const v1Button = Array.from(host.querySelectorAll("button.ctx-version")).find((btn) =>
+        btn.textContent.includes("v1"),
+      );
+      click(v1Button ?? null);
+      const restore = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Restore",
+      );
+      click(restore ?? null);
+      expect(mutate).toHaveBeenCalledWith({
+        type: "restore_context_version",
+        streamId: baseDetail.summary.stream.id,
+        revision: 1,
+        baseRevision: 2,
+      });
+
+      // Select version 2 and click its authoring session link to jump to that chat.
+      const v2Button = Array.from(host.querySelectorAll("button.ctx-version")).find((btn) =>
+        btn.textContent.includes("v2"),
+      );
+      click(v2Button ?? null);
+      const chatLink = Array.from(host.querySelectorAll("button.ctx-link")).find(
+        (btn) => btn.textContent === "Later chat",
+      );
+      click(chatLink ?? null);
+      expect(host.querySelector('[data-testid="session-view"]')?.getAttribute("data-session")).toBe(
+        "sess-b",
+      );
     });
   });
 });

@@ -46,6 +46,7 @@ import type { VoiceStatus } from "../bindings/VoiceStatus";
 import type { NotificationStatus } from "../bindings/NotificationStatus";
 import type { Settings } from "../bindings/Settings";
 import type { DingusPrompt } from "../bindings/DingusPrompt";
+import type { OracleChatPage } from "../bindings/OracleChatPage";
 import type { DingusSkinDraft } from "../bindings/DingusSkinDraft";
 import type { DingusSkinId } from "../bindings/DingusSkinId";
 import type { DingusSkins } from "../bindings/DingusSkins";
@@ -190,6 +191,8 @@ export interface Backend {
   listPullRequests(deviceId?: DeviceId): Promise<PullRequest[]>;
   listStreams(deviceId?: DeviceId): Promise<StreamSummary[]>;
   oracleStream(): Promise<StreamDetail | null>;
+  /** Paginated browsing and full-text search over Dingus's past conversations. Always this Mac's. */
+  oracleChats(query: string | null, limit: number, offset: number): Promise<OracleChatPage>;
   /** What a new Dingus conversation would be told, part by part. Always this Mac's. */
   dingusPrompt(): Promise<DingusPrompt>;
   /** The saved Dingus skins and the one in use. Always this Mac's. */

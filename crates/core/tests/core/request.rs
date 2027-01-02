@@ -48,6 +48,14 @@ fn stream_and_workflow_wire_samples(
             json!({"method": "list_pull_requests"}),
         ),
         (Request::OracleStream, json!({"method": "oracle_stream"})),
+        (
+            Request::OracleChats {
+                query: Some("billing".to_owned()),
+                limit: 20,
+                offset: 0,
+            },
+            json!({"method": "oracle_chats", "query": "billing", "limit": 20, "offset": 0}),
+        ),
         (Request::DingusPrompt, json!({"method": "dingus_prompt"})),
         (
             Request::StreamCode {
@@ -386,6 +394,11 @@ fn core_query_requests(
         Request::ListPullRequests,
         Request::ListStreams,
         Request::OracleStream,
+        Request::OracleChats {
+            query: None,
+            limit: 20,
+            offset: 0,
+        },
         Request::DingusPrompt,
         Request::StreamCode {
             stream_id,
