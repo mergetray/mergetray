@@ -70,11 +70,12 @@ import {
   remoteDeviceIdOf,
 } from "../lib/devices";
 import type { MachineRepositories } from "../lib/newStreamTarget";
+import { markNew, takeNew } from "../lib/newStream";
 import { noteHandEdit } from "../lib/handEdits";
 import { findModel } from "../lib/modelOptions";
 import { utcOffsetMinutes } from "../lib/metrics";
 import { parseAppZoom } from "../lib/zoom";
-import { backend } from "./index";
+import { apiErrorOf, backend } from "./index";
 import { actionFeedback } from "./actionFeedback";
 import { optimisticStreams, optimisticComments, pendingActions } from "./optimistic";
 
@@ -1917,8 +1918,14 @@ export function restoreChangeOf(stream: Stream): AttentionChange {
   return { state: "active" };
 }
 
-async function executeQuietAction(client: QueryClient, action: Action) {
-  const observer = new MutationObserver(client, dispatchOptions(client, { quiet: true }));
+async function executeQuietAction(client: QueryClient, action: Action, deviceId?: DeviceId) {
+  const observer = new MutationObserver(
+    client,
+    dispatchOptions(client, {
+      quiet: true,
+      ...(deviceId === undefined ? {} : { deviceId }),
+    }),
+  );
   return observer.mutate(action);
 }
 
@@ -2063,6 +2070,155 @@ export function useDispatch(
     onError: (error, action, token, context) => {
       options.onError?.(error, action, token, context);
       onError?.(error);
+    },
+  });
+}
+
+/** Creates a stream on this Mac or a chosen connected remote host. */
+export function useCreateStreamOnDevice() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      action,
+      deviceId,
+    }: {
+      action: Extract<Action, { type: "create_stream" }>;
+      deviceId?: DeviceId | undefined;
+    }) => {
+      const observer = new MutationObserver(
+        client,
+        dispatchOptions(client, { ...(deviceId === undefined ? {} : { deviceId }) }),
+      );
+      return observer.mutate(action);
+    },
+  });
+}
+
+export interface MoveStreamToMachineRequest {
+  detail: StreamDetail;
+  sourceDeviceId: DeviceId | undefined;
+  targetDeviceId: DeviceId | undefined;
+  targetRepositoryId: RepositoryId | null;
+  targetMachineName: string;
+  /** Flushes any in-flight title or context edits before reading the latest stream fields. */
+  beforeMove?: () => Promise<void>;
+}
+
+/**
+ * Moves a fresh, pre-work stream to another connected computer by creating the
+ * replacement stream on the target host and discarding the old one.
+ */
+export function useMoveStreamToMachine() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      detail,
+      sourceDeviceId,
+      targetDeviceId,
+      targetRepositoryId,
+      targetMachineName,
+      beforeMove,
+    }: MoveStreamToMachineRequest): Promise<StreamId> => {
+      const feedback = actionFeedback.start(`Move stream to ${targetMachineName}`, {
+        done: `Moved to ${targetMachineName}`,
+        streamId: detail.summary.stream.id,
+      });
+      try {
+        if (beforeMove !== undefined) await beforeMove();
+        const fresh =
+          sourceDeviceId === undefined
+            ? await backend.streamDetail(detail.summary.stream.id)
+            : await backend.streamDetail(detail.summary.stream.id, sourceDeviceId);
+        const { stream } = fresh.summary;
+        const title =
+          targetRepositoryId === null && stream.title.trim() === ""
+            ? "Untitled stream"
+            : stream.title;
+        const created = await executeQuietAction(
+          client,
+          {
+            type: "create_stream",
+            title,
+            intent: stream.intent,
+            repositoryId: targetRepositoryId,
+            parentId: null,
+            source: null,
+            localCheckout: false,
+            kind: stream.kind,
+          },
+          targetDeviceId,
+        );
+        if (created.type !== "stream_created") {
+          throw new Error("Could not create stream on the target computer.");
+        }
+        const newId = created.stream.id;
+        if (stream.workType !== null) {
+          await executeQuietAction(
+            client,
+            { type: "set_work_type", streamId: newId, workType: stream.workType },
+            targetDeviceId,
+          );
+        }
+        if (stream.note !== null) {
+          await executeQuietAction(
+            client,
+            { type: "set_note", streamId: newId, text: stream.note.text },
+            targetDeviceId,
+          );
+        }
+        if (stream.pinnedAt !== null) {
+          await executeQuietAction(
+            client,
+            { type: "set_stream_pinned", streamId: newId, pinned: true },
+            targetDeviceId,
+          );
+        }
+        // Carry untouched-stream auto-discard over to the replacement before removing the old one.
+        if (takeNew(stream.id)) markNew(newId);
+        // `discard_stream` rejects while intent, note, or pin is set; clear the copied fields first.
+        if (stream.intent.trim() !== "") {
+          await executeQuietAction(
+            client,
+            { type: "edit_stream", streamId: stream.id, title: null, intent: "" },
+            sourceDeviceId,
+          );
+        }
+        if (stream.note !== null) {
+          await executeQuietAction(
+            client,
+            { type: "set_note", streamId: stream.id, text: "" },
+            sourceDeviceId,
+          );
+        }
+        if (stream.pinnedAt !== null) {
+          await executeQuietAction(
+            client,
+            { type: "set_stream_pinned", streamId: stream.id, pinned: false },
+            sourceDeviceId,
+          );
+        }
+        try {
+          await executeQuietAction(
+            client,
+            { type: "discard_stream", streamId: stream.id },
+            sourceDeviceId,
+          );
+        } catch (error: unknown) {
+          // If hidden backend records (e.g. workflow_conditions or a workflow targeting the stream)
+          // still prevent discard, archive the old stream instead of leaving a duplicate active one.
+          if (apiErrorOf(error).kind !== "invalid") throw error;
+          await executeQuietAction(
+            client,
+            { type: "set_attention", streamId: stream.id, change: { state: "done" } },
+            sourceDeviceId,
+          );
+        }
+        actionFeedback.finish(feedback, null);
+        return newId;
+      } catch (error: unknown) {
+        actionFeedback.finish(feedback, error);
+        throw error;
+      }
     },
   });
 }

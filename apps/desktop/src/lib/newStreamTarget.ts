@@ -1,6 +1,9 @@
 import type { DeviceId } from "../bindings/DeviceId";
 import type { RepositoryId } from "../bindings/RepositoryId";
 import type { RepositoryView } from "../bindings/RepositoryView";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamSummary } from "../bindings/StreamSummary";
+import { defaultNewStreamRepository } from "./newStream";
 import { repositoryLabel, repositoryWeaveKey } from "./repository";
 
 /** Sentinel option value for this Mac in `<Select>` controls. */
@@ -140,4 +143,53 @@ export function resolveRepositoryOnDevice(
   if (selectedRepoKey === null) return undefined;
   const choice = choices.find((entry) => entry.key === selectedRepoKey);
   return choice?.registrations.find((reg) => reg.deviceId === targetDeviceId)?.view;
+}
+
+/** Finds the matching repository on another machine by GitHub identity, or `null`. */
+export function matchRepositoryOnMachine(
+  source: RepositoryView | null,
+  targetRepositories: readonly RepositoryView[],
+): RepositoryId | null {
+  if (source === null) return null;
+  const key = repositoryWeaveKey(source.repository);
+  const match = targetRepositories.find((view) => repositoryWeaveKey(view.repository) === key);
+  return match?.repository.id ?? null;
+}
+
+/** Picks the default repository for a newly created stream on `machine`. */
+export function defaultRepositoryForMachine(
+  summaries: readonly StreamSummary[],
+  machine: MachineRepositories | undefined,
+): RepositoryId | null {
+  if (machine === undefined) return null;
+  return defaultNewStreamRepository(
+    summaries,
+    machine.repositories.map(({ repository }) => repository.id),
+  );
+}
+
+/**
+ * Whether a stream can still switch computers before work starts: top-level,
+ * still in planning, with no worktree, pull request, sessions, terminals,
+ * sub-streams, linked issues, context comments/proposals, workflow run, or
+ * uploaded context images.
+ */
+export function canChangeMachine(detail: StreamDetail): boolean {
+  return (
+    detail.summary.stream.parentId === null &&
+    (detail.streamWorkflow.instance === null ||
+      detail.streamWorkflow.instance.stage === "planning") &&
+    detail.environment === null &&
+    detail.pullRequest === null &&
+    detail.sessions.length === 0 &&
+    detail.terminals.length === 0 &&
+    detail.descendants.length === 0 &&
+    detail.links.length === 0 &&
+    detail.contextThreads.length === 0 &&
+    detail.context.proposals.length === 0 &&
+    detail.attachedWorkflow.run === null &&
+    !detail.actions.some(
+      (action) => action.kind === "add_context_image" || action.kind === "upload_context_image",
+    )
+  );
 }

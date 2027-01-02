@@ -23,6 +23,7 @@ interface MenuProps {
   align?: "start" | "end";
   variant?: ButtonVariant;
   size?: ButtonSize;
+  buttonClassName?: string;
   disabled?: boolean;
   loading?: boolean;
 }
@@ -36,6 +37,7 @@ export function Menu({
   align = "start",
   variant = "outline",
   size = "standard",
+  buttonClassName,
   disabled = false,
   loading = false,
 }: MenuProps) {
@@ -51,6 +53,7 @@ export function Menu({
             ref={buttonRef}
             variant={variant}
             size={size}
+            {...(buttonClassName === undefined ? {} : { className: buttonClassName })}
             disabled={disabled || loading}
             loading={loading}
             {...(title === undefined ? {} : { title })}

@@ -24,6 +24,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { apiErrorOf, backend } from "./api";
 import {
   resolveStreamDevice,
+  useConnectedMachineRepositories,
+  useCreateStreamOnDevice,
   useDeviceIdentity,
   useDispatch,
   useInterfaceZoom,
@@ -39,6 +41,8 @@ import {
 import { optimisticStreams } from "./api/optimistic";
 import type { Action } from "./bindings/Action";
 import type { ApiError } from "./bindings/ApiError";
+import { defaultRepositoryForMachine } from "./lib/newStreamTarget";
+import type { DeviceId } from "./bindings/DeviceId";
 import type { RepositoryId } from "./bindings/RepositoryId";
 import type { LinearHandoff } from "./bindings/LinearHandoff";
 import type { Stream } from "./bindings/Stream";
@@ -408,31 +412,48 @@ export function App() {
     };
   };
 
+  const connectedMachines = useConnectedMachineRepositories();
   const defaultRepositoryId = defaultNewStreamRepository(
     streams.data ?? [],
     (repositories.data ?? []).map(({ repository }) => repository.id),
   );
-  const createStream = useDispatch();
+  const createStream = useCreateStreamOnDevice();
+  const openQuickStream = () => {
+    setModal((current) => current ?? { kind: "quick-stream", defaultRepositoryId });
+  };
   // A new stream starts blank and opens on its context doc, sliding up over
   // what was showing. If it can't be made, the New stream dialog shows why.
   const openNewStream = (defaults?: Partial<NewStreamDefaults>) => {
     const parentId = defaults?.parentId ?? null;
     const parentSummary =
       parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
+    const targetDeviceId = defaults?.deviceId;
+    const targetMachine =
+      targetDeviceId === undefined
+        ? undefined
+        : connectedMachines.data?.find((machine) => machine.deviceId === targetDeviceId);
     const repositoryId =
-      defaults?.repositoryId ??
-      (parentSummary !== undefined ? parentSummary.stream.repositoryId : defaultRepositoryId);
+      defaults?.repositoryId !== undefined
+        ? defaults.repositoryId
+        : parentSummary !== undefined
+          ? parentSummary.stream.repositoryId
+          : targetDeviceId !== undefined
+            ? defaultRepositoryForMachine(streams.data ?? [], targetMachine)
+            : defaultRepositoryId;
     if (createStream.isPending) return;
     createStream.mutate(
       {
-        type: "create_stream",
-        // A blank title in a repository becomes "Untitled stream"; outside one it needs a name.
-        title: repositoryId === null ? "Untitled stream" : "",
-        intent: "",
-        repositoryId,
-        parentId,
-        source: null,
-        localCheckout: false,
+        deviceId: targetDeviceId,
+        action: {
+          type: "create_stream",
+          // A blank title in a repository becomes "Untitled stream"; outside one it needs a name.
+          title: repositoryId === null ? "Untitled stream" : "",
+          intent: "",
+          repositoryId,
+          parentId,
+          source: null,
+          localCheckout: false,
+        },
       },
       {
         onSuccess: (outcome) => {
@@ -445,7 +466,11 @@ export function App() {
         onError: (error) => {
           setModal({
             kind: "new-stream",
-            defaults: { parentId, repositoryId },
+            defaults: {
+              parentId,
+              repositoryId,
+              ...(targetDeviceId === undefined ? {} : { deviceId: targetDeviceId }),
+            },
             failed: apiErrorOf(error),
           });
         },
@@ -455,8 +480,7 @@ export function App() {
   useGlobalKeydown((event) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "n") {
       event.preventDefault();
-      if (event.shiftKey)
-        setModal((current) => current ?? { kind: "quick-stream", defaultRepositoryId });
+      if (event.shiftKey) openQuickStream();
       else if (modal === null) openNewStream();
     }
   });
@@ -810,9 +834,10 @@ export function App() {
         onSelectStream={(id) => {
           navigate({ kind: "stream", id });
         }}
-        onNewStream={() => {
-          openNewStream();
+        onNewStream={(deviceId?: DeviceId) => {
+          openNewStream(deviceId === undefined ? undefined : { deviceId });
         }}
+        onQuickStream={openQuickStream}
         onRegisterRepository={(initialPath) => {
           setModal(
             initialPath === undefined
@@ -893,9 +918,10 @@ export function App() {
             onMetrics={() => {
               navigate({ kind: "metrics" });
             }}
-            onNewStream={() => {
-              openNewStream();
+            onNewStream={(deviceId?: DeviceId) => {
+              openNewStream(deviceId === undefined ? undefined : { deviceId });
             }}
+            onQuickStream={openQuickStream}
             status={
               <div className="flex flex-col gap-2">
                 <AppUpdates compact />

@@ -1,7 +1,22 @@
 import { apiErrorOf } from "../api";
-import { useDispatch, useRepositories, useStreamDeviceContext, useStreams } from "../api/queries";
+import {
+  useConnectedMachineRepositories,
+  useDeviceIdentity,
+  useDispatch,
+  useMoveStreamToMachine,
+  useRemoteConnections,
+  useRepositories,
+  useStreamDeviceContext,
+  useStreams,
+} from "../api/queries";
 import type { StreamDetail } from "../bindings/StreamDetail";
 import type { StreamId } from "../bindings/StreamId";
+import { offlineDeviceName, streamDeviceLabel } from "../lib/devices";
+import {
+  canChangeMachine,
+  matchRepositoryOnMachine,
+  type MachineRepositories,
+} from "../lib/newStreamTarget";
 import { canChangeRepository, repositoryLabel } from "../lib/repository";
 import { Button } from "./Button";
 import { ErrorNotice } from "./ErrorNotice";
@@ -19,18 +34,52 @@ import { WorkType } from "./WorkType";
 export function StreamParent({
   detail,
   onSelectStream,
+  beforeMoveMachine,
 }: {
   detail: StreamDetail;
   onSelectStream: (id: StreamId) => void;
+  beforeMoveMachine?: () => Promise<void>;
 }) {
   const { stream } = detail.summary;
   const deviceId = useStreamDeviceContext();
+  const localDeviceId = useDeviceIdentity().data?.id;
+  const remoteConnections = useRemoteConnections().data ?? [];
+  const connectedMachines = useConnectedMachineRepositories();
   const streams = useStreams();
   const repositories = useRepositories(deviceId);
   const movable = canChangeRepository(detail);
   const repoLabel =
     detail.repository === null ? "No repository" : repositoryLabel(detail.repository.repository);
   const dispatch = useDispatch();
+  const moveMachine = useMoveStreamToMachine();
+  const machines = connectedMachines.data ?? [];
+  const offlineHost = offlineDeviceName(detail.summary, localDeviceId, remoteConnections);
+  const canSwitchMachine = canChangeMachine(detail) && offlineHost === null && machines.length > 1;
+  const currentMachineName =
+    deviceId === undefined
+      ? "This Mac"
+      : (streamDeviceLabel(detail.summary, localDeviceId, remoteConnections) ??
+        machines.find((machine) => machine.deviceId === deviceId)?.name ??
+        detail.summary.deviceName);
+  const switchMachine = (target: MachineRepositories) => {
+    if (target.deviceId === deviceId) return;
+    moveMachine.mutate(
+      {
+        detail,
+        sourceDeviceId: deviceId,
+        targetDeviceId: target.deviceId,
+        targetRepositoryId: matchRepositoryOnMachine(detail.repository, target.repositories),
+        targetMachineName: target.name,
+        ...(beforeMoveMachine === undefined ? {} : { beforeMove: beforeMoveMachine }),
+      },
+      {
+        onSuccess: (newId) => {
+          onSelectStream(newId);
+        },
+      },
+    );
+  };
+  const busy = dispatch.isPending || moveMachine.isPending;
   const parent = detail.ancestors.at(-1)?.stream ?? null;
   const below = new Set(detail.descendants.map((item) => item.summary.stream.id));
   const candidates = (streams.data ?? [])
@@ -72,6 +121,27 @@ export function StreamParent({
   ];
   return (
     <div className="doc-props" role="group" aria-label="Stream properties">
+      {canSwitchMachine && (
+        <span className="doc-prop">
+          <span className="doc-prop-key">Computer</span>
+          <span className="doc-prop-value">
+            <Menu
+              variant="ghost"
+              size="compact"
+              disabled={busy}
+              loading={moveMachine.isPending}
+              title="Change computer"
+              label={currentMachineName}
+              items={machines.map((machine) => ({
+                label: machine.name,
+                onSelect: () => {
+                  switchMachine(machine);
+                },
+              }))}
+            />
+          </span>
+        </span>
+      )}
       {movable && (
         <span className="doc-prop">
           <span className="doc-prop-key">Repository</span>
@@ -79,7 +149,7 @@ export function StreamParent({
             <Menu
               variant="ghost"
               size="compact"
-              disabled={dispatch.isPending}
+              disabled={busy}
               title="Change repository"
               label={repoLabel}
               items={[
@@ -117,7 +187,7 @@ export function StreamParent({
             <Menu
               variant="ghost"
               size="compact"
-              disabled={dispatch.isPending || items.length === 0}
+              disabled={busy || items.length === 0}
               title="Make this a sub-stream"
               label="None"
               items={items}
@@ -138,7 +208,7 @@ export function StreamParent({
             <Menu
               variant="ghost"
               size="compact"
-              disabled={dispatch.isPending}
+              disabled={busy}
               title="Change parent"
               label="Change parent"
               icon={<PencilIcon />}
@@ -148,6 +218,7 @@ export function StreamParent({
         )}
       </span>
       {dispatch.isError && <ErrorNotice error={apiErrorOf(dispatch.error)} />}
+      {moveMachine.isError && <ErrorNotice error={apiErrorOf(moveMachine.error)} />}
     </div>
   );
 }

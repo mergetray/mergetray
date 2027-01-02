@@ -62,6 +62,7 @@ import {
 export interface NewStreamDefaults {
   parentId: StreamId | null;
   repositoryId: RepositoryId | null;
+  deviceId?: DeviceId | undefined;
 }
 
 interface NewStreamDialogProps {
@@ -112,7 +113,13 @@ export function NewStreamDialog({
   const [intent, setIntent] = useState(handoff ? handoffIntent(handoff) : "");
   const [repoSelection, setRepoSelection] = useState<RepoSelection | undefined>(undefined);
   const [parentId, setParentId] = useState<StreamId | null>(defaults.parentId);
-  const [chosenMachine, setChosenMachine] = useState<MachineOption | null>(null);
+  const [chosenMachine, setChosenMachine] = useState<MachineOption | null>(() => {
+    if (defaults.parentId !== null || defaults.deviceId === undefined) return null;
+    const name =
+      remoteConnectionsData?.find((conn) => conn.deviceId === defaults.deviceId)?.name ??
+      "Remote computer";
+    return { deviceId: defaults.deviceId, name };
+  });
   const parentSummary =
     parentId === null ? undefined : streams.data?.find((s) => s.stream.id === parentId);
   const parentDeviceId = useStreamDevice(parentId);

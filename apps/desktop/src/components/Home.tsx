@@ -92,7 +92,8 @@ interface HomeProps {
   onSelectStream: (id: StreamId) => void;
   onOpenSource: (summary: StreamSummary, unreadOnly?: boolean) => void;
   creatingStream?: boolean;
-  onNewStream: () => void;
+  onNewStream: (deviceId?: DeviceId) => void;
+  onQuickStream?: () => void;
   /** The sidebar's own New stream shows while it's open, so this page has one only when it's hidden. */
   sidebarOpen: boolean;
   onRegisterRepository: (initialPath?: string) => void;
@@ -145,6 +146,7 @@ export function Home({
   onSelectStream,
   onOpenSource,
   onNewStream,
+  onQuickStream,
   creatingStream = false,
   sidebarOpen,
   onRegisterRepository,
@@ -481,7 +483,9 @@ export function Home({
         <Welcome
           repositories={localRepositories ?? repositories}
           onRegisterRepository={onRegisterRepository}
-          onNewStream={onNewStream}
+          onNewStream={() => {
+            onNewStream();
+          }}
           creatingStream={creatingStream}
         />
       </>
@@ -518,7 +522,16 @@ export function Home({
               fill
             />
           </div>
-          {!sidebarOpen && <NewStreamButton creating={creatingStream} onClick={onNewStream} />}
+          {!sidebarOpen && (
+            <NewStreamButton
+              creating={creatingStream}
+              remoteMachines={remoteConnections
+                .filter((conn) => conn.state.state === "connected")
+                .map((conn) => ({ deviceId: conn.deviceId, name: conn.name }))}
+              {...(onQuickStream === undefined ? {} : { onQuickStream })}
+              onClick={onNewStream}
+            />
+          )}
         </header>
         <OverviewTabs
           mode={mode}

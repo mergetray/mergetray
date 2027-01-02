@@ -107,7 +107,13 @@ export function ContextDoc({
       )}
       <DocTitle streamId={stream.id} title={stream.title} />
       <div className="ctx-head">
-        <StreamParent detail={detail} onSelectStream={onSelectStream} />
+        <StreamParent
+          detail={detail}
+          onSelectStream={onSelectStream}
+          beforeMoveMachine={async () => {
+            await doc().saved?.();
+          }}
+        />
         {versions > 0 && (
           <div className="ctx-toolbar">
             <Button

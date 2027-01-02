@@ -1,9 +1,16 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
+import { mockBackend } from "../api/mock";
 import type { RepositoryView } from "../bindings/RepositoryView";
+import type { StreamDetail } from "../bindings/StreamDetail";
+import type { StreamSummary } from "../bindings/StreamSummary";
 import {
   buildRepositoryChoices,
+  canChangeMachine,
+  defaultRepositoryForMachine,
   eligibleMachinesForRepository,
   findRepositoryKeyById,
+  matchRepositoryOnMachine,
   resolveRepositoryOnDevice,
   resolveTargetDevice,
   type MachineRepositories,
@@ -132,5 +139,148 @@ describe("newStreamTarget", () => {
     expect(eligibleMachinesForRepository(machines, [], null, offlineLocked)).toEqual([
       offlineLocked,
     ]);
+  });
+
+  it("matches a repository on another machine by GitHub identity", () => {
+    const studioRepos = machines[1]?.repositories ?? [];
+    expect(matchRepositoryOnMachine(localMergetray, studioRepos)).toBe("repo-studio-mt");
+    expect(matchRepositoryOnMachine(localOnly, studioRepos)).toBeNull();
+    expect(matchRepositoryOnMachine(localNotes, studioRepos)).toBeNull();
+    expect(matchRepositoryOnMachine(null, studioRepos)).toBeNull();
+  });
+
+  it("picks the default repository for a specific machine from its own recent streams or sole repo", async () => {
+    const created = await mockBackend.dispatch({
+      type: "create_stream",
+      title: "Studio stream",
+      intent: "",
+      repositoryId: null,
+      parentId: null,
+      source: null,
+      localCheckout: false,
+    });
+    if (created.type !== "stream_created") throw new Error("Expected stream_created");
+    const baseSummary = (await mockBackend.streamDetail(created.stream.id)).summary;
+    const summaries: StreamSummary[] = [
+      {
+        ...baseSummary,
+        stream: {
+          ...baseSummary.stream,
+          id: "s-local",
+          repositoryId: "repo-local-only",
+          createdAt: 200,
+        },
+      },
+      {
+        ...baseSummary,
+        stream: {
+          ...baseSummary.stream,
+          id: "s-studio-1",
+          repositoryId: "repo-studio-only",
+          createdAt: 100,
+        },
+      },
+      {
+        ...baseSummary,
+        stream: {
+          ...baseSummary.stream,
+          id: "s-studio-2",
+          repositoryId: "repo-studio-mt",
+          createdAt: 150,
+        },
+      },
+    ];
+
+    expect(defaultRepositoryForMachine(summaries, machines[1])).toBe("repo-studio-mt");
+    expect(defaultRepositoryForMachine([], machines[1])).toBeNull();
+    expect(
+      defaultRepositoryForMachine([], {
+        deviceId: "dev-one",
+        name: "Mac Pro",
+        repositories: [studioOnly],
+      }),
+    ).toBe("repo-studio-only");
+    expect(defaultRepositoryForMachine(summaries, undefined)).toBeNull();
+  });
+
+  it("allows changing machine only on a fresh top-level stream with no work or attachments", async () => {
+    const created = await mockBackend.dispatch({
+      type: "create_stream",
+      title: "Draft idea",
+      intent: "Some context written before picking a machine.",
+      repositoryId: null,
+      parentId: null,
+      source: null,
+      localCheckout: false,
+    });
+    if (created.type !== "stream_created") throw new Error("Expected stream_created");
+    const fresh: StreamDetail = await mockBackend.streamDetail(created.stream.id);
+    expect(canChangeMachine(fresh)).toBe(true);
+
+    // Sub-streams stay locked to their parent's machine.
+    expect(
+      canChangeMachine({
+        ...fresh,
+        summary: { ...fresh.summary, stream: { ...fresh.summary.stream, parentId: "parent-1" } },
+      }),
+    ).toBe(false);
+
+    // Streams past the planning workflow stage cannot be discarded cleanly, so they stay put.
+    expect(
+      canChangeMachine({
+        ...fresh,
+        streamWorkflow: {
+          ...fresh.streamWorkflow,
+          instance: { template: "deliver", stage: "planning" },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      canChangeMachine({
+        ...fresh,
+        streamWorkflow: {
+          ...fresh.streamWorkflow,
+          instance: { template: "deliver", stage: "implement" },
+        },
+      }),
+    ).toBe(false);
+
+    // Context image uploads stay on the machine that stored the file.
+    expect(
+      canChangeMachine({
+        ...fresh,
+        actions: [
+          {
+            id: "act-1",
+            actor: "human",
+            actorSessionId: null,
+            actorTriggerId: null,
+            actorSourceId: null,
+            actorDeviceId: null,
+            kind: "upload_context_image",
+            arguments: null,
+            status: "succeeded",
+            outcome: null,
+            error: null,
+            streamId: fresh.summary.stream.id,
+            repositoryId: null,
+            startedAt: 1,
+            finishedAt: 2,
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    // Adding a descendant, link, session, terminal, environment, PR, thread, proposal, or run locks it.
+    const existing = await mockBackend.listStreams();
+    const withWork = await Promise.all(existing.map((s) => mockBackend.streamDetail(s.stream.id)));
+    const activeWithSession = withWork.find((d) => d.sessions.length > 0);
+    if (activeWithSession !== undefined) {
+      expect(canChangeMachine(activeWithSession)).toBe(false);
+    }
+    const activeWithEnv = withWork.find((d) => d.environment !== null);
+    if (activeWithEnv !== undefined) {
+      expect(canChangeMachine(activeWithEnv)).toBe(false);
+    }
   });
 });

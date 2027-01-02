@@ -15,7 +15,7 @@ import type { RepositoryView } from "../bindings/RepositoryView";
 import type { Settings } from "../bindings/Settings";
 import type { Stream } from "../bindings/Stream";
 import type { StreamSummary } from "../bindings/StreamSummary";
-import type { Backend } from "./backend";
+import { BackendError, type Backend } from "./backend";
 import {
   dispatchOptions,
   GIT_REFRESH_MS,
@@ -26,9 +26,11 @@ import {
   useDisconnectRemoteHost,
   StreamDeviceProvider,
   useAttachedWorkflows,
+  useCreateStreamOnDevice,
   useDispatch,
   useLocalStreams,
   useModels,
+  useMoveStreamToMachine,
   usePairRemoteHost,
   usePromptCommands,
   usePromptFiles,
@@ -43,6 +45,7 @@ import {
 } from "./queries";
 import { pendingActions } from "./optimistic";
 import { actionFeedback } from "./actionFeedback";
+import { isNew, markNew, takeNew } from "../lib/newStream";
 
 const dispatch = vi.hoisted(() => vi.fn<Backend["dispatch"]>());
 const streamDetail = vi.hoisted(() => vi.fn<Backend["streamDetail"]>());
@@ -1809,4 +1812,342 @@ it("invalidates overlaid stream views ahead of secondary queries after an action
     for (const stop of stops) stop();
     client.clear();
   }
+});
+
+it("creates a stream on an explicit remote device and registers its ownership immediately", async () => {
+  dispatch.mockResolvedValueOnce({
+    type: "stream_created",
+    stream: {
+      ...stream,
+      id: "s-new-remote",
+      title: "Untitled stream",
+      repositoryId: "repo-studio",
+      deviceId: "dev-studio",
+    },
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let create: ReturnType<typeof useCreateStreamOnDevice>["mutateAsync"] | undefined;
+  mount(client, () => {
+    create = useCreateStreamOnDevice().mutateAsync;
+    return null;
+  });
+
+  await act(async () => {
+    const outcome = await create?.({
+      deviceId: "dev-studio",
+      action: {
+        type: "create_stream",
+        title: "",
+        intent: "",
+        repositoryId: "repo-studio",
+        parentId: null,
+        source: null,
+        localCheckout: false,
+      },
+    });
+    expect(outcome?.type).toBe("stream_created");
+  });
+
+  expect(dispatch).toHaveBeenCalledWith(
+    {
+      type: "create_stream",
+      title: "",
+      intent: "",
+      repositoryId: "repo-studio",
+      parentId: null,
+      source: null,
+      localCheckout: false,
+    },
+    "dev-studio",
+  );
+  expect(resolveStreamDevice(client, "s-new-remote")).toBe("dev-studio");
+  client.clear();
+});
+
+it("moves a fresh stream to another computer, preserving fields and new-stream state", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-local-draft",
+        title: "Remote work",
+        intent: "Freshly flushed context",
+        kind: "issue" as const,
+        workType: "Feature",
+        note: { text: "Quick note", writtenAt: 900 },
+        pinnedAt: 1000,
+        parentId: null,
+      },
+    },
+    sessions: [],
+    terminals: [],
+    descendants: [],
+    links: [],
+    contextThreads: [],
+    environment: null,
+    pullRequest: null,
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+  let sourceIntent = sourceDetail.summary.stream.intent;
+  let sourceNote: { text: string; writtenAt: number } | null = sourceDetail.summary.stream.note;
+  let sourcePinnedAt: number | null = sourceDetail.summary.stream.pinnedAt;
+  dispatch.mockImplementation((action, deviceId) => {
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...sourceDetail.summary.stream,
+          id: "s-moved-remote",
+          title: action.title,
+          intent: action.intent,
+          repositoryId: action.repositoryId,
+          kind: action.kind ?? "issue",
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    if (deviceId === undefined) {
+      if (action.type === "edit_stream" && action.intent !== null) {
+        sourceIntent = action.intent.trim();
+      }
+      if (action.type === "set_note") {
+        sourceNote =
+          action.text.trim() === "" ? null : { text: action.text.trim(), writtenAt: 901 };
+      }
+      if (action.type === "set_stream_pinned") {
+        sourcePinnedAt = action.pinned ? 1001 : null;
+      }
+    }
+    if (action.type === "discard_stream") {
+      if (sourceIntent.trim() !== "" || sourceNote !== null || sourcePinnedAt !== null) {
+        return Promise.reject(
+          new BackendError({
+            kind: "invalid",
+            message: "This stream has work in it. Archive it instead.",
+            detail: null,
+            existingStreamId: null,
+            existingRepositoryId: null,
+          }),
+        );
+      }
+      return Promise.resolve({ type: "stream_discarded", streamId: action.streamId });
+    }
+    return Promise.resolve({
+      type: "stream_edited",
+      stream: {
+        ...sourceDetail.summary.stream,
+        id: "streamId" in action ? action.streamId : sourceDetail.summary.stream.id,
+      },
+    });
+  });
+
+  markNew("s-local-draft");
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  let newId: string | undefined;
+  await act(async () => {
+    newId = await move?.({
+      detail: sourceDetail,
+      sourceDeviceId: undefined,
+      targetDeviceId: "dev-studio",
+      targetRepositoryId: "repo-studio",
+      targetMachineName: "Mac Studio",
+    });
+  });
+
+  expect(newId).toBe("s-moved-remote");
+  expect(resolveStreamDevice(client, "s-moved-remote")).toBe("dev-studio");
+  expect(isNew("s-local-draft")).toBe(false);
+  expect(isNew("s-moved-remote")).toBe(true);
+  takeNew("s-moved-remote");
+
+  expect(dispatch).toHaveBeenNthCalledWith(
+    1,
+    {
+      type: "create_stream",
+      title: "Remote work",
+      intent: "Freshly flushed context",
+      repositoryId: "repo-studio",
+      parentId: null,
+      source: null,
+      localCheckout: false,
+      kind: "issue",
+    },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    2,
+    { type: "set_work_type", streamId: "s-moved-remote", workType: "Feature" },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    3,
+    { type: "set_note", streamId: "s-moved-remote", text: "Quick note" },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(
+    4,
+    { type: "set_stream_pinned", streamId: "s-moved-remote", pinned: true },
+    "dev-studio",
+  );
+  expect(dispatch).toHaveBeenNthCalledWith(5, {
+    type: "edit_stream",
+    streamId: "s-local-draft",
+    title: null,
+    intent: "",
+  });
+  expect(dispatch).toHaveBeenNthCalledWith(6, {
+    type: "set_note",
+    streamId: "s-local-draft",
+    text: "",
+  });
+  expect(dispatch).toHaveBeenNthCalledWith(7, {
+    type: "set_stream_pinned",
+    streamId: "s-local-draft",
+    pinned: false,
+  });
+  expect(dispatch).toHaveBeenNthCalledWith(8, {
+    type: "discard_stream",
+    streamId: "s-local-draft",
+  });
+  client.clear();
+});
+
+it("archives the source stream if discard_stream still rejects due to remaining backend records", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-local-workflow-target",
+        title: "Targeted stream",
+        intent: "",
+        workType: null,
+        note: null,
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+  dispatch.mockImplementation((action) => {
+    if (action.type === "create_stream") {
+      return Promise.resolve({
+        type: "stream_created",
+        stream: {
+          ...sourceDetail.summary.stream,
+          id: "s-moved-fallback",
+          deviceId: "dev-studio",
+        },
+      });
+    }
+    if (action.type === "discard_stream") {
+      return Promise.reject(
+        new BackendError({
+          kind: "invalid",
+          message: "This stream has work in it. Archive it instead.",
+          detail: null,
+          existingStreamId: null,
+          existingRepositoryId: null,
+        }),
+      );
+    }
+    return Promise.resolve({
+      type: "attention_set",
+      stream: { ...sourceDetail.summary.stream, attention: "done" },
+    });
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  let newId: string | undefined;
+  await act(async () => {
+    newId = await move?.({
+      detail: sourceDetail,
+      sourceDeviceId: undefined,
+      targetDeviceId: "dev-studio",
+      targetRepositoryId: null,
+      targetMachineName: "Mac Studio",
+    });
+  });
+
+  expect(newId).toBe("s-moved-fallback");
+  expect(dispatch).toHaveBeenNthCalledWith(2, {
+    type: "discard_stream",
+    streamId: "s-local-workflow-target",
+  });
+  expect(dispatch).toHaveBeenNthCalledWith(3, {
+    type: "set_attention",
+    streamId: "s-local-workflow-target",
+    change: { state: "done" },
+  });
+  client.clear();
+});
+
+it("keeps the source stream intact if creating on the target computer fails", async () => {
+  const { mockBackend } = await import("./mock");
+  const sample = (await mockBackend.listStreams())[0];
+  if (!sample) throw new Error("Expected a mock stream");
+  const baseDetail = await mockBackend.streamDetail(sample.stream.id);
+  const sourceDetail = {
+    ...baseDetail,
+    summary: {
+      ...baseDetail.summary,
+      stream: {
+        ...baseDetail.summary.stream,
+        id: "s-local-keep",
+        title: "Keep me",
+        intent: "Important text",
+        workType: null,
+        note: null,
+        pinnedAt: null,
+        parentId: null,
+      },
+    },
+  };
+  streamDetail.mockResolvedValueOnce(sourceDetail);
+  dispatch.mockRejectedValueOnce(new Error("Mac Studio is offline"));
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  let move: ReturnType<typeof useMoveStreamToMachine>["mutateAsync"] | undefined;
+  mount(client, () => {
+    move = useMoveStreamToMachine().mutateAsync;
+    return null;
+  });
+
+  await expect(
+    act(async () => {
+      await move?.({
+        detail: sourceDetail,
+        sourceDeviceId: undefined,
+        targetDeviceId: "dev-studio",
+        targetRepositoryId: null,
+        targetMachineName: "Mac Studio",
+      });
+    }),
+  ).rejects.toThrow("Mac Studio is offline");
+
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  client.clear();
 });
